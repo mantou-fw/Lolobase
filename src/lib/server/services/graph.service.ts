@@ -1,0 +1,57 @@
+import type { BrokenLinkItem, GraphNode, KnowledgeGraph } from '../../domain/graph/graph.types.js';
+import { canAccessPage } from '../../domain/rbac/rbac.policy.js';
+import type { RbacRole } from '../../domain/rbac/rbac.types.js';
+import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
+import { listAllGraphEdges } from '../repositories/link.repo.js';
+import { findAllPages } from '../repositories/page.repo.js';
+
+export async function buildKnowledgeGraph(
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole | null
+): Promise<KnowledgeGraph> {
+	const [allPages, allEdges] = await Promise.all([
+		findAllPages(workspaceId),
+		listAllGraphEdges(workspaceId)
+	]);
+	const pages = role
+		? allPages.filter((page) => canAccessPage(role, 'pages:read', page.path))
+		: allPages;
+	const existingPaths = new Set(pages.map((page) => page.path));
+	const edges = allEdges.filter(
+		(edge) => existingPaths.has(edge.sourcePath) && existingPaths.has(edge.targetPath)
+	);
+	const inboundCounts = new Map<string, number>();
+	const outboundCounts = new Map<string, number>();
+
+	for (const edge of edges) {
+		outboundCounts.set(edge.sourcePath, (outboundCounts.get(edge.sourcePath) ?? 0) + 1);
+		inboundCounts.set(edge.targetPath, (inboundCounts.get(edge.targetPath) ?? 0) + 1);
+	}
+
+	const nodes: GraphNode[] = pages.map((page) => ({
+		id: page.id,
+		path: page.path,
+		title: page.title,
+		tags: page.tags,
+		inboundCount: inboundCounts.get(page.path) ?? 0,
+		outboundCount: outboundCounts.get(page.path) ?? 0
+	}));
+
+	const orphanPaths = nodes
+		.filter((node) => node.inboundCount === 0 && node.outboundCount === 0)
+		.map((node) => node.path);
+
+	const brokenLinks: BrokenLinkItem[] = [];
+	for (const page of pages) {
+		for (const targetPath of page.outboundTargets) {
+			if (existingPaths.has(targetPath)) continue;
+			brokenLinks.push({
+				sourcePath: page.path,
+				sourceTitle: page.title,
+				targetPath
+			});
+		}
+	}
+
+	return { nodes, edges, orphanPaths, brokenLinks };
+}

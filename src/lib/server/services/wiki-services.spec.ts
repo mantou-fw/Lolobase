@@ -1,0 +1,680 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { renderExcalidrawSceneToSvg } from '../../domain/drawing/excalidraw-svg.js';
+import { closeDb } from '../db/client.js';
+import {
+	getPendingProposalCount,
+	listWorkspaceProposals,
+	reviewEditProposal,
+	submitEditProposal
+} from './approval.service.js';
+import {
+	changeUserRole,
+	loginUser,
+	registerUser,
+	verifyNativeAccessToken
+} from './auth.service.js';
+import { createWorkspaceBackup } from './backup.service.js';
+import {
+	addPageComment,
+	getPageCommentThreads,
+	removeComment,
+	toggleCommentResolved
+} from './comment.service.js';
+import { createDrawing, deleteDrawing, updateDrawing } from './drawing.service.js';
+import { createFolder, deleteFolder, renameFolder } from './folder.service.js';
+import { buildKnowledgeGraph } from './graph.service.js';
+import { handleMcpRpcMessage } from '../mcp/protocol.js';
+import { renderMarkdownDocument } from './markdown.service.js';
+import {
+	authenticateMcpBearerToken,
+	createMcpToken,
+	deleteMcpToken,
+	listMcpTokens,
+	revokeMcpToken
+} from './mcp-token.service.js';
+import {
+	createCustomRole,
+	deleteCustomRole,
+	listRolesWithUsage,
+	resolveRoleBySlug,
+	updateRole
+} from './rbac.service.js';
+import {
+	createPage,
+	deletePage,
+	getPageDetailByPath,
+	getSidebarTree,
+	movePagePath,
+	togglePageLocked,
+	togglePagePinned,
+	updatePage
+} from './page.service.js';
+import { searchPages } from './search.service.js';
+import { getWorkspaceSettings, getWorkspaceStats, updateWorkspaceSettings } from './settings.service.js';
+import { deleteTagAcrossPages, listTagsWithCounts, renameTagAcrossPages } from './tag.service.js';
+import { getPageVersionHistory, restorePageVersion } from './version.service.js';
+import {
+	createWorkspace,
+	deleteWorkspace,
+	listWorkspacesWithCounts,
+	updateWorkspace
+} from './workspace.service.js';
+
+describe('embedded SurrealDB wiki services integration', () => {
+	beforeAll(async () => {
+		process.env.WIKI_DB_URL = 'mem://';
+		await closeDb();
+	});
+
+	afterAll(async () => {
+		await closeDb();
+		delete process.env.WIKI_DB_URL;
+	});
+
+	it('boots with seeded starter KB pages, tree, and graph relations', async () => {
+		const home = await getPageDetailByPath('home');
+		expect(home).not.toBeNull();
+		expect(home?.title).toContain('Welcome');
+		expect(home?.outboundLinks.length).toBeGreaterThan(0);
+
+		const tree = await getSidebarTree();
+		expect(tree.length).toBeGreaterThan(0);
+
+		const graph = await buildKnowledgeGraph();
+		expect(graph.nodes.length).toBeGreaterThanOrEqual(5);
+		expect(graph.edges.length).toBeGreaterThan(0);
+	});
+
+	it('creates, updates, versions, diffs, restores, moves, and deletes pages cleanly', async () => {
+		const created = await createPage({
+			path: 'notes/testing-surreal',
+			title: 'Testing SurrealDB',
+			description: 'Integration test note',
+			icon: '🧪',
+			content: '# Testing\n\nLinks to [[home]] and [[notes/missing-page]].',
+			tags: ['testing', 'surrealdb'],
+			publishState: 'published',
+			reason: 'Initial test'
+		});
+
+		expect(created.path).toBe('notes/testing-surreal');
+		expect(created.versionCount).toBe(1);
+		expect(created.outboundLinks.some((ref) => ref.path === 'home')).toBe(true);
+
+		const graphWithBroken = await buildKnowledgeGraph();
+		expect(
+			graphWithBroken.brokenLinks.some(
+				(link) => link.sourcePath === 'notes/testing-surreal' && link.targetPath === 'notes/missing-page'
+			)
+		).toBe(true);
+
+		const updated = await updatePage({
+			currentPath: 'notes/testing-surreal',
+			path: 'notes/testing-surreal',
+			title: 'Testing SurrealDB v2',
+			description: 'Updated description',
+			icon: '🧪',
+			content: '# Testing v2\n\nUpdated body referencing [[home]].',
+			tags: ['testing', 'surrealdb'],
+			publishState: 'published',
+			reason: 'Refined content'
+		});
+		expect(updated.versionCount).toBe(2);
+
+		const history = await getPageVersionHistory('notes/testing-surreal');
+		expect(history?.versions.length).toBe(2);
+		const v1 = history?.versions.find((v) => v.versionNumber === 1);
+		expect(v1).toBeDefined();
+
+		const restored = await restorePageVersion('notes/testing-surreal', v1!.id);
+		expect(restored.newVersionNumber).toBe(3);
+
+		const moved = await movePagePath('notes/testing-surreal', 'notes/archived-test');
+		expect(moved.path).toBe('notes/archived-test');
+		expect(await getPageDetailByPath('notes/testing-surreal')).toBeNull();
+
+		await togglePagePinned('notes/archived-test', true);
+		await togglePageLocked('notes/archived-test', true);
+		await expect(deletePage('notes/archived-test')).rejects.toThrow(/Unlock/);
+
+		await togglePageLocked('notes/archived-test', false);
+		const deleted = await deletePage('notes/archived-test');
+		expect(deleted.deletedPath).toBe('notes/archived-test');
+	});
+
+	it('searches pages, manages tags, updates settings, and exports secret-free backups', async () => {
+		const results = await searchPages({
+			query: 'SurrealKV',
+			tags: [],
+			publishState: 'published',
+			limit: 10
+		});
+		expect(results.some((r) => r.path === 'architecture/surrealdb')).toBe(true);
+
+		// Hybrid fuzzy typo tolerance + SurrealDB BM25 edge-ngram prefix matching
+		const typoResults = await searchPages({
+			query: 'surealkv',
+			tags: [],
+			publishState: 'published',
+			limit: 10
+		});
+		expect(typoResults.some((r) => r.path === 'architecture/surrealdb')).toBe(true);
+
+		const prefixResults = await searchPages({
+			query: 'surre',
+			tags: [],
+			publishState: 'published',
+			limit: 10
+		});
+		expect(prefixResults.some((r) => r.path === 'architecture/surrealdb')).toBe(true);
+
+		await renameTagAcrossPages('workflow', 'getting-started');
+		const tagsAfterRename = await listTagsWithCounts();
+		expect(tagsAfterRename.some((t) => t.tag === 'getting-started')).toBe(true);
+
+		await deleteTagAcrossPages('getting-started');
+		const tagsAfterDelete = await listTagsWithCounts();
+		expect(tagsAfterDelete.some((t) => t.tag === 'getting-started')).toBe(false);
+
+		const updatedSettings = await updateWorkspaceSettings({
+			siteTitle: 'My Local KB',
+			siteDescription: 'Private documentation vault',
+			homePath: 'home',
+			showDraftsInSidebar: true,
+			requireApprovalForEdits: false
+		});
+		expect(updatedSettings.siteTitle).toBe('My Local KB');
+		expect((await getWorkspaceSettings()).siteTitle).toBe('My Local KB');
+
+		const stats = await getWorkspaceStats();
+		expect(stats.pageCount).toBeGreaterThanOrEqual(5);
+
+		const backup = await createWorkspaceBackup();
+		const serialized = JSON.stringify(backup);
+		expect(backup.pages.length).toBeGreaterThanOrEqual(5);
+		expect(serialized).not.toContain('WIKI_SESSION_SECRET');
+		expect(serialized).not.toContain('WIKI_ADMIN_PASSPHRASE');
+	});
+
+	it('isolates pages, trees, search, tags, and graph across multiple workspaces', async () => {
+		const eng = await createWorkspace({
+			slug: 'engineering',
+			name: 'Engineering KB',
+			description: 'Internal architecture and runbooks',
+			icon: '⚙️',
+			homePath: 'home',
+			seedStarterPage: true
+		});
+
+		expect(eng.slug).toBe('engineering');
+		const engHome = await getPageDetailByPath('home', 'engineering');
+		const defaultHome = await getPageDetailByPath('home', 'default');
+		expect(engHome?.title).toContain('Engineering KB');
+		expect(defaultHome?.title).toContain('Welcome to Your Local Wiki KB');
+
+		await createPage(
+			{
+				path: 'runbooks/deploy',
+				title: 'Deploy Runbook',
+				description: 'Zero-downtime deployment steps',
+				icon: '🚀',
+				content: '# Deploy\n\nSee [[home]].',
+				tags: ['runbook', 'ops'],
+				publishState: 'published',
+				reason: 'Initial runbook'
+			},
+			'engineering'
+		);
+
+		const engSearch = await searchPages(
+			{ query: 'Runbook', tags: [], publishState: 'all', limit: 10 },
+			'engineering'
+		);
+		const defaultSearch = await searchPages(
+			{ query: 'Runbook', tags: [], publishState: 'all', limit: 10 },
+			'default'
+		);
+		expect(engSearch.some((r) => r.path === 'runbooks/deploy')).toBe(true);
+		expect(defaultSearch.some((r) => r.path === 'runbooks/deploy')).toBe(false);
+
+		const engGraph = await buildKnowledgeGraph('engineering');
+		expect(engGraph.nodes.length).toBe(2);
+		expect(engGraph.edges.length).toBe(1);
+
+		const updatedWs = await updateWorkspace({
+			slug: 'engineering',
+			name: 'Platform Engineering',
+			description: 'Updated description',
+			icon: '🛠️',
+			homePath: 'home',
+			showDraftsInSidebar: true,
+			requireApprovalForEdits: false
+		});
+		expect(updatedWs.name).toBe('Platform Engineering');
+
+		const allWorkspaces = await listWorkspacesWithCounts();
+		const listedEng = allWorkspaces.find((w) => w.slug === 'engineering');
+		expect(listedEng?.pageCount).toBe(2);
+
+		await expect(deleteWorkspace('default')).rejects.toThrow(/default workspace cannot be deleted/i);
+
+		const removed = await deleteWorkspace('engineering');
+		expect(removed.deletedSlug).toBe('engineering');
+		expect(await getPageDetailByPath('runbooks/deploy', 'engineering')).toBeNull();
+		expect(await getPageDetailByPath('home', 'default')).not.toBeNull();
+	});
+
+	it('creates, renames, and deletes explicit folders in the sidebar tree', async () => {
+		const folder = await createFolder({ path: 'projects/alpha', label: 'Alpha', icon: '🗂️' });
+		expect(folder.path).toBe('projects/alpha');
+
+		const tree = await getSidebarTree();
+		const projectsNode = tree.find((n) => n.path === 'projects');
+		expect(projectsNode?.children.some((c) => c.path === 'projects/alpha')).toBe(true);
+
+		await renameFolder({ fromPath: 'projects/alpha', toPath: 'projects/beta', label: 'Beta' });
+		const treeAfterRename = await getSidebarTree();
+		const projectsAfter = treeAfterRename.find((n) => n.path === 'projects');
+		expect(projectsAfter?.children.some((c) => c.path === 'projects/beta')).toBe(true);
+
+		await deleteFolder('projects/beta');
+		const treeAfterDelete = await getSidebarTree();
+		const projectsFinal = treeAfterDelete.find((n) => n.path === 'projects');
+		expect(projectsFinal?.children.some((c) => c.path === 'projects/beta') ?? false).toBe(false);
+	});
+
+	it('authenticates users via SurrealDB native DEFINE ACCESS with Argon2 and roles', async () => {
+		const first = await registerUser({
+			name: 'Alice Admin',
+			email: 'alice@local.kb',
+			password: 'password123'
+		});
+		expect(first.user.role).toBe('admin');
+		expect(first.accessToken.length).toBeGreaterThan(20);
+		expect(JSON.stringify(first.user)).not.toContain('password123');
+
+		const second = await registerUser({
+			name: 'Bob Editor',
+			email: 'bob@local.kb',
+			password: 'password456'
+		});
+		expect(second.user.role).toBe('editor');
+
+		const loggedIn = await loginUser({ email: 'bob@local.kb', password: 'password456' });
+		expect(loggedIn.user.email).toBe('bob@local.kb');
+
+		await expect(
+			loginUser({ email: 'bob@local.kb', password: 'wrong-password' })
+		).rejects.toThrow(/Invalid email or password/);
+
+		const verified = await verifyNativeAccessToken(loggedIn.accessToken);
+		expect(verified?.email).toBe('bob@local.kb');
+
+		const demoted = await changeUserRole(second.user.id, 'viewer');
+		expect(demoted.role).toBe('viewer');
+	});
+
+	it('renders Mermaid, KaTeX, PlantUML, Kroki, and Excalidraw blocks safely', async () => {
+		const md = [
+			'Inline math $E = mc^2$ and block:',
+			'$$\\sqrt{\\pi} = \\frac{1}{2}$$',
+			'```mermaid\nflowchart LR\n  A --> B\n```',
+			'```plantuml\n@startuml\nAlice -> Bob: Hi\n@enduml\n```',
+			'```graphviz\ndigraph G { A -> B }\n```',
+			'```excalidraw\ndrawing:sample123\n```'
+		].join('\n\n');
+
+		const rendered = renderMarkdownDocument(md);
+		expect(rendered.html).toContain('katex');
+		expect(rendered.html).toContain('viewBox="0 0 400000 1080"');
+		expect(rendered.html).toContain('wiki-mermaid');
+		expect(rendered.html).toContain('/_api/diagrams/kroki/plantuml/');
+		expect(rendered.html).toContain('/_api/diagrams/kroki/graphviz/');
+		expect(rendered.html).not.toMatch(/\/_api\/diagrams\/kroki\/graphviz\/[^"]*=/);
+		expect(rendered.html).toContain('data-drawing-id="drawing:sample123"');
+
+		const drawing = await createDrawing(
+			{
+				title: 'System Sketch',
+				description: 'Test canvas',
+				sceneJson: JSON.stringify({
+					type: 'excalidraw',
+					version: 2,
+					source: 'test',
+					elements: [
+						{
+							id: 'r1',
+							type: 'rectangle',
+							x: 10,
+							y: 20,
+							width: 120,
+							height: 60,
+							strokeColor: '#3b82f6',
+							backgroundColor: 'transparent',
+							strokeWidth: 2,
+							opacity: 100
+						}
+					],
+					appState: { viewBackgroundColor: 'transparent', gridSize: 20 }
+				})
+			},
+			'Alice Admin'
+		);
+		expect(drawing.elementCount).toBe(1);
+		expect(renderExcalidrawSceneToSvg(drawing.scene)).toContain('<rect');
+
+		const updated = await updateDrawing({
+			id: drawing.id,
+			title: 'System Sketch v2',
+			description: 'Updated',
+			sceneJson: drawing.sceneJson
+		});
+		expect(updated.title).toBe('System Sketch v2');
+		await deleteDrawing(drawing.id);
+	});
+
+	it('supports comments, inline annotations, threaded replies, and pending edit approvals', async () => {
+		const actor = { id: 'user:test', name: 'Bob Editor', role: 'editor' as const };
+		const admin = { id: 'user:admin', name: 'Alice Admin', role: 'admin' as const };
+
+		const annotation = await addPageComment(
+			{
+				pagePath: 'home',
+				body: 'Should we clarify this bullet?',
+				quoteText: 'Embedded Local SurrealDB',
+				parentId: '',
+				sectionId: ''
+			},
+			actor
+		);
+		await addPageComment(
+			{
+				pagePath: 'home',
+				body: 'Yes, let us submit an edit proposal!',
+				quoteText: '',
+				parentId: annotation.id,
+				sectionId: ''
+			},
+			admin
+		);
+
+		const threads = await getPageCommentThreads('home');
+		expect(threads.length).toBe(1);
+		expect(threads[0].root.quoteText).toBe('Embedded Local SurrealDB');
+		expect(threads[0].replies.length).toBe(1);
+
+		await toggleCommentResolved(annotation.id, true);
+		const resolvedThreads = await getPageCommentThreads('home');
+		expect(resolvedThreads[0].root.isResolved).toBe(true);
+		await removeComment(annotation.id, admin);
+
+		const homeBefore = await getPageDetailByPath('home');
+		const proposal = await submitEditProposal(
+			{
+				pagePath: 'home',
+				title: homeBefore!.title,
+				description: homeBefore!.description,
+				icon: homeBefore!.icon,
+				content: `${homeBefore!.content}\n\nApproved paragraph.`,
+				tags: homeBefore!.tags,
+				publishState: 'published',
+				reason: 'Clarified SurrealDB details'
+			},
+			actor
+		);
+		expect(proposal.status).toBe('pending');
+		expect(await getPendingProposalCount()).toBe(1);
+
+		const approved = await reviewEditProposal(
+			{
+				proposalId: proposal.id,
+				decision: 'approve',
+				reviewNote: 'Looks great!'
+			},
+			admin
+		);
+		expect(approved.status).toBe('approved');
+		expect(await getPendingProposalCount()).toBe(0);
+
+		const homeAfter = await getPageDetailByPath('home');
+		expect(homeAfter?.content).toContain('Approved paragraph.');
+		const historyProposals = await listWorkspaceProposals('default', 'approved');
+		expect(historyProposals.length).toBe(1);
+	});
+
+	it('manages RBAC roles, path rules, user assignment, and read filtering', async () => {
+		const roles = await listRolesWithUsage();
+		expect(roles.some((r) => r.slug === 'admin')).toBe(true);
+		expect(roles.some((r) => r.slug === 'viewer')).toBe(true);
+
+		const custom = await createCustomRole({
+			slug: 'docs-guest',
+			name: 'Docs Guest',
+			description: 'Cannot read architecture pages',
+			permissions: ['pages:read', 'comments:read'],
+			pageRules: [
+				{ match: 'subtree', path: 'architecture', effect: 'deny', permissions: ['pages:read'] }
+			]
+		});
+		expect(custom.slug).toBe('docs-guest');
+
+		const updated = await updateRole({
+			slug: 'docs-guest',
+			name: 'Docs Guest Updated',
+			description: 'Updated rule',
+			permissions: ['pages:read', 'comments:read', 'approvals:submit'],
+			pageRules: [
+				{ match: 'subtree', path: 'architecture', effect: 'deny', permissions: ['pages:read'] }
+			]
+		});
+		expect(updated.permissions).toContain('approvals:submit');
+
+		const filteredTree = await getSidebarTree('default', updated);
+		expect(filteredTree.some((node) => node.path === 'architecture')).toBe(false);
+		expect(filteredTree.some((node) => node.path === 'guides')).toBe(true);
+
+		const filteredSearch = await searchPages(
+			{ query: 'SurrealKV', tags: [], publishState: 'all', limit: 20 },
+			'default',
+			updated
+		);
+		expect(filteredSearch.some((r) => r.path === 'architecture/surrealdb')).toBe(false);
+
+		const bob = await loginUser({ email: 'bob@local.kb', password: 'password456' });
+		const reassigned = await changeUserRole(bob.user.id, 'docs-guest');
+		expect(reassigned.role).toBe('docs-guest');
+
+		await expect(deleteCustomRole('admin')).rejects.toThrow(/cannot be deleted/i);
+		await deleteCustomRole('docs-guest');
+
+		const fallbackRole = await resolveRoleBySlug('nonexistent-role');
+		expect(fallbackRole.slug).toBe('viewer');
+	});
+
+	it('issues expiring MCP tokens, enforces expiration/revocation/scopes/RBAC, and executes JSON-RPC tools', async () => {
+		const alice = await loginUser({ email: 'alice@local.kb', password: 'password123' });
+		const adminRole = await resolveRoleBySlug(alice.user.role);
+
+		const readOnlyIssued = await createMcpToken(
+			{
+				name: 'Read-Only Agent',
+				workspaceId: 'default',
+				scopes: ['mcp:read', 'pages:read'],
+				expirationPreset: '1h',
+				customExpiresAt: ''
+			},
+			{ id: alice.user.id, name: alice.user.name, role: alice.user.role, rbacRole: adminRole }
+		);
+
+		expect(readOnlyIssued.plaintextToken.startsWith('wkb_')).toBe(true);
+		expect(readOnlyIssued.token.status).toBe('active');
+		expect(JSON.stringify(readOnlyIssued.token)).not.toContain(readOnlyIssued.plaintextToken);
+		expect(JSON.stringify(readOnlyIssued.token)).not.toContain('tokenHash');
+
+		const listed = await listMcpTokens(alice.user.id, true);
+		expect(listed.some((item) => item.id === readOnlyIssued.token.id)).toBe(true);
+		expect(JSON.stringify(listed)).not.toContain(readOnlyIssued.plaintextToken);
+
+		// Valid Bearer auth before expiry
+		const authOk = await authenticateMcpBearerToken(`Bearer ${readOnlyIssued.plaintextToken}`);
+		expect(authOk.ok).toBe(true);
+		if (!authOk.ok) return;
+
+		// Expired Bearer auth check (simulate 2 hours in future)
+		const twoHoursLater = Date.now() + 2 * 60 * 60 * 1000;
+		const authExpired = await authenticateMcpBearerToken(
+			`Bearer ${readOnlyIssued.plaintextToken}`,
+			twoHoursLater
+		);
+		expect(authExpired.ok).toBe(false);
+		if (!authExpired.ok) {
+			expect(authExpired.status).toBe(401);
+			expect(authExpired.message).toMatch(/expired/i);
+		}
+
+		// JSON-RPC initialize & tools/list (read-only token should NOT see create_page)
+		const initRes = await handleMcpRpcMessage(authOk.context, {
+			jsonrpc: '2.0',
+			id: 1,
+			method: 'initialize',
+			params: {}
+		});
+		expect(initRes?.result).toMatchObject({
+			serverInfo: { name: 'wiki-kb-local' },
+			capabilities: { prompts: { listChanged: false } }
+		});
+		expect((initRes?.result as { instructions?: string })?.instructions).toContain('[[path/to/page]]');
+
+		const promptsRes = await handleMcpRpcMessage(authOk.context, {
+			jsonrpc: '2.0',
+			id: 11,
+			method: 'prompts/list'
+		});
+		expect(
+			((promptsRes?.result as { prompts: { name: string }[] })?.prompts ?? []).some(
+				(p) => p.name === 'write_wiki_page'
+			)
+		).toBe(true);
+
+		const promptGetRes = await handleMcpRpcMessage(authOk.context, {
+			jsonrpc: '2.0',
+			id: 12,
+			method: 'prompts/get',
+			params: { name: 'write_wiki_page', arguments: { topic: 'Proxmox Backup' } }
+		});
+		expect(
+			(promptGetRes?.result as { messages: { content: { text: string } }[] })?.messages[0]
+				?.content.text
+		).toContain('Proxmox Backup');
+
+		const guideRes = await handleMcpRpcMessage(authOk.context, {
+			jsonrpc: '2.0',
+			id: 13,
+			method: 'resources/read',
+			params: { uri: 'wiki://_guide/agent-instructions' }
+		});
+		expect(
+			(guideRes?.result as { contents: { text: string }[] })?.contents[0]?.text
+		).toContain('Wiki KB MCP Authoring');
+
+		const listToolsRes = await handleMcpRpcMessage(authOk.context, {
+			jsonrpc: '2.0',
+			id: 2,
+			method: 'tools/list'
+		});
+		const toolNames = (
+			(listToolsRes?.result as { tools: { name: string }[] })?.tools ?? []
+		).map((t) => t.name);
+		expect(toolNames).toContain('get_agent_guide');
+		expect(toolNames).toContain('list_pages');
+		expect(toolNames).toContain('get_page');
+		expect(toolNames).not.toContain('create_page');
+
+		// Calling write tool with read-only token returns actionable isError
+		const deniedWrite = await handleMcpRpcMessage(authOk.context, {
+			jsonrpc: '2.0',
+			id: 3,
+			method: 'tools/call',
+			params: { name: 'create_page', arguments: { title: 'Blocked', path: 'mcp/blocked' } }
+		});
+		expect((deniedWrite?.result as { isError?: boolean })?.isError).toBe(true);
+
+		// Calling list_pages works
+		const pagesCall = await handleMcpRpcMessage(authOk.context, {
+			jsonrpc: '2.0',
+			id: 4,
+			method: 'tools/call',
+			params: { name: 'list_pages', arguments: {} }
+		});
+		const pagesPayload = JSON.parse(
+			((pagesCall?.result as { content: { text: string }[] }).content[0].text)
+		) as { path: string }[];
+		expect(pagesPayload.some((p) => p.path === 'home')).toBe(true);
+
+		// Issue write-capable token with custom future expiration and create a page via MCP
+		const customExpiry = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+		const rwIssued = await createMcpToken(
+			{
+				name: 'Full MCP Agent',
+				workspaceId: 'default',
+				scopes: ['mcp:read', 'mcp:write', 'pages:read', 'pages:write'],
+				expirationPreset: 'custom',
+				customExpiresAt: customExpiry
+			},
+			{ id: alice.user.id, name: alice.user.name, role: alice.user.role, rbacRole: adminRole }
+		);
+		expect(rwIssued.token.expiresAt).toBe(customExpiry);
+
+		const rwAuth = await authenticateMcpBearerToken(`Bearer ${rwIssued.plaintextToken}`);
+		expect(rwAuth.ok).toBe(true);
+		if (!rwAuth.ok) return;
+
+		const createdViaMcp = await handleMcpRpcMessage(rwAuth.context, {
+			jsonrpc: '2.0',
+			id: 5,
+			method: 'tools/call',
+			params: {
+				name: 'create_page',
+				arguments: {
+					title: 'MCP Created Note',
+					path: 'guides/mcp-created-note',
+					content: '# Hello from MCP'
+				}
+			}
+		});
+		expect((createdViaMcp?.result as { isError?: boolean })?.isError).toBeUndefined();
+		const fetchedPage = await getPageDetailByPath('guides/mcp-created-note', 'default');
+		expect(fetchedPage?.title).toBe('MCP Created Note');
+
+		// Revoke and verify auth fails immediately
+		const revoked = await revokeMcpToken(readOnlyIssued.token.id, {
+			id: alice.user.id,
+			name: alice.user.name,
+			role: alice.user.role,
+			rbacRole: adminRole
+		});
+		expect(revoked.status).toBe('revoked');
+
+		const authRevoked = await authenticateMcpBearerToken(`Bearer ${readOnlyIssued.plaintextToken}`);
+		expect(authRevoked.ok).toBe(false);
+		if (!authRevoked.ok) {
+			expect(authRevoked.status).toBe(401);
+			expect(authRevoked.message).toMatch(/revoked/i);
+		}
+
+		// Clean up created tokens and page
+		await deleteMcpToken(readOnlyIssued.token.id, {
+			id: alice.user.id,
+			name: alice.user.name,
+			role: alice.user.role,
+			rbacRole: adminRole
+		});
+		await deleteMcpToken(rwIssued.token.id, {
+			id: alice.user.id,
+			name: alice.user.name,
+			role: alice.user.role,
+			rbacRole: adminRole
+		});
+		await deletePage('guides/mcp-created-note', 'default');
+	});
+});

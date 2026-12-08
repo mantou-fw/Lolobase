@@ -1,0 +1,39 @@
+import { command, query } from '$app/server';
+import { z } from 'zod';
+import { deleteTagSchema, renameTagSchema } from '#lib/domain/tag/tag.schema.js';
+import { assertPermission } from '#lib/server/security/auth-guard.js';
+import { resolveActiveWorkspaceSlug } from '#lib/server/security/workspace-context.js';
+import {
+	deleteTagAcrossPages,
+	listPagesByTags,
+	listTagsWithCounts,
+	renameTagAcrossPages
+} from '#lib/server/services/tag.service.js';
+
+export const fetchAllTags = query(async () => {
+	await assertPermission('pages:read');
+	const workspace = await resolveActiveWorkspaceSlug();
+	return listTagsWithCounts(workspace);
+});
+
+export const fetchPagesByTags = query(z.array(z.string()), async (tags) => {
+	await assertPermission('pages:read');
+	const workspace = await resolveActiveWorkspaceSlug();
+	return listPagesByTags(tags, workspace);
+});
+
+export const renameTagCommand = command(renameTagSchema, async ({ fromTag, toTag }) => {
+	await assertPermission('pages:manage');
+	const workspace = await resolveActiveWorkspaceSlug();
+	const result = await renameTagAcrossPages(fromTag, toTag, workspace);
+	await fetchAllTags().refresh();
+	return result;
+});
+
+export const deleteTagCommand = command(deleteTagSchema, async ({ tag }) => {
+	await assertPermission('pages:manage');
+	const workspace = await resolveActiveWorkspaceSlug();
+	const result = await deleteTagAcrossPages(tag, workspace);
+	await fetchAllTags().refresh();
+	return result;
+});

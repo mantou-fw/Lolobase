@@ -1,0 +1,23 @@
+# Copy this file to terraform.tfvars (gitignored) and fill in your Proxmox values.
+# NEVER commit terraform.tfvars or *.tfstate files!
+# Generate an API token on your Proxmox host:
+#   pveum user token add root@pam terraform-wiki --privsep=0
+
+proxmox_endpoint  = "https://192.168.1.100:8006/"
+proxmox_insecure  = true
+proxmox_api_token = "root@pam!terraform-wiki=REPLACE_WITH_YOUR_PROXMOX_TOKEN_UUID"
+
+proxmox_node   = "pve"
+ct_id          = 132
+ct_hostname    = "wiki-kb"
+ct_cores       = 2
+ct_memory_mb   = 2048
+ct_swap_mb     = 512
+ct_disk_gb     = 32
+ct_datastore   = "local-lvm"
+ct_template_id = "local:vztmpl/debian-12-standard_12.12-1_amd64.tar.zst"
+
+# Use "dhcp" or a static CIDR such as "192.168.1.145/24"
+ct_ipv4_address = "dhcp"
+ct_ipv4_gateway = "192.168.1.1"
+ct_mac_address  = ""

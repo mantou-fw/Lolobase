@@ -1,0 +1,50 @@
+node_modules
+
+# Output
+.output
+.vercel
+.netlify
+.wrangler
+.cloudflare
+/.svelte-kit
+/build
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Env & local secrets
+.env
+.env.*
+!.env.example
+!.env.test
+.deploy.local.json
+*.pem
+*.key
+*_ed25519
+*_ed25519.pub
+id_rsa
+id_rsa.pub
+
+# Local SurrealDB database and uploaded assets (always keep repo brand-new)
+/data
+data/
+*.surrealkv
+*.surrealkv/
+*.db
+*.sqlite
+*.sqlite3
+
+# Vite
+vite.config.js.timestamp-*
+vite.config.ts.timestamp-*
+
+# Terraform state, caches & secret tfvars
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+crash.log
+crash.*.log
