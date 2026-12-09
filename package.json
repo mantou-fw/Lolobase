@@ -18,6 +18,9 @@
 		"test:unit": "vitest",
 		"test": "npm run test:unit -- --run",
 		"deploy:proxmox": "powershell -ExecutionPolicy Bypass -File scripts/deploy-proxmox.ps1",
+		"desktop:test": "powershell -ExecutionPolicy Bypass -Command \"$env:PATH='C:\\Program Files\\Go\\bin;'+$env:PATH; Set-Location desktop; go test ./...\"",
+		"desktop:build": "powershell -ExecutionPolicy Bypass -File scripts/build-desktop.ps1",
+		"desktop:installer": "powershell -ExecutionPolicy Bypass -File scripts/build-desktop.ps1 -Installer",
 		"infra:plan": "terraform -chdir=infra/terraform plan",
 		"infra:apply": "terraform -chdir=infra/terraform apply"
 	},

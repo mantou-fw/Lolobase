@@ -1,0 +1,10 @@
+{
+  "name": "Lolobase",
+  "slug": "lolobase",
+  "identifier": "io.lolobase.desktop",
+  "version": "0.1.0",
+  "out": "dist",
+  "windows": {
+    "displayName": "Lolobase"
+  }
+}

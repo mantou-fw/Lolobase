@@ -16,7 +16,9 @@
 ## Key Features
 
 ### Knowledge Authoring & Organization
-- **Multi-Workspace Isolation** (`/_workspaces`, `/w/<workspace>/<path>`) — Run completely isolated knowledge bases (pages, folders, graph edges, drawings, comments, approvals, assets, and settings) inside one embedded SurrealDB instance.
+- **Multi-Workspace Isolation** (`/_workspaces`, `/w/<workspace>/<path>`) — Run completely isolated knowledge bases (pages, folders, notes, Kanban boards, graph edges, drawings, comments, approvals, assets, and settings) inside one embedded SurrealDB instance.
+- **Lightweight Notes & Daily Scratchpad** (`/_notes`) — Quick Capture, Today's Daily Note, color accents, pinning/archiving, interactive Markdown checklists, one-click promotion to formal Wiki pages, and task extraction to Kanban.
+- **Multi-Board Task Tracking Kanban** (`/_kanban`) — Customizable workflow columns with WIP limits, drag-and-drop & menu move controls, Board/List views, subtasks, due dates, assignees, Wiki/Note cross-links, and ```` ```kanban ```` Markdown embeds.
 - **Path-Routed Pages & Explicit Folder Hierarchy** (`/` and `/<any/nested/path>`) — Create nested folders directly in the sidebar, browse breadcrumbs and auto-generated Table of Contents, and keep reserved system routes cleanly separated under `/_`.
 - **Obsidian-Style Interactive Knowledge Graph** (`/_graph`) — Real-time force-directed physics canvas with node dragging, pan/zoom, live filtering, orphan toggle, physics tuning, and broken-link detection powered by SurrealDB `links_to` graph edges (`[[path/to/page]]`).
 - **Dual-Engine Hybrid Search** (`/_search` & `Ctrl+K`) — Combines **SurrealDB native Full-Text BM25** (`DEFINE ANALYZER` + `FULLTEXT BM25`) with a pure-domain **Hybrid Fuzzy Engine** supporting Damerau-Levenshtein typo tolerance (`surealkv` → `SurrealKV`), Obsidian-style subsequence acronyms (`kg` → `Knowledge Graph`), CJK 2-gram matching, and XSS-safe `<mark>` highlights.
@@ -90,6 +92,9 @@ pnpm check           # Run svelte-kit sync + svelte-check type checking
 pnpm build           # Build production Node.js bundle (@sveltejs/adapter-node)
 pnpm start           # Run production server locally (scripts/start.mjs)
 pnpm deploy:proxmox  # Run CI gate, build locally, and zero-downtime deploy to Proxmox LXC
+pnpm desktop:test    # Run Go unit tests for the MyGo desktop wrapper
+pnpm desktop:build   # Build SvelteKit + package standalone MyGo desktop app (desktop/dist/)
+pnpm desktop:installer # Package MyGo desktop app + Windows NSIS setup installer
 pnpm infra:plan      # Preview Terraform Proxmox LXC changes
 pnpm infra:apply     # Apply Terraform Proxmox LXC changes
 ```
@@ -126,6 +131,20 @@ claude mcp add --transport http wiki-kb http://127.0.0.1:5173/_mcp \
 ```
 
 Connected agents automatically receive server `instructions`, built-in MCP Prompts (`write_wiki_page`, `link_knowledge_graph`, `propose_page_update`), the `get_agent_guide` tool, and you can also download **`SKILL.md`** directly from `/_tokens`.
+
+---
+
+## Desktop App (MyGo)
+
+Lolobase ships with a pure-Go, zero-CGO desktop wrapper powered by [MyGo](https://mygo.run/zh/docs) in [`desktop/`](desktop/README.md), using each OS's built-in WebView (`WebView2` / `WKWebView` / `WebKitGTK`):
+
+- **Local Standalone Mode (default)**: Silently starts the local SvelteKit + embedded SurrealKV server on a free port with persistent data under `%AppData%\Lolobase\data` (Windows) or `~/Library/Application Support/Lolobase/data` (macOS).
+- **Remote Server Mode**: Launch directly against your Proxmox server via `--url http://192.168.0.145:3000`, `LOLOBASE_URL`, or `%AppData%\Lolobase\desktop.json`.
+
+```bash
+pnpm desktop:build       # Produces desktop/dist/windows-amd64/Lolobase.exe
+pnpm desktop:installer   # Also builds the Windows NSIS installer
+```
 
 ---
 
