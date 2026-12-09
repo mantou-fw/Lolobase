@@ -49,7 +49,31 @@ import {
 	togglePagePinned,
 	updatePage
 } from './page.service.js';
-import { searchPages } from './search.service.js';
+import {
+	createBoard,
+	createTask,
+	deleteBoard,
+	deleteTask,
+	getBoardWithTasks,
+	listWorkspaceBoards,
+	moveTask,
+	updateBoard,
+	updateTask
+} from './kanban.service.js';
+import {
+	createNote,
+	deleteNote,
+	extractNoteToKanbanTask,
+	getNoteDetail,
+	listWorkspaceNotes,
+	openOrCreateDailyNote,
+	promoteNoteToWikiPage,
+	toggleNoteArchive,
+	toggleNoteChecklistItem,
+	toggleNotePin,
+	updateNote
+} from './note.service.js';
+import { searchPages, searchWorkspaceUnified } from './search.service.js';
 import { getWorkspaceSettings, getWorkspaceStats, updateWorkspaceSettings } from './settings.service.js';
 import { deleteTagAcrossPages, listTagsWithCounts, renameTagAcrossPages } from './tag.service.js';
 import { getPageVersionHistory, restorePageVersion } from './version.service.js';
@@ -676,5 +700,300 @@ describe('embedded SurrealDB wiki services integration', () => {
 			rbacRole: adminRole
 		});
 		await deletePage('guides/mcp-created-note', 'default');
+	});
+
+	it('manages notes, daily notes, checklists, promotion to wiki pages, and Kanban extraction', async () => {
+		const created = await createNote(
+			{
+				title: 'Release Checklist',
+				content: '# Release\n- [ ] Verify SurrealKV backup\n- [ ] Smoke test Kanban',
+				tags: ['release', 'ops'],
+				color: 'amber',
+				isPinned: false,
+				linkedPagePath: ''
+			},
+			{ id: 'user:tester', name: 'Tester' },
+			'default'
+		);
+		expect(created.checklist.total).toBe(2);
+		expect(created.checklist.completed).toBe(0);
+
+		const toggled = await toggleNoteChecklistItem(created.id, 1, 'default');
+		expect(toggled.checklist.completed).toBe(1);
+		expect(toggled.content).toContain('- [x] Verify SurrealKV backup');
+
+		const pinned = await toggleNotePin(created.id, true, 'default');
+		expect(pinned.isPinned).toBe(true);
+
+		const dailyFirst = await openOrCreateDailyNote('2026-12-09', { id: 'user:tester', name: 'Tester' }, 'default');
+		expect(dailyFirst.created).toBe(true);
+		const dailySecond = await openOrCreateDailyNote('2026-12-09', { id: 'user:tester', name: 'Tester' }, 'default');
+		expect(dailySecond.created).toBe(false);
+		expect(dailySecond.note.id).toBe(dailyFirst.note.id);
+
+		const promoted = await promoteNoteToWikiPage(
+			{
+				noteId: created.id,
+				path: 'notes/release-checklist',
+				title: 'Release Checklist Wiki',
+				description: 'Promoted from note',
+				publishState: 'published'
+			},
+			'default'
+		);
+		expect(promoted.page.path).toBe('notes/release-checklist');
+		expect(promoted.note.linkedPagePath).toBe('notes/release-checklist');
+
+		const boards = await listWorkspaceBoards('default');
+		expect(boards.length).toBeGreaterThanOrEqual(1);
+		const extractedTask = await extractNoteToKanbanTask(
+			{
+				noteId: created.id,
+				boardId: boards[0].id,
+				columnId: boards[0].columns[0].id,
+				title: 'Smoke test Kanban',
+				description: 'Extracted from release note',
+				priority: 'high'
+			},
+			'Tester',
+			'default'
+		);
+		expect(extractedTask.linkedNoteId).toBe(created.id);
+
+		const archived = await toggleNoteArchive(created.id, true, 'default');
+		expect(archived.isArchived).toBe(true);
+		expect(archived.isPinned).toBe(false);
+
+		const archivedList = await listWorkspaceNotes('default', { view: 'archived' });
+		expect(archivedList.some((n) => n.id === created.id)).toBe(true);
+
+		const updated = await updateNote(
+			{
+				id: created.id,
+				title: 'Release Checklist Updated',
+				content: created.content,
+				tags: ['release'],
+				color: 'emerald',
+				linkedPagePath: 'notes/release-checklist'
+			},
+			'default'
+		);
+		expect(updated.title).toBe('Release Checklist Updated');
+
+		const fetched = await getNoteDetail(created.id, 'default');
+		expect(fetched?.color).toBe('emerald');
+
+		// Cleanup
+		await deleteTask(extractedTask.id, 'default');
+		await deleteNote(created.id, 'default');
+		await deleteNote(dailyFirst.note.id, 'default');
+		await deletePage('notes/release-checklist', 'default');
+	});
+
+	it('manages multi-board Kanban CRUD, column migration, task reordering, embeds, unified search, and MCP tools', async () => {
+		const board = await createBoard(
+			{
+				title: 'Engineering Sprint',
+				description: 'Core wiki roadmap',
+				icon: '🚀',
+				columns: [
+					{ id: 'todo', title: 'To Do', color: 'sky', wipLimit: 0, position: 0 },
+					{ id: 'doing', title: 'Doing', color: 'amber', wipLimit: 2, position: 1 },
+					{ id: 'done', title: 'Done', color: 'emerald', wipLimit: 0, position: 2 }
+				]
+			},
+			'Tester',
+			'default'
+		);
+
+		const t1 = await createTask(
+			{
+				boardId: board.id,
+				columnId: 'todo',
+				title: 'Build Desktop Packaging',
+				description: 'Evaluate MyGo WebView compatibility',
+				priority: 'high',
+				dueDate: '2026-12-20',
+				tags: ['desktop', 'mygo'],
+				assigneeId: '',
+				assigneeName: 'Alice',
+				checklist: [{ id: 'c1', text: 'Verify DnD fallback', done: true }],
+				linkedPagePath: 'home',
+				linkedNoteId: ''
+			},
+			'Tester',
+			'default'
+		);
+
+		const t2 = await createTask(
+			{
+				boardId: board.id,
+				columnId: 'todo',
+				title: 'Polish Note Editor',
+				description: 'Add split preview and daily note shortcut',
+				priority: 'medium',
+				dueDate: '',
+				tags: ['notes'],
+				assigneeId: '',
+				assigneeName: '',
+				checklist: [],
+				linkedPagePath: '',
+				linkedNoteId: ''
+			},
+			'Tester',
+			'default'
+		);
+
+		// Move t2 to Doing column at index 0
+		const moved = await moveTask({ id: t2.id, targetColumnId: 'doing', targetIndex: 0 }, 'default');
+		expect(moved.tasks.find((t) => t.id === t2.id)?.columnId).toBe('doing');
+		expect(moved.tasks.find((t) => t.id === t1.id)?.position).toBe(0);
+
+		// Update task details
+		const updatedTask = await updateTask(
+			{
+				id: t1.id,
+				columnId: 'doing',
+				title: 'Build Desktop Packaging v1',
+				description: t1.description,
+				priority: 'urgent',
+				dueDate: t1.dueDate,
+				tags: t1.tags,
+				assigneeId: '',
+				assigneeName: 'Alice',
+				checklist: t1.checklist,
+				linkedPagePath: 'home',
+				linkedNoteId: ''
+			},
+			'default'
+		);
+		expect(updatedTask.priority).toBe('urgent');
+		expect(updatedTask.columnId).toBe('doing');
+
+		// Remove "doing" column and verify tasks migrate safely to first remaining column ("todo")
+		const updatedBoard = await updateBoard(
+			{
+				id: board.id,
+				title: 'Engineering Sprint',
+				description: board.description,
+				icon: '🚀',
+				columns: [
+					{ id: 'todo', title: 'To Do', color: 'sky', wipLimit: 0, position: 0 },
+					{ id: 'done', title: 'Done', color: 'emerald', wipLimit: 0, position: 1 }
+				]
+			},
+			'default'
+		);
+		expect(updatedBoard.columns.map((c) => c.id)).toEqual(['todo', 'done']);
+		const boardDetail = await getBoardWithTasks(board.id, 'default');
+		expect(boardDetail?.tasks.every((t) => t.columnId === 'todo')).toBe(true);
+
+		// Verify Markdown ```kanban and ```note embed blocks survive HTML sanitization
+		const renderedEmbed = renderMarkdownDocument(
+			`\`\`\`kanban\n${board.id}\n\`\`\`\n\n\`\`\`note\nnote:demo123\n\`\`\``
+		);
+		expect(renderedEmbed.html).toContain(`data-kanban-board-id="${board.id}"`);
+		expect(renderedEmbed.html).toContain('data-note-id="note:demo123"');
+
+		// Verify unified search finds tasks and notes alongside pages
+		const quickNote = await createNote(
+			{
+				title: 'MyGo Packaging Notes',
+				content: 'Notes about native WebView packaging',
+				tags: ['desktop'],
+				color: 'sky',
+				isPinned: false,
+				linkedPagePath: ''
+			},
+			{ id: 'user:tester', name: 'Tester' },
+			'default'
+		);
+
+		const unified = await searchWorkspaceUnified(
+			{ query: 'MyGo', scope: 'all', tags: [], publishState: 'all', limit: 20 },
+			'default'
+		);
+		expect(unified.some((item) => item.kind === 'note' && item.id === quickNote.id)).toBe(true);
+		expect(unified.some((item) => item.kind === 'task' && item.id === t1.id)).toBe(true);
+
+		// Verify backup includes notes & kanban records
+		const backup = await createWorkspaceBackup('default');
+		expect(backup.formatVersion).toBe(3);
+		expect(backup.notes.some((n) => n.id === quickNote.id)).toBe(true);
+		expect(backup.kanbanBoards.some((b) => b.id === board.id)).toBe(true);
+		expect(backup.kanbanTasks.some((t) => t.id === t1.id)).toBe(true);
+
+		// Verify MCP tools for Notes & Kanban
+		const mcpUser = await registerUser({
+			email: 'mcp-notes-kanban@example.com',
+			name: 'MCP Ops',
+			password: 'password123'
+		});
+		const editorRole = await resolveRoleBySlug('editor');
+		expect(editorRole?.permissions).toContain('notes:write');
+		expect(editorRole?.permissions).toContain('tasks:write');
+
+		const issued = await createMcpToken(
+			{
+				name: 'Notes & Kanban Agent',
+				workspaceId: 'default',
+				scopes: ['mcp:read', 'mcp:write', 'notes:read', 'notes:write', 'tasks:read', 'tasks:write'],
+				expirationPreset: '24h',
+				customExpiresAt: ''
+			},
+			{ id: mcpUser.user.id, name: mcpUser.user.name, role: 'editor', rbacRole: editorRole ?? undefined }
+		);
+		const auth = await authenticateMcpBearerToken(`Bearer ${issued.plaintextToken}`);
+		expect(auth.ok).toBe(true);
+		if (auth.ok) {
+			const toolsList = await handleMcpRpcMessage(auth.context, {
+				jsonrpc: '2.0',
+				id: 101,
+				method: 'tools/list'
+			});
+			const names = ((toolsList?.result as { tools: Array<{ name: string }> })?.tools ?? []).map(
+				(t) => t.name
+			);
+			expect(names).toContain('create_note');
+			expect(names).toContain('list_kanban_boards');
+			expect(names).toContain('create_kanban_task');
+			expect(names).toContain('move_kanban_task');
+
+			const mcpNoteRes = await handleMcpRpcMessage(auth.context, {
+				jsonrpc: '2.0',
+				id: 102,
+				method: 'tools/call',
+				params: {
+					name: 'create_note',
+					arguments: { title: 'Agent Scratchpad', content: '- [ ] Check logs' }
+				}
+			});
+			expect((mcpNoteRes?.result as { isError?: boolean })?.isError).toBeUndefined();
+
+			const mcpTaskRes = await handleMcpRpcMessage(auth.context, {
+				jsonrpc: '2.0',
+				id: 103,
+				method: 'tools/call',
+				params: {
+					name: 'create_kanban_task',
+					arguments: {
+						boardId: board.id,
+						columnId: 'todo',
+						title: 'Agent Task',
+						priority: 'high'
+					}
+				}
+			});
+			expect((mcpTaskRes?.result as { isError?: boolean })?.isError).toBeUndefined();
+		}
+
+		// Clean up
+		await deleteMcpToken(issued.token.id, {
+			id: mcpUser.user.id,
+			name: mcpUser.user.name,
+			role: 'admin'
+		});
+		await deleteNote(quickNote.id, 'default');
+		await deleteBoard(board.id, 'default');
 	});
 });

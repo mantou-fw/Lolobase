@@ -18,8 +18,10 @@ import {
 import { deleteCommentsByWorkspace } from '../repositories/comment.repo.js';
 import { deleteDrawingsByWorkspace } from '../repositories/drawing.repo.js';
 import { deleteFoldersByWorkspace } from '../repositories/folder.repo.js';
+import { deleteKanbanByWorkspace } from '../repositories/kanban.repo.js';
 import { deleteLinksByWorkspace } from '../repositories/link.repo.js';
 import { deleteMcpTokensByWorkspace } from '../repositories/mcp-token.repo.js';
+import { deleteNotesByWorkspace } from '../repositories/note.repo.js';
 import { countPagesByWorkspace, deletePagesByWorkspace } from '../repositories/page.repo.js';
 import { deleteVersionsByWorkspace } from '../repositories/version.repo.js';
 import {
@@ -146,6 +148,8 @@ export async function deleteWorkspace(slug: string): Promise<{ deletedSlug: stri
 	await deleteCommentsByWorkspace(existing.slug);
 	await deleteProposalsByWorkspace(existing.slug);
 	await deleteDrawingsByWorkspace(existing.slug);
+	await deleteNotesByWorkspace(existing.slug);
+	await deleteKanbanByWorkspace(existing.slug);
 	await deleteFoldersByWorkspace(existing.slug);
 	await deleteMcpTokensByWorkspace(existing.slug);
 	await deleteVersionsByWorkspace(existing.slug);

@@ -10,6 +10,8 @@ export const ALL_PERMISSIONS = [
 	'approvals:submit',
 	'approvals:review',
 	'drawings:write',
+	'notes:write',
+	'tasks:write',
 	'assets:write',
 	'mcp:use',
 	'workspaces:manage',
@@ -80,6 +82,13 @@ export const PERMISSION_GROUPS: PermissionGroupMeta[] = [
 			{ permission: 'comments:moderate', label: 'Moderate Comments', description: 'Resolve or delete any user comment' },
 			{ permission: 'approvals:submit', label: 'Submit Edit Proposals', description: 'Propose page edits for admin/reviewer approval' },
 			{ permission: 'approvals:review', label: 'Review Approvals', description: 'Approve or reject pending edit proposals' }
+		]
+	},
+	{
+		group: 'Notes & Kanban',
+		items: [
+			{ permission: 'notes:write', label: 'Manage Notes', description: 'Create, edit, pin, archive, and delete quick & daily notes' },
+			{ permission: 'tasks:write', label: 'Manage Kanban & Tasks', description: 'Create boards, customize columns, and add, move, or edit task cards' }
 		]
 	},
 	{

@@ -6,9 +6,11 @@
 		FolderTree,
 		GitPullRequest,
 		Home,
+		Kanban,
 		Network,
 		PenTool,
 		Search,
+		StickyNote,
 		Tags
 	} from '@lucide/svelte';
 	import CreateFolderDialog from '#lib/components/folder/CreateFolderDialog.svelte';
@@ -35,6 +37,8 @@
 
 	const primaryLinks = [
 		{ href: '/', label: 'Home', icon: Home },
+		{ href: '/_notes', label: 'Notes', icon: StickyNote },
+		{ href: '/_kanban', label: 'Kanban', icon: Kanban },
 		{ href: '/_search', label: 'Search', icon: Search },
 		{ href: '/_tags', label: 'Tags', icon: Tags },
 		{ href: '/_graph', label: 'Knowledge Graph', icon: Network },

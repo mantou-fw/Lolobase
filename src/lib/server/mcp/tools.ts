@@ -1,10 +1,31 @@
 import { buildWikiKbSkillMarkdown } from '../../domain/mcp/mcp-guide.js';
+import {
+	createTaskSchema,
+	moveTaskSchema,
+	updateTaskSchema
+} from '../../domain/kanban/kanban.schema.js';
+import { createNoteSchema, updateNoteSchema } from '../../domain/note/note.schema.js';
 import { normalizePagePath } from '../../domain/page/page-path.js';
 import { createPageSchema, pagePathSchema, searchPagesSchema } from '../../domain/page/page.schema.js';
 import { canAccessPage } from '../../domain/rbac/rbac.policy.js';
 import { submitEditProposal } from '../services/approval.service.js';
 import { addPageComment, getPageCommentThreads } from '../services/comment.service.js';
 import { buildKnowledgeGraph } from '../services/graph.service.js';
+import {
+	createTask,
+	deleteTask,
+	getBoardWithTasks,
+	listWorkspaceBoards,
+	moveTask,
+	updateTask
+} from '../services/kanban.service.js';
+import {
+	createNote,
+	deleteNote,
+	getNoteDetail,
+	listWorkspaceNotes,
+	updateNote
+} from '../services/note.service.js';
 import {
 	createPage,
 	getPageDetailByPath,
@@ -344,6 +365,342 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 				ctx.workspaceId
 			);
 			return { proposalId: proposal.id, status: proposal.status, pagePath: proposal.pagePath };
+		}
+	},
+	{
+		name: 'list_notes',
+		description: 'List quick notes and daily notes in the workspace.',
+		readOnly: true,
+		requiredScopes: ['mcp:read', 'notes:read'],
+		requiredPermissions: ['pages:read'],
+		inputSchema: {
+			type: 'object',
+			properties: {
+				view: {
+					type: 'string',
+					enum: ['active', 'pinned', 'daily', 'archived', 'all'],
+					description: 'Filter notes by view (default: active)'
+				},
+				tag: { type: 'string', description: 'Optional lowercase tag filter' },
+				query: { type: 'string', description: 'Optional substring filter' }
+			}
+		},
+		execute: async (ctx, args) => {
+			const viewRaw = typeof args.view === 'string' ? args.view : 'active';
+			const view = ['active', 'pinned', 'daily', 'archived', 'all'].includes(viewRaw)
+				? (viewRaw as 'active' | 'pinned' | 'daily' | 'archived' | 'all')
+				: 'active';
+			return listWorkspaceNotes(ctx.workspaceId, {
+				view,
+				tag: typeof args.tag === 'string' ? args.tag : '',
+				query: typeof args.query === 'string' ? args.query : ''
+			});
+		}
+	},
+	{
+		name: 'get_note',
+		description: 'Read a note by its record ID including full Markdown content and checklist items.',
+		readOnly: true,
+		requiredScopes: ['mcp:read', 'notes:read'],
+		requiredPermissions: ['pages:read'],
+		inputSchema: {
+			type: 'object',
+			required: ['id'],
+			properties: {
+				id: { type: 'string', description: 'Note record ID (e.g. "note:...")' }
+			}
+		},
+		execute: async (ctx, args) => {
+			const id = String(args.id ?? '').trim();
+			if (!id) throw new McpToolError('Note id is required');
+			const note = await getNoteDetail(id, ctx.workspaceId);
+			if (!note) throw new McpToolError(`Note not found: ${id}`);
+			return {
+				id: note.id,
+				title: note.title,
+				content: note.content,
+				tags: note.tags,
+				color: note.color,
+				isPinned: note.isPinned,
+				isArchived: note.isArchived,
+				isDaily: note.isDaily,
+				dailyDate: note.dailyDate,
+				linkedPagePath: note.linkedPagePath,
+				checklist: note.checklist,
+				updatedAt: note.updatedAt
+			};
+		}
+	},
+	{
+		name: 'create_note',
+		description: 'Create a new quick note in the workspace.',
+		readOnly: false,
+		requiredScopes: ['mcp:write', 'notes:write'],
+		requiredPermissions: ['notes:write'],
+		inputSchema: {
+			type: 'object',
+			properties: {
+				title: { type: 'string', description: 'Note title' },
+				content: { type: 'string', description: 'Markdown body (supports - [ ] checklists)' },
+				tags: { type: 'array', items: { type: 'string' }, description: 'Optional tags' },
+				color: {
+					type: 'string',
+					enum: ['default', 'amber', 'emerald', 'sky', 'violet', 'rose'],
+					description: 'Optional color accent'
+				},
+				isPinned: { type: 'boolean', description: 'Pin note to top' },
+				linkedPagePath: { type: 'string', description: 'Optional linked wiki page path' }
+			}
+		},
+		execute: async (ctx, args) => {
+			const parsed = createNoteSchema.safeParse({
+				title: args.title,
+				content: args.content,
+				tags: args.tags,
+				color: args.color,
+				isPinned: args.isPinned,
+				linkedPagePath: args.linkedPagePath
+			});
+			if (!parsed.success) {
+				throw new McpToolError(parsed.error.issues[0]?.message || 'Invalid note payload');
+			}
+			const created = await createNote(
+				parsed.data,
+				{ id: ctx.user.id, name: `${ctx.user.name} (MCP)` },
+				ctx.workspaceId
+			);
+			return { id: created.id, title: created.title, updatedAt: created.updatedAt };
+		}
+	},
+	{
+		name: 'update_note',
+		description: 'Update an existing workspace note.',
+		readOnly: false,
+		requiredScopes: ['mcp:write', 'notes:write'],
+		requiredPermissions: ['notes:write'],
+		inputSchema: {
+			type: 'object',
+			required: ['id'],
+			properties: {
+				id: { type: 'string', description: 'Note record ID' },
+				title: { type: 'string' },
+				content: { type: 'string' },
+				tags: { type: 'array', items: { type: 'string' } },
+				color: { type: 'string', enum: ['default', 'amber', 'emerald', 'sky', 'violet', 'rose'] },
+				isPinned: { type: 'boolean' },
+				isArchived: { type: 'boolean' },
+				linkedPagePath: { type: 'string' }
+			}
+		},
+		execute: async (ctx, args) => {
+			const id = String(args.id ?? '').trim();
+			const existing = await getNoteDetail(id, ctx.workspaceId);
+			if (!existing) throw new McpToolError(`Note not found: ${id}`);
+
+			const parsed = updateNoteSchema.safeParse({
+				id,
+				title: typeof args.title === 'string' ? args.title : existing.title,
+				content: typeof args.content === 'string' ? args.content : existing.content,
+				tags: Array.isArray(args.tags) ? args.tags : existing.tags,
+				color: typeof args.color === 'string' ? args.color : existing.color,
+				isPinned: typeof args.isPinned === 'boolean' ? args.isPinned : existing.isPinned,
+				isArchived: typeof args.isArchived === 'boolean' ? args.isArchived : existing.isArchived,
+				linkedPagePath:
+					typeof args.linkedPagePath === 'string' ? args.linkedPagePath : existing.linkedPagePath
+			});
+			if (!parsed.success) {
+				throw new McpToolError(parsed.error.issues[0]?.message || 'Invalid note update payload');
+			}
+			const updated = await updateNote(parsed.data, ctx.workspaceId);
+			return { id: updated.id, title: updated.title, updatedAt: updated.updatedAt };
+		}
+	},
+	{
+		name: 'delete_note',
+		description: 'Permanently delete a note by ID.',
+		readOnly: false,
+		requiredScopes: ['mcp:write', 'notes:write'],
+		requiredPermissions: ['notes:write'],
+		inputSchema: {
+			type: 'object',
+			required: ['id'],
+			properties: {
+				id: { type: 'string', description: 'Note record ID' }
+			}
+		},
+		execute: async (ctx, args) => {
+			const id = String(args.id ?? '').trim();
+			if (!id) throw new McpToolError('Note id is required');
+			return deleteNote(id, ctx.workspaceId);
+		}
+	},
+	{
+		name: 'list_kanban_boards',
+		description: 'List all Kanban boards and their columns and summary counts in the workspace.',
+		readOnly: true,
+		requiredScopes: ['mcp:read', 'tasks:read'],
+		requiredPermissions: ['pages:read'],
+		inputSchema: {
+			type: 'object',
+			properties: {}
+		},
+		execute: async (ctx) => listWorkspaceBoards(ctx.workspaceId)
+	},
+	{
+		name: 'get_kanban_board',
+		description: 'Get a Kanban board with its columns and ordered task cards.',
+		readOnly: true,
+		requiredScopes: ['mcp:read', 'tasks:read'],
+		requiredPermissions: ['pages:read'],
+		inputSchema: {
+			type: 'object',
+			required: ['boardId'],
+			properties: {
+				boardId: { type: 'string', description: 'Kanban board ID (e.g. "kanban_board:...")' }
+			}
+		},
+		execute: async (ctx, args) => {
+			const boardId = String(args.boardId ?? '').trim();
+			if (!boardId) throw new McpToolError('boardId is required');
+			const result = await getBoardWithTasks(boardId, ctx.workspaceId);
+			if (!result) throw new McpToolError(`Kanban board not found: ${boardId}`);
+			return result;
+		}
+	},
+	{
+		name: 'create_kanban_task',
+		description: 'Create a new task card on a Kanban board column.',
+		readOnly: false,
+		requiredScopes: ['mcp:write', 'tasks:write'],
+		requiredPermissions: ['tasks:write'],
+		inputSchema: {
+			type: 'object',
+			required: ['boardId', 'columnId', 'title'],
+			properties: {
+				boardId: { type: 'string', description: 'Target Kanban board ID' },
+				columnId: { type: 'string', description: 'Target column ID (e.g. "todo", "in-progress")' },
+				title: { type: 'string', description: 'Task card title' },
+				description: { type: 'string', description: 'Optional Markdown task description' },
+				priority: { type: 'string', enum: ['low', 'medium', 'high', 'urgent'] },
+				dueDate: { type: 'string', description: 'Optional YYYY-MM-DD due date' },
+				tags: { type: 'array', items: { type: 'string' } },
+				assigneeName: { type: 'string', description: 'Optional assignee display name' },
+				linkedPagePath: { type: 'string', description: 'Optional linked wiki page path' },
+				linkedNoteId: { type: 'string', description: 'Optional linked note ID' }
+			}
+		},
+		execute: async (ctx, args) => {
+			const parsed = createTaskSchema.safeParse({
+				boardId: args.boardId,
+				columnId: args.columnId,
+				title: args.title,
+				description: args.description,
+				priority: args.priority,
+				dueDate: args.dueDate,
+				tags: args.tags,
+				assigneeName: args.assigneeName,
+				linkedPagePath: args.linkedPagePath,
+				linkedNoteId: args.linkedNoteId
+			});
+			if (!parsed.success) {
+				throw new McpToolError(parsed.error.issues[0]?.message || 'Invalid task payload');
+			}
+			return createTask(parsed.data, `${ctx.user.name} (MCP)`, ctx.workspaceId);
+		}
+	},
+	{
+		name: 'update_kanban_task',
+		description: 'Update an existing Kanban task card fields (title, description, priority, due date, tags, checklist, or column).',
+		readOnly: false,
+		requiredScopes: ['mcp:write', 'tasks:write'],
+		requiredPermissions: ['tasks:write'],
+		inputSchema: {
+			type: 'object',
+			required: ['id', 'title'],
+			properties: {
+				id: { type: 'string', description: 'Task record ID' },
+				title: { type: 'string' },
+				columnId: { type: 'string' },
+				description: { type: 'string' },
+				priority: { type: 'string', enum: ['low', 'medium', 'high', 'urgent'] },
+				dueDate: { type: 'string' },
+				tags: { type: 'array', items: { type: 'string' } },
+				assigneeId: { type: 'string' },
+				assigneeName: { type: 'string' },
+				linkedPagePath: { type: 'string' },
+				linkedNoteId: { type: 'string' }
+			}
+		},
+		execute: async (ctx, args) => {
+			const parsed = updateTaskSchema.safeParse({
+				id: args.id,
+				columnId: args.columnId,
+				title: args.title,
+				description: args.description,
+				priority: args.priority,
+				dueDate: args.dueDate,
+				tags: args.tags,
+				assigneeId: args.assigneeId,
+				assigneeName: args.assigneeName,
+				linkedPagePath: args.linkedPagePath,
+				linkedNoteId: args.linkedNoteId
+			});
+			if (!parsed.success) {
+				throw new McpToolError(parsed.error.issues[0]?.message || 'Invalid task update payload');
+			}
+			return updateTask(parsed.data, ctx.workspaceId);
+		}
+	},
+	{
+		name: 'move_kanban_task',
+		description: 'Move a Kanban task card to another column and/or position index.',
+		readOnly: false,
+		requiredScopes: ['mcp:write', 'tasks:write'],
+		requiredPermissions: ['tasks:write'],
+		inputSchema: {
+			type: 'object',
+			required: ['id', 'targetColumnId'],
+			properties: {
+				id: { type: 'string', description: 'Task record ID' },
+				targetColumnId: { type: 'string', description: 'Destination column ID' },
+				targetIndex: { type: 'number', description: '0-based target index in destination column (default 0)' }
+			}
+		},
+		execute: async (ctx, args) => {
+			const parsed = moveTaskSchema.safeParse({
+				id: args.id,
+				targetColumnId: args.targetColumnId,
+				targetIndex: typeof args.targetIndex === 'number' ? args.targetIndex : 0
+			});
+			if (!parsed.success) {
+				throw new McpToolError(parsed.error.issues[0]?.message || 'Invalid move payload');
+			}
+			const updated = await moveTask(parsed.data, ctx.workspaceId);
+			return {
+				boardId: updated.board.id,
+				taskCount: updated.board.taskCount,
+				movedTaskId: parsed.data.id,
+				targetColumnId: parsed.data.targetColumnId
+			};
+		}
+	},
+	{
+		name: 'delete_kanban_task',
+		description: 'Permanently delete a Kanban task card by ID.',
+		readOnly: false,
+		requiredScopes: ['mcp:write', 'tasks:write'],
+		requiredPermissions: ['tasks:write'],
+		inputSchema: {
+			type: 'object',
+			required: ['id'],
+			properties: {
+				id: { type: 'string', description: 'Task record ID' }
+			}
+		},
+		execute: async (ctx, args) => {
+			const id = String(args.id ?? '').trim();
+			if (!id) throw new McpToolError('Task id is required');
+			return deleteTask(id, ctx.workspaceId);
 		}
 	}
 ];

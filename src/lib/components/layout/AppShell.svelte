@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { page } from '$app/state';
 	import type { Snippet } from 'svelte';
 	import * as Sheet from '#lib/components/ui/sheet/index.js';
 	import { Toaster } from '#lib/components/ui/sonner/index.js';
@@ -14,6 +15,10 @@
 
 	let mobileNavOpen = $state(false);
 	let commandOpen = $state(false);
+
+	let isWideWorkspaceRoute = $derived(
+		page.url.pathname.startsWith('/_kanban') || page.url.pathname.startsWith('/_notes')
+	);
 </script>
 
 <div class="flex min-h-screen flex-col bg-background text-foreground">
@@ -30,7 +35,7 @@
 		</div>
 
 		<main class="min-w-0 flex-1 px-4 py-6 sm:px-8">
-			<div class="mx-auto w-full max-w-6xl">
+			<div class="mx-auto w-full {isWideWorkspaceRoute ? 'max-w-[1600px]' : 'max-w-6xl'}">
 				{@render children()}
 			</div>
 		</main>

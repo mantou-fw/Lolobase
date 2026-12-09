@@ -35,7 +35,13 @@
 		onCreated
 	}: Props = $props();
 
-	const READ_ONLY_SCOPES: McpScope[] = ['mcp:read', 'pages:read', 'comments:read'];
+	const READ_ONLY_SCOPES: McpScope[] = [
+		'mcp:read',
+		'pages:read',
+		'comments:read',
+		'notes:read',
+		'tasks:read'
+	];
 	const FULL_ACCESS_SCOPES: McpScope[] = [
 		'mcp:read',
 		'mcp:write',
@@ -43,7 +49,11 @@
 		'pages:write',
 		'comments:read',
 		'comments:write',
-		'approvals:submit'
+		'approvals:submit',
+		'notes:read',
+		'notes:write',
+		'tasks:read',
+		'tasks:write'
 	];
 
 	function defaultCustomDatetimeLocal(): string {

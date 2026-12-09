@@ -38,6 +38,8 @@ export const SYSTEM_ROLE_SEEDS: BuiltInRoleSeed[] = [
 			'comments:write',
 			'approvals:submit',
 			'drawings:write',
+			'notes:write',
+			'tasks:write',
 			'assets:write',
 			'mcp:use'
 		],
@@ -56,6 +58,8 @@ export const SYSTEM_ROLE_SEEDS: BuiltInRoleSeed[] = [
 			'comments:moderate',
 			'approvals:submit',
 			'approvals:review',
+			'notes:write',
+			'tasks:write',
 			'mcp:use'
 		],
 		pageRules: [],

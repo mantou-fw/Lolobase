@@ -5,7 +5,8 @@ export const MCP_SERVER_INSTRUCTIONS = [
 	'Always inspect existing pages first (`list_pages`, `search_pages`, `get_knowledge_graph`) before creating or updating content to avoid duplicate paths and to link related articles.',
 	'Page paths MUST be lowercase slash-separated slugs without a leading slash (e.g. "architecture/auth-flow", "guides/deployment").',
 	'Connect related pages in the Obsidian-style Knowledge Graph using `[[path/to/page]]` or `[[path/to/page|Display Title]]` wikilinks.',
-	'Supported rich Markdown blocks: Mermaid (```mermaid), KaTeX math ($...$ / $$...$$), PlantUML (```plantuml), Kroki diagrams (```graphviz, ```d2, ```erd, ```kroki:<type>), and Excalidraw embeds (```excalidraw).',
+	'Supported rich Markdown blocks: Mermaid (```mermaid), KaTeX math ($...$ / $$...$$), PlantUML (```plantuml), Kroki diagrams (```graphviz, ```d2, ```erd, ```kroki:<type>), Excalidraw embeds (```excalidraw), Kanban embeds (```kanban), and Note embeds (```note).',
+	'Workspace also supports lightweight Notes (`list_notes`, `create_note`, `update_note`) and multi-board Kanban task tracking (`list_kanban_boards`, `get_kanban_board`, `create_kanban_task`, `move_kanban_task`).',
 	'When modifying sensitive or review-gated pages (or if your token lacks `pages:write`), use `submit_edit_proposal` so a human reviewer can approve your diff in /_approvals.',
 	'Call `get_agent_guide` or read resource `wiki://_guide/agent-instructions` for the complete authoring playbook.'
 ].join('\n');
@@ -172,11 +173,13 @@ The Wiki KB automatically indexes \`[[...]]\` links into SurrealDB \`links_to\` 
 | **PlantUML** | \`\`\`plantuml ... \`\`\` |
 | **Kroki** | \`\`\`graphviz\`, \`\`\`d2\`, \`\`\`erd\`, or \`\`\`kroki:<diagram-type>\` |
 | **Excalidraw Embed** | \`\`\`excalidraw\` containing a saved drawing ID |
+| **Kanban Board Embed** | \`\`\`kanban\` containing a \`kanban_board:...\` ID |
+| **Note Embed** | \`\`\`note\` containing a \`note:...\` ID |
 
 ## 5. Available MCP Tools Reference
 
-- **Read**: \`get_agent_guide\`, \`list_pages\`, \`search_pages\`, \`get_page\`, \`list_tags\`, \`get_knowledge_graph\`, \`get_page_comments\`
-- **Write**: \`create_page\`, \`update_page\`, \`add_comment\`, \`submit_edit_proposal\`
+- **Read**: \`get_agent_guide\`, \`list_pages\`, \`search_pages\`, \`get_page\`, \`list_tags\`, \`get_knowledge_graph\`, \`get_page_comments\`, \`list_notes\`, \`get_note\`, \`list_kanban_boards\`, \`get_kanban_board\`
+- **Write**: \`create_page\`, \`update_page\`, \`add_comment\`, \`submit_edit_proposal\`, \`create_note\`, \`update_note\`, \`delete_note\`, \`create_kanban_task\`, \`update_kanban_task\`, \`move_kanban_task\`, \`delete_kanban_task\`
 - **Resources**: \`wiki://<workspace>/<path>\` and \`wiki://_guide/agent-instructions\`
 - **Prompts**: \`write_wiki_page\`, \`link_knowledge_graph\`, \`propose_page_update\`
 `;

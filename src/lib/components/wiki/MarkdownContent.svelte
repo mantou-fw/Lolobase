@@ -5,6 +5,8 @@
 	import { parseExcalidrawScene } from '#lib/domain/drawing/drawing.schema.js';
 	import { renderExcalidrawSceneToSvg } from '#lib/domain/drawing/excalidraw-svg.js';
 	import { fetchDrawingById } from '#lib/remote/drawings.remote.js';
+	import { fetchKanbanBoardById } from '#lib/remote/kanban.remote.js';
+	import { fetchNoteById } from '#lib/remote/notes.remote.js';
 
 	interface Props {
 		html: string;
@@ -86,6 +88,212 @@
 		}
 	}
 
+	function createEl<K extends keyof HTMLElementTagNameMap>(
+		tag: K,
+		className?: string,
+		textContent?: string
+	): HTMLElementTagNameMap[K] {
+		const node = document.createElement(tag);
+		if (className) node.className = className;
+		if (textContent !== undefined) node.textContent = textContent;
+		return node;
+	}
+
+	async function hydrateKanbanBlocks(root: HTMLElement) {
+		const blocks = root.querySelectorAll<HTMLElement>('.wiki-kanban[data-kanban-board-id]');
+		if (blocks.length === 0) return;
+
+		for (const block of blocks) {
+			const boardId = block.dataset.kanbanBoardId;
+			if (!boardId) continue;
+
+			try {
+				const data = await fetchKanbanBoardById(boardId);
+				block.replaceChildren();
+				if (!data) {
+					block.appendChild(
+						createEl(
+							'div',
+							'my-4 rounded-lg border border-dashed border-border p-4 text-xs text-muted-foreground',
+							`Kanban board "${boardId}" not found in this workspace.`
+						)
+					);
+					continue;
+				}
+
+				const card = createEl(
+					'div',
+					'not-prose my-4 overflow-hidden rounded-lg border border-border bg-card'
+				);
+				const header = createEl(
+					'div',
+					'flex items-center justify-between gap-2 border-b border-border bg-muted/40 px-3 py-2 text-xs'
+				);
+				const titleWrap = createEl('div', 'flex items-center gap-2 font-medium text-foreground');
+				titleWrap.appendChild(createEl('span', undefined, data.board.icon || '📋'));
+				titleWrap.appendChild(createEl('span', undefined, data.board.title));
+				titleWrap.appendChild(
+					createEl(
+						'span',
+						'rounded bg-secondary px-1.5 py-0.5 text-[10px] text-secondary-foreground',
+						`${data.board.taskCount} tasks`
+					)
+				);
+
+				const link = createEl('a', 'font-medium text-primary hover:underline', 'Open Kanban Board');
+				link.href = `/_kanban/${encodeURIComponent(data.board.id)}`;
+				header.append(titleWrap, link);
+
+				const grid = createEl(
+					'div',
+					'grid gap-2.5 overflow-x-auto p-3 sm:grid-cols-2 lg:grid-cols-4'
+				);
+
+				for (const col of data.board.columns) {
+					const colTasks = data.tasks
+						.filter((task) => task.columnId === col.id)
+						.sort((a, b) => a.position - b.position);
+					const colEl = createEl(
+						'div',
+						'min-w-[180px] rounded-md border border-border bg-muted/25 p-2'
+					);
+					const colHead = createEl(
+						'div',
+						'mb-2 flex items-center justify-between text-xs font-semibold text-foreground'
+					);
+					colHead.appendChild(createEl('span', 'truncate', col.title));
+					colHead.appendChild(
+						createEl(
+							'span',
+							'rounded bg-background px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground',
+							String(colTasks.length)
+						)
+					);
+					colEl.appendChild(colHead);
+
+					if (colTasks.length === 0) {
+						colEl.appendChild(
+							createEl('p', 'py-2 text-[11px] text-muted-foreground', 'No tasks')
+						);
+					} else {
+						const list = createEl('div', 'space-y-1.5');
+						for (const task of colTasks.slice(0, 5)) {
+							const item = createEl(
+								'a',
+								'block rounded border border-border bg-background px-2 py-1.5 text-xs transition-colors hover:border-primary/40'
+							);
+							item.href = `/_kanban/${encodeURIComponent(data.board.id)}?task=${encodeURIComponent(task.id)}`;
+							item.appendChild(createEl('div', 'truncate font-medium text-foreground', task.title));
+							const meta = [task.priority.toUpperCase()];
+							if (task.dueDate) meta.push(task.dueDate);
+							if (task.assigneeName) meta.push(task.assigneeName);
+							item.appendChild(
+								createEl('div', 'mt-0.5 truncate text-[10px] text-muted-foreground', meta.join(' · '))
+							);
+							list.appendChild(item);
+						}
+						if (colTasks.length > 5) {
+							list.appendChild(
+								createEl(
+									'p',
+									'pt-1 text-[10px] text-muted-foreground',
+									`+${colTasks.length - 5} more tasks`
+								)
+							);
+						}
+						colEl.appendChild(list);
+					}
+					grid.appendChild(colEl);
+				}
+
+				card.append(header, grid);
+				block.appendChild(card);
+			} catch {
+				block.replaceChildren(
+					createEl(
+						'div',
+						'my-4 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive',
+						'Unable to render Kanban board embed.'
+					)
+				);
+			}
+		}
+	}
+
+	async function hydrateNoteBlocks(root: HTMLElement) {
+		const blocks = root.querySelectorAll<HTMLElement>('.wiki-note[data-note-id]');
+		if (blocks.length === 0) return;
+
+		for (const block of blocks) {
+			const noteId = block.dataset.noteId;
+			if (!noteId) continue;
+
+			try {
+				const note = await fetchNoteById(noteId);
+				block.replaceChildren();
+				if (!note) {
+					block.appendChild(
+						createEl(
+							'div',
+							'my-4 rounded-lg border border-dashed border-border p-4 text-xs text-muted-foreground',
+							`Note "${noteId}" not found in this workspace.`
+						)
+					);
+					continue;
+				}
+
+				const card = createEl(
+					'div',
+					'not-prose my-4 overflow-hidden rounded-lg border border-border bg-card'
+				);
+				const header = createEl(
+					'div',
+					'flex items-center justify-between gap-2 border-b border-border bg-muted/40 px-3 py-2 text-xs'
+				);
+				const titleWrap = createEl('div', 'flex items-center gap-2 font-medium text-foreground');
+				titleWrap.appendChild(createEl('span', undefined, note.isDaily ? '📅' : '📝'));
+				titleWrap.appendChild(createEl('span', undefined, note.title || 'Untitled Note'));
+				if (note.checklistTotal > 0) {
+					titleWrap.appendChild(
+						createEl(
+							'span',
+							'rounded bg-secondary px-1.5 py-0.5 text-[10px] text-secondary-foreground',
+							`${note.checklistCompleted}/${note.checklistTotal} done`
+						)
+					);
+				}
+				const link = createEl('a', 'font-medium text-primary hover:underline', 'Open Note');
+				link.href = `/_notes?id=${encodeURIComponent(note.id)}`;
+				header.append(titleWrap, link);
+
+				const body = createEl('div', 'space-y-2 p-3 text-xs text-muted-foreground');
+				body.appendChild(
+					createEl('p', 'line-clamp-3 text-foreground/90', note.excerpt || 'Empty note')
+				);
+				if (note.tags.length > 0) {
+					const tagsWrap = createEl('div', 'flex flex-wrap gap-1');
+					for (const tag of note.tags) {
+						tagsWrap.appendChild(
+							createEl('span', 'rounded border border-border px-1.5 py-0.5 text-[10px]', `#${tag}`)
+						);
+					}
+					body.appendChild(tagsWrap);
+				}
+
+				card.append(header, body);
+				block.appendChild(card);
+			} catch {
+				block.replaceChildren(
+					createEl(
+						'div',
+						'my-4 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive',
+						'Unable to render embedded note.'
+					)
+				);
+			}
+		}
+	}
+
 	function enhanceKrokiBlocks(root: HTMLElement) {
 		const blocks = root.querySelectorAll<HTMLElement>('.wiki-kroki');
 		for (const block of blocks) {
@@ -119,6 +327,8 @@
 		enhanceKrokiBlocks(el);
 		void hydrateMermaidBlocks(el, isDark);
 		void hydrateExcalidrawBlocks(el);
+		void hydrateKanbanBlocks(el);
+		void hydrateNoteBlocks(el);
 	});
 
 	function handleSelectionChange() {
