@@ -5,7 +5,11 @@ export const MCP_SCOPES = [
 	'pages:write',
 	'comments:read',
 	'comments:write',
-	'approvals:submit'
+	'approvals:submit',
+	'notes:read',
+	'notes:write',
+	'tasks:read',
+	'tasks:write'
 ] as const;
 
 export type McpScope = (typeof MCP_SCOPES)[number];
@@ -71,6 +75,26 @@ export const MCP_SCOPE_DESCRIPTIONS: McpScopeMeta[] = [
 		scope: 'approvals:submit',
 		label: 'Submit Edit Proposals',
 		description: 'Submit proposed page edits into the pending approval queue'
+	},
+	{
+		scope: 'notes:read',
+		label: 'Read Notes',
+		description: 'List and read quick notes and daily notes in the workspace'
+	},
+	{
+		scope: 'notes:write',
+		label: 'Create & Edit Notes',
+		description: 'Create, update, pin, archive, and delete workspace notes'
+	},
+	{
+		scope: 'tasks:read',
+		label: 'Read Kanban Boards & Tasks',
+		description: 'Inspect Kanban boards, columns, and task cards'
+	},
+	{
+		scope: 'tasks:write',
+		label: 'Manage Kanban Tasks',
+		description: 'Create, update, move, and delete Kanban task cards'
 	}
 ];
 

@@ -1,10 +1,12 @@
 <script lang="ts">
 	import {
 		Bold,
+		CheckSquare,
 		Code,
 		GitBranch,
 		Heading2,
 		Italic,
+		Kanban,
 		Link2,
 		List,
 		PenTool,
@@ -40,6 +42,7 @@
 		{ label: 'WikiLink', icon: Workflow, insertion: { prefix: '[[', suffix: ']]', placeholder: 'guides/getting-started' } },
 		{ label: 'Link', icon: Link2, insertion: { prefix: '[', suffix: '](https://example.com)', placeholder: 'link text' } },
 		{ label: 'List', icon: List, insertion: { prefix: '- ', placeholder: 'List item' } },
+		{ label: 'Checklist', icon: CheckSquare, insertion: { prefix: '- [ ] ', placeholder: 'Task item' } },
 		{ label: 'Quote', icon: Quote, insertion: { prefix: '> ', placeholder: 'Note or callout' } },
 		{
 			label: 'Table',
@@ -84,6 +87,15 @@
 				prefix: '\n```excalidraw\n',
 				suffix: '\n```\n',
 				placeholder: 'drawing:paste-drawing-id-here'
+			}
+		},
+		{
+			label: 'Kanban',
+			icon: Kanban,
+			insertion: {
+				prefix: '\n```kanban\n',
+				suffix: '\n```\n',
+				placeholder: 'kanban_board:paste-board-id-here'
 			}
 		}
 	];

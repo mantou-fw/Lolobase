@@ -1,11 +1,14 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import {
+		CalendarDays,
+		CheckSquare,
 		FilePlus2,
 		FileText,
 		GitPullRequest,
 		Home,
 		Image,
+		Kanban,
 		KeyRound,
 		Layers,
 		Network,
@@ -13,12 +16,13 @@
 		Search,
 		Settings,
 		ShieldCheck,
+		StickyNote,
 		Tags
 	} from '@lucide/svelte';
 	import HighlightedText from '#lib/components/search/HighlightedText.svelte';
 	import * as Command from '#lib/components/ui/command/index.js';
-	import type { SearchResult } from '#lib/domain/page/page.types.js';
-	import { searchWikiPages } from '#lib/remote/search.remote.js';
+	import type { UnifiedSearchResult } from '#lib/domain/search/unified-search.types.js';
+	import { searchWorkspaceAll } from '#lib/remote/search.remote.js';
 
 	interface Props {
 		open: boolean;
@@ -27,8 +31,12 @@
 	let { open = $bindable(false) }: Props = $props();
 
 	let searchTerm = $state('');
-	let results = $state<SearchResult[]>([]);
+	let results = $state<UnifiedSearchResult[]>([]);
 	let isLoading = $state(false);
+
+	let pageResults = $derived(results.filter((r) => r.kind === 'page'));
+	let noteResults = $derived(results.filter((r) => r.kind === 'note'));
+	let taskResults = $derived(results.filter((r) => r.kind === 'task'));
 
 	$effect(() => {
 		if (!open) return;
@@ -38,11 +46,12 @@
 
 		const timer = setTimeout(async () => {
 			try {
-				const found = await searchWikiPages({
+				const found = await searchWorkspaceAll({
 					query: term,
+					scope: 'all',
 					tags: [],
 					publishState: 'all',
-					limit: 12
+					limit: 18
 				});
 				if (!cancelled) results = found;
 			} catch {
@@ -75,41 +84,97 @@
 <svelte:window onkeydown={handleGlobalKeydown} />
 
 <Command.Dialog bind:open shouldFilter={false}>
-	<Command.Input bind:value={searchTerm} placeholder="Search pages, paths, or tags..." />
+	<Command.Input bind:value={searchTerm} placeholder="Search pages, notes, tasks, or tags..." />
 	<Command.List>
 		{#if isLoading && results.length === 0}
-			<div class="py-6 text-center text-sm text-muted-foreground">Searching knowledge base...</div>
+			<div class="py-6 text-center text-sm text-muted-foreground">Searching workspace...</div>
 		{:else if results.length === 0}
-			<Command.Empty>No matching pages found.</Command.Empty>
+			<Command.Empty>No matching pages, notes, or tasks found.</Command.Empty>
 		{:else}
-			<Command.Group heading="Pages">
-				{#each results as item (item.id)}
-					<Command.Item value={item.path} onSelect={() => navigateTo(`/${item.path}`)}>
-						<FileText class="mr-2 size-4 shrink-0 text-muted-foreground" />
-						<div class="flex min-w-0 flex-1 flex-col">
-							<span class="truncate font-medium">
-								<HighlightedText text={item.title} terms={item.matchedTerms ?? []} />
-							</span>
-							<span class="truncate text-xs text-muted-foreground">
-								/<HighlightedText text={item.path} terms={item.matchedTerms ?? []} />
-							</span>
-						</div>
-						{#if item.matchType === 'fuzzy'}
-							<span class="ml-2 shrink-0 rounded border border-border px-1 text-[10px] text-muted-foreground">
-								Fuzzy
-							</span>
-						{/if}
-					</Command.Item>
-				{/each}
-			</Command.Group>
+			{#if pageResults.length > 0}
+				<Command.Group heading="Pages">
+					{#each pageResults as item (item.id)}
+						<Command.Item value={`page-${item.id}`} onSelect={() => navigateTo(item.href)}>
+							<FileText class="mr-2 size-4 shrink-0 text-muted-foreground" />
+							<div class="flex min-w-0 flex-1 flex-col">
+								<span class="truncate font-medium">
+									<HighlightedText text={item.title} terms={item.matchedTerms ?? []} />
+								</span>
+								<span class="truncate text-xs text-muted-foreground">
+									<HighlightedText text={item.subtitle} terms={item.matchedTerms ?? []} />
+								</span>
+							</div>
+							{#if item.matchType === 'fuzzy'}
+								<span class="ml-2 shrink-0 rounded border border-border px-1 text-[10px] text-muted-foreground">
+									Fuzzy
+								</span>
+							{/if}
+						</Command.Item>
+					{/each}
+				</Command.Group>
+			{/if}
+
+			{#if noteResults.length > 0}
+				<Command.Group heading="Notes">
+					{#each noteResults as item (item.id)}
+						<Command.Item value={`note-${item.id}`} onSelect={() => navigateTo(item.href)}>
+							<StickyNote class="mr-2 size-4 shrink-0 text-amber-500" />
+							<div class="flex min-w-0 flex-1 flex-col">
+								<span class="truncate font-medium">
+									<HighlightedText text={item.title} terms={item.matchedTerms ?? []} />
+								</span>
+								<span class="truncate text-xs text-muted-foreground">{item.subtitle}</span>
+							</div>
+							{#if item.badge}
+								<span class="ml-2 shrink-0 rounded border border-border px-1 text-[10px] text-muted-foreground">
+									{item.badge}
+								</span>
+							{/if}
+						</Command.Item>
+					{/each}
+				</Command.Group>
+			{/if}
+
+			{#if taskResults.length > 0}
+				<Command.Group heading="Kanban Tasks">
+					{#each taskResults as item (item.id)}
+						<Command.Item value={`task-${item.id}`} onSelect={() => navigateTo(item.href)}>
+							<CheckSquare class="mr-2 size-4 shrink-0 text-sky-500" />
+							<div class="flex min-w-0 flex-1 flex-col">
+								<span class="truncate font-medium">
+									<HighlightedText text={item.title} terms={item.matchedTerms ?? []} />
+								</span>
+								<span class="truncate text-xs text-muted-foreground">{item.subtitle}</span>
+							</div>
+							{#if item.secondaryBadge}
+								<span class="ml-2 shrink-0 rounded border border-border px-1 text-[10px] uppercase text-muted-foreground">
+									{item.secondaryBadge}
+								</span>
+							{/if}
+						</Command.Item>
+					{/each}
+				</Command.Group>
+			{/if}
 		{/if}
 
 		<Command.Separator />
 
 		<Command.Group heading="Quick Actions">
+			<Command.Item value="action-notes" onSelect={() => navigateTo('/_notes')}>
+				<StickyNote class="mr-2 size-4" />
+				<span>Open Notes</span>
+			</Command.Item>
+			<Command.Item value="action-daily-note" onSelect={() => navigateTo('/_notes?daily=1')}>
+				<CalendarDays class="mr-2 size-4" />
+				<span>Open Today's Daily Note</span>
+			</Command.Item>
+			<Command.Item value="action-kanban" onSelect={() => navigateTo('/_kanban')}>
+				<Kanban class="mr-2 size-4" />
+				<span>Open Kanban Boards</span>
+			</Command.Item>
 			<Command.Item value="action-new" onSelect={() => navigateTo('/_new')}>
 				<FilePlus2 class="mr-2 size-4" />
-				<span>Create New Page</span>
+				<span>Create New Wiki Page</span>
 			</Command.Item>
 			<Command.Item value="action-home" onSelect={() => navigateTo('/')}>
 				<Home class="mr-2 size-4" />
@@ -129,7 +194,7 @@
 			</Command.Item>
 			<Command.Item value="action-draw" onSelect={() => navigateTo('/_draw')}>
 				<PenTool class="mr-2 size-4" />
-				<span>Canvas & Excalidraw Studio</span>
+				<span>Canvas &amp; Excalidraw Studio</span>
 			</Command.Item>
 			<Command.Item value="action-approvals" onSelect={() => navigateTo('/_approvals')}>
 				<GitPullRequest class="mr-2 size-4" />
@@ -145,7 +210,7 @@
 			</Command.Item>
 			<Command.Item value="action-auth" onSelect={() => navigateTo('/_auth')}>
 				<ShieldCheck class="mr-2 size-4" />
-				<span>Account & Auth</span>
+				<span>Account &amp; Auth</span>
 			</Command.Item>
 			<Command.Item value="action-tokens" onSelect={() => navigateTo('/_tokens')}>
 				<KeyRound class="mr-2 size-4" />
@@ -153,7 +218,7 @@
 			</Command.Item>
 			<Command.Item value="action-rbac" onSelect={() => navigateTo('/_rbac')}>
 				<ShieldCheck class="mr-2 size-4" />
-				<span>RBAC & Access Control</span>
+				<span>RBAC &amp; Access Control</span>
 			</Command.Item>
 			<Command.Item value="action-settings" onSelect={() => navigateTo('/_settings')}>
 				<Settings class="mr-2 size-4" />

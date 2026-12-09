@@ -57,7 +57,10 @@ const ALLOWED_ATTRIBUTES: sanitizeHtml.IOptions['allowedAttributes'] = {
 		'data-diagram-source',
 		'data-diagram-url',
 		'data-drawing-id',
-		'data-excalidraw-source'
+		'data-excalidraw-source',
+		'data-embed-type',
+		'data-kanban-board-id',
+		'data-note-id'
 	],
 	h1: ['id'],
 	h2: ['id'],

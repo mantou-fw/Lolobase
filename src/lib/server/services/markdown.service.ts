@@ -76,6 +76,22 @@ function renderSpecialCodeBlock(langRaw: string | undefined, text: string): stri
 		return `<div class="wiki-diagram wiki-excalidraw" data-diagram-type="excalidraw" data-excalidraw-source="${encoded}"></div>\n`;
 	}
 
+	if (lang === 'kanban') {
+		const trimmed = text.trim();
+		if (trimmed.startsWith('kanban_board:')) {
+			return `<div class="wiki-embed wiki-kanban" data-embed-type="kanban" data-kanban-board-id="${escapeHtml(trimmed)}"></div>\n`;
+		}
+		return null;
+	}
+
+	if (lang === 'note') {
+		const trimmed = text.trim();
+		if (trimmed.startsWith('note:')) {
+			return `<div class="wiki-embed wiki-note" data-embed-type="note" data-note-id="${escapeHtml(trimmed)}"></div>\n`;
+		}
+		return null;
+	}
+
 	const krokiCandidate = lang.startsWith('kroki:') ? lang.slice('kroki:'.length) : lang;
 	const krokiType = normalizeKrokiType(krokiCandidate);
 	if (krokiType) {

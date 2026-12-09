@@ -164,13 +164,17 @@ async function ensureSystemRoles(db: Surreal): Promise<void> {
 		);
 		if (existing && existing.length > 0) {
 			const currentPerms = Array.isArray(existing[0].permissions) ? existing[0].permissions : [];
-			if (seed.permissions.includes('mcp:use') && !currentPerms.includes('mcp:use')) {
+			const backfillCandidates = ['mcp:use', 'notes:write', 'tasks:write'] as const;
+			const missing = backfillCandidates.filter(
+				(perm) => seed.permissions.includes(perm) && !currentPerms.includes(perm)
+			);
+			if (missing.length > 0) {
 				await runQuery(
 					db,
 					'UPDATE $id SET permissions = $permissions, updated_at = $now;',
 					{
 						id: existing[0].id,
-						permissions: [...currentPerms, 'mcp:use'],
+						permissions: [...currentPerms, ...missing],
 						now
 					}
 				);
