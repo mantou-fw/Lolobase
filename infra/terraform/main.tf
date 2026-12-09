@@ -7,7 +7,7 @@ provider "proxmox" {
 resource "proxmox_virtual_environment_container" "wiki_kb" {
   node_name     = var.proxmox_node
   vm_id         = var.ct_id
-  description   = "Local Wiki KB (SvelteKit + Embedded SurrealDB + MCP)"
+  description   = "Lolobase (SvelteKit + Embedded SurrealDB + MCP)"
   tags          = var.ct_tags
   unprivileged  = true
   start_on_boot = true

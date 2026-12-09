@@ -70,7 +70,7 @@ fi
 
 cat > /etc/systemd/system/wiki-kb.service <<'EOF'
 [Unit]
-Description=Local Wiki KB (SvelteKit + Embedded SurrealDB)
+Description=Lolobase (SvelteKit + Embedded SurrealDB)
 After=network-online.target
 Wants=network-online.target
 

@@ -22,7 +22,7 @@ export function createEmptyExcalidrawScene(): ExcalidrawScene {
 	return {
 		type: 'excalidraw',
 		version: 2,
-		source: 'wiki-kb-local',
+		source: 'lolobase',
 		elements: [],
 		appState: {
 			viewBackgroundColor: 'transparent',
@@ -76,7 +76,7 @@ export function parseExcalidrawScene(rawJson: string): ExcalidrawScene {
 		return {
 			type: 'excalidraw',
 			version: 2,
-			source: typeof parsed.source === 'string' ? parsed.source : 'wiki-kb-local',
+			source: typeof parsed.source === 'string' ? parsed.source : 'lolobase',
 			elements,
 			appState: {
 				viewBackgroundColor:

@@ -249,6 +249,6 @@ func DiscoverLocalProjectDir(explicitDir, exePath, cwd string) (string, error) {
 	}
 
 	return "", fmt.Errorf(
-		"could not locate built Lolobase server (scripts/start.mjs + build/index.js). Run `pnpm build` in the wiki root or set `projectDir` / `remoteUrl` in desktop.json",
+		"could not locate built Lolobase server (scripts/start.mjs + build/index.js). Run `pnpm build` in the Lolobase root or set `projectDir` / `remoteUrl` in desktop.json",
 	)
 }

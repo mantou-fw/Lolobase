@@ -126,7 +126,7 @@ All secrets are strictly **server-only** (`src/env.ts` → `$app/env/private`) a
 
 ```bash
 # Claude Code example
-claude mcp add --transport http wiki-kb http://127.0.0.1:5173/_mcp \
+claude mcp add --transport http lolobase http://127.0.0.1:5173/_mcp \
   --header "Authorization: Bearer wkb_YOUR_TOKEN_HERE"
 ```
 

@@ -11,14 +11,14 @@ export interface SeedPageDefinition {
 export const INITIAL_SEED_PAGES: SeedPageDefinition[] = [
 	{
 		path: 'home',
-		title: 'Welcome to Your Local Wiki KB',
+		title: 'Welcome to Lolobase',
 		description: 'A fast, local-first knowledge base powered by SvelteKit, SurrealDB, and shadcn-svelte.',
 		icon: '📚',
 		tags: ['welcome', 'guide'],
 		isPinned: true,
-		content: `# Welcome to Your Local Wiki KB
+		content: `# Welcome to Lolobase
 
-This is your **local-first Knowledge Base**, redesigned from Wiki.js on top of **SvelteKit Fullstack**, **embedded SurrealDB**, and **shadcn-svelte**.
+This is **Lolobase**, your **local-first Knowledge Base**, redesigned from Wiki.js on top of **SvelteKit Fullstack**, **embedded SurrealDB**, and **shadcn-svelte**.
 
 ## Key Capabilities
 

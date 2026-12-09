@@ -34,7 +34,7 @@
 </script>
 
 <svelte:head>
-	<title>Search · Wiki KB</title>
+	<title>Search · Lolobase</title>
 </svelte:head>
 
 <div class="space-y-6">

@@ -49,7 +49,7 @@
 			class="space-y-4"
 		>
 			<div class="space-y-1.5">
-				<Label for="settings-site-title">Wiki Title</Label>
+				<Label for="settings-site-title">Workspace Title</Label>
 				<Input
 					id="settings-site-title"
 					name="siteTitle"

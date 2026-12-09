@@ -81,7 +81,7 @@
 </script>
 
 <svelte:head>
-	<title>{mode === 'signup' ? 'Sign Up' : 'Sign In'} · Wiki KB</title>
+	<title>{mode === 'signup' ? 'Sign Up' : 'Sign In'} · Lolobase</title>
 </svelte:head>
 
 <div class="mx-auto max-w-2xl space-y-6">
@@ -166,11 +166,11 @@
 					<div class="flex items-start justify-between gap-3">
 						<div class="space-y-1">
 							<Card.Title class="text-lg">
-								{mode === 'signup' ? 'Create Your Account' : 'Sign In to Wiki KB'}
+								{mode === 'signup' ? 'Create Your Account' : 'Sign In to Lolobase'}
 							</Card.Title>
 							<Card.Description>
 								{#if !session.hasAnyUsers}
-									Create the first local account to unlock your Wiki KB (automatically assigned Administrator).
+									Create the first local account to unlock Lolobase (automatically assigned Administrator).
 								{:else if mode === 'signup'}
 									Sign up to access the knowledge base, or switch to Sign In if you already have an account.
 								{:else}
@@ -237,7 +237,7 @@
 						<Button type="submit" disabled={isBusy} class="w-full gap-1.5">
 							{#if mode === 'signup'}
 								<UserPlus class="size-4" />
-								{isBusy ? 'Creating account...' : 'Sign Up & Enter Wiki'}
+								{isBusy ? 'Creating account...' : 'Sign Up & Enter Lolobase'}
 							{:else}
 								<LogIn class="size-4" />
 								{isBusy ? 'Signing in...' : 'Sign In'}

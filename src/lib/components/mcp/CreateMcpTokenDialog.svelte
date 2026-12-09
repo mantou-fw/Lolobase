@@ -223,7 +223,7 @@
 			<Dialog.Header>
 				<Dialog.Title>Create MCP Access Token</Dialog.Title>
 				<Dialog.Description>
-					Issue a scoped, expiring bearer token for AI assistants and MCP clients to access your local Wiki KB.
+					Issue a scoped, expiring bearer token for AI assistants and MCP clients to access Lolobase.
 				</Dialog.Description>
 			</Dialog.Header>
 

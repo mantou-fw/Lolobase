@@ -5,13 +5,13 @@
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Card from '#lib/components/ui/card/index.js';
-	import { buildWikiKbSkillMarkdown, MCP_PROMPTS } from '#lib/domain/mcp/mcp-guide.js';
+	import { buildLolobaseSkillMarkdown, MCP_PROMPTS } from '#lib/domain/mcp/mcp-guide.js';
 
 	let copied = $state(false);
 	let expanded = $state(false);
 
 	let endpointUrl = $derived(`${page.url.origin}/_mcp`);
-	let skillMarkdown = $derived(buildWikiKbSkillMarkdown(endpointUrl));
+	let skillMarkdown = $derived(buildLolobaseSkillMarkdown(endpointUrl));
 
 	async function copySkill() {
 		try {
@@ -51,7 +51,7 @@
 					<code class="font-mono text-xs">prompts/list</code> workflows, and the
 					<code class="font-mono text-xs">get_agent_guide</code> tool. You can also save this
 					<code class="font-mono text-xs">SKILL.md</code> into your agent's skills folder
-					(e.g. <code class="font-mono text-xs">.agents/skills/wiki-kb/SKILL.md</code>).
+					(e.g. <code class="font-mono text-xs">.agents/skills/lolobase/SKILL.md</code>).
 				</Card.Description>
 			</div>
 

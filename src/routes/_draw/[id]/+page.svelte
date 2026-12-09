@@ -26,7 +26,7 @@
 </script>
 
 <svelte:head>
-	<title>Edit Canvas · Wiki KB</title>
+	<title>Edit Canvas · Lolobase</title>
 </svelte:head>
 
 <div class="space-y-4">

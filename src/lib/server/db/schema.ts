@@ -182,7 +182,7 @@ DEFINE INDEX IF NOT EXISTS mcp_token_user_idx ON mcp_token FIELDS user_id;
 DEFINE INDEX IF NOT EXISTS mcp_token_workspace_idx ON mcp_token FIELDS workspace_id;
 
 DEFINE TABLE IF NOT EXISTS workspace_settings SCHEMAFULL;
-DEFINE FIELD IF NOT EXISTS site_title ON workspace_settings TYPE string DEFAULT 'Local Wiki KB';
+DEFINE FIELD IF NOT EXISTS site_title ON workspace_settings TYPE string DEFAULT 'Lolobase';
 DEFINE FIELD IF NOT EXISTS site_description ON workspace_settings TYPE string DEFAULT 'SvelteKit + SurrealDB Local Knowledge Base';
 DEFINE FIELD IF NOT EXISTS home_path ON workspace_settings TYPE string DEFAULT 'home';
 DEFINE FIELD IF NOT EXISTS show_drafts_in_sidebar ON workspace_settings TYPE bool DEFAULT true;

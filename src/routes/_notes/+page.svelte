@@ -9,7 +9,7 @@
 </script>
 
 <svelte:head>
-	<title>Notes · Wiki KB</title>
+	<title>Notes · Lolobase</title>
 </svelte:head>
 
 <div class="space-y-4">

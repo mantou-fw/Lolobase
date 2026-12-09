@@ -234,7 +234,7 @@ describe('embedded SurrealDB wiki services integration', () => {
 		const engHome = await getPageDetailByPath('home', 'engineering');
 		const defaultHome = await getPageDetailByPath('home', 'default');
 		expect(engHome?.title).toContain('Engineering KB');
-		expect(defaultHome?.title).toContain('Welcome to Your Local Wiki KB');
+		expect(defaultHome?.title).toContain('Welcome to Lolobase');
 
 		await createPage(
 			{
@@ -564,7 +564,7 @@ describe('embedded SurrealDB wiki services integration', () => {
 			params: {}
 		});
 		expect(initRes?.result).toMatchObject({
-			serverInfo: { name: 'wiki-kb-local' },
+			serverInfo: { name: 'lolobase' },
 			capabilities: { prompts: { listChanged: false } }
 		});
 		expect((initRes?.result as { instructions?: string })?.instructions).toContain('[[path/to/page]]');
@@ -599,7 +599,7 @@ describe('embedded SurrealDB wiki services integration', () => {
 		});
 		expect(
 			(guideRes?.result as { contents: { text: string }[] })?.contents[0]?.text
-		).toContain('Wiki KB MCP Authoring');
+		).toContain('Lolobase MCP Authoring');
 
 		const listToolsRes = await handleMcpRpcMessage(authOk.context, {
 			jsonrpc: '2.0',

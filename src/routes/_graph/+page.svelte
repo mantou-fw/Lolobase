@@ -10,7 +10,7 @@
 </script>
 
 <svelte:head>
-	<title>Knowledge Graph · Wiki KB</title>
+	<title>Knowledge Graph · Lolobase</title>
 </svelte:head>
 
 <div class="space-y-6">

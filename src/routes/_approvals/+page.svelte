@@ -41,7 +41,7 @@
 </script>
 
 <svelte:head>
-	<title>Pending Approvals · Wiki KB</title>
+	<title>Pending Approvals · Lolobase</title>
 </svelte:head>
 
 <div class="space-y-6">

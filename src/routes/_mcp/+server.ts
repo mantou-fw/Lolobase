@@ -18,7 +18,7 @@ function unauthorizedResponse(status: 401 | 403, message: string): Response {
 			status,
 			headers: {
 				...MCP_HEADERS,
-				'WWW-Authenticate': 'Bearer realm="wiki-kb-mcp"'
+				'WWW-Authenticate': 'Bearer realm="lolobase-mcp"'
 			}
 		}
 	);
@@ -47,7 +47,7 @@ export const GET: RequestHandler = async ({ request }) => {
 
 	return json(
 		{
-			name: 'wiki-kb-local',
+			name: 'lolobase',
 			protocolVersion: MCP_PROTOCOL_VERSION,
 			transport: 'streamable-http',
 			workspaceId: auth.context.workspaceId,

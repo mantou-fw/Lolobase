@@ -36,7 +36,7 @@
 </script>
 
 <svelte:head>
-	<title>RBAC & Roles · Wiki KB</title>
+	<title>RBAC & Roles · Lolobase</title>
 </svelte:head>
 
 <AsyncBoundary>

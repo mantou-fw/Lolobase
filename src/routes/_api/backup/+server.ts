@@ -12,7 +12,7 @@ export const GET: RequestHandler = async () => {
 	return new Response(JSON.stringify(backup, null, 2), {
 		headers: {
 			'Content-Type': 'application/json; charset=utf-8',
-			'Content-Disposition': `attachment; filename="wiki-kb-${workspace}-backup-${dateStamp}.json"`,
+			'Content-Disposition': `attachment; filename="lolobase-${workspace}-backup-${dateStamp}.json"`,
 			'Cache-Control': 'no-store'
 		}
 	});

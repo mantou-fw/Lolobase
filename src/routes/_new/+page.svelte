@@ -8,7 +8,7 @@
 </script>
 
 <svelte:head>
-	<title>New Page · Wiki KB</title>
+	<title>New Page · Lolobase</title>
 </svelte:head>
 
 <MarkdownEditor mode="create" {initialPath} {folderPrefix} />

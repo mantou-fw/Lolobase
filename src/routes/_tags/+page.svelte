@@ -81,7 +81,7 @@
 </script>
 
 <svelte:head>
-	<title>Tags · Wiki KB</title>
+	<title>Tags · Lolobase</title>
 </svelte:head>
 
 <div class="space-y-6">

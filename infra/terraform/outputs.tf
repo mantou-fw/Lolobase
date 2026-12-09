@@ -19,7 +19,7 @@ output "ipv4_addresses" {
 }
 
 output "wiki_url" {
-  description = "Wiki KB HTTP URL"
+  description = "Lolobase HTTP URL"
   value       = try("http://${proxmox_virtual_environment_container.wiki_kb.ipv4["eth0"]}:3000", null)
 }
 

@@ -11,7 +11,7 @@
 </script>
 
 <svelte:head>
-	<title>Workspaces · Wiki KB</title>
+	<title>Workspaces · Lolobase</title>
 </svelte:head>
 
 <div class="space-y-6">

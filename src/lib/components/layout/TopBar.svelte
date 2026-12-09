@@ -42,7 +42,7 @@
 				{activeWs.slug}
 			</Badge>
 			{#snippet pending()}
-				<span>Wiki KB</span>
+				<span>Lolobase</span>
 			{/snippet}
 		</AsyncBoundary>
 	</a>
@@ -56,7 +56,7 @@
 		>
 			<span class="flex items-center gap-2 text-xs">
 				<Search class="size-3.5 shrink-0" />
-				<span class="truncate">Search wiki...</span>
+				<span class="truncate">Search Lolobase...</span>
 			</span>
 			<kbd
 				class="pointer-events-none hidden rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-medium sm:inline-block"

@@ -1,5 +1,5 @@
 import {
-	buildWikiKbSkillMarkdown,
+	buildLolobaseSkillMarkdown,
 	MCP_AGENT_GUIDE_URI,
 	MCP_PROMPTS,
 	MCP_SERVER_INSTRUCTIONS
@@ -87,7 +87,7 @@ async function handleToolCall(
 async function handleResourcesList(ctx: AuthenticatedMcpContext) {
 	const guideResource = {
 		uri: MCP_AGENT_GUIDE_URI,
-		name: 'Wiki KB Agent Skill & Authoring Guide',
+		name: 'Lolobase Agent Skill & Authoring Guide',
 		description: 'Complete instructions for AI agents on paths, [[wikilinks]], diagrams, tags, and approval workflows',
 		mimeType: 'text/markdown'
 	};
@@ -125,7 +125,7 @@ async function handleResourceRead(
 				{
 					uri,
 					mimeType: 'text/markdown',
-					text: buildWikiKbSkillMarkdown()
+					text: buildLolobaseSkillMarkdown()
 				}
 			]
 		};
@@ -221,7 +221,7 @@ export async function handleMcpRpcMessage(
 				prompts: { listChanged: false }
 			},
 			serverInfo: {
-				name: 'wiki-kb-local',
+				name: 'lolobase',
 				version: '1.0.0'
 			},
 			instructions: MCP_SERVER_INSTRUCTIONS

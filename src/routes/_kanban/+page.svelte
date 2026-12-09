@@ -13,7 +13,7 @@
 </script>
 
 <svelte:head>
-	<title>Kanban · Wiki KB</title>
+	<title>Kanban · Lolobase</title>
 </svelte:head>
 
 <AsyncBoundary>

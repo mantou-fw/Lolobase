@@ -21,7 +21,7 @@
 </script>
 
 <svelte:head>
-	<title>{page.title} · Wiki KB</title>
+	<title>{page.title} · Lolobase</title>
 </svelte:head>
 
 <div class="flex gap-8">

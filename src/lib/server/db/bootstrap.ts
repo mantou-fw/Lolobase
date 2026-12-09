@@ -20,12 +20,22 @@ async function backfillLegacyWorkspaceIds(db: Surreal): Promise<void> {
 }
 
 async function ensureDefaultWorkspace(db: Surreal): Promise<void> {
-	const [existing] = await runQuery<[Array<{ id: unknown }>]>(
+	const [existing] = await runQuery<[Array<{ id: unknown; name?: string }>]>(
 		db,
-		'SELECT id FROM workspace WHERE slug = $slug LIMIT 1;',
+		'SELECT id, name FROM workspace WHERE slug = $slug LIMIT 1;',
 		{ slug: DEFAULT_WORKSPACE_SLUG }
 	);
-	if (existing && existing.length > 0) return;
+	if (existing && existing.length > 0) {
+		const currentName = existing[0].name;
+		if (currentName === 'Wiki KB' || currentName === 'Local Wiki KB') {
+			await runQuery(db, 'UPDATE $id SET name = $name, updated_at = $now;', {
+				id: existing[0].id,
+				name: 'Lolobase',
+				now: new Date().toISOString()
+			});
+		}
+		return;
+	}
 
 	const [legacySettings] = await runQuery<
 		[
@@ -40,6 +50,10 @@ async function ensureDefaultWorkspace(db: Surreal): Promise<void> {
 
 	const legacy = legacySettings?.[0];
 	const now = new Date().toISOString();
+	const legacyTitle =
+		legacy?.site_title && legacy.site_title !== 'Wiki KB' && legacy.site_title !== 'Local Wiki KB'
+			? legacy.site_title
+			: '';
 
 	await runQuery(
 		db,
@@ -55,7 +69,7 @@ async function ensureDefaultWorkspace(db: Surreal): Promise<void> {
 			updated_at = $now;`,
 		{
 			slug: DEFAULT_WORKSPACE_SLUG,
-			name: legacy?.site_title || 'Wiki KB',
+			name: legacyTitle || 'Lolobase',
 			description: legacy?.site_description || 'Local-first SvelteKit + SurrealDB Knowledge Base',
 			homePath: legacy?.home_path || 'home',
 			showDrafts: legacy?.show_drafts_in_sidebar ?? true,

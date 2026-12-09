@@ -1,7 +1,7 @@
 export const MCP_AGENT_GUIDE_URI = 'wiki://_guide/agent-instructions';
 
 export const MCP_SERVER_INSTRUCTIONS = [
-	'You are connected to a local Wiki KB (SvelteKit + embedded SurrealDB) via Streamable HTTP MCP.',
+	'You are connected to Lolobase (a local-first Knowledge Base built with SvelteKit + embedded SurrealDB) via Streamable HTTP MCP.',
 	'Always inspect existing pages first (`list_pages`, `search_pages`, `get_knowledge_graph`) before creating or updating content to avoid duplicate paths and to link related articles.',
 	'Page paths MUST be lowercase slash-separated slugs without a leading slash (e.g. "architecture/auth-flow", "guides/deployment").',
 	'Connect related pages in the Obsidian-style Knowledge Graph using `[[path/to/page]]` or `[[path/to/page|Display Title]]` wikilinks.',
@@ -30,7 +30,7 @@ export interface McpPromptDefinition {
 export const MCP_PROMPTS: McpPromptDefinition[] = [
 	{
 		name: 'write_wiki_page',
-		description: 'Research existing docs and author a well-structured Wiki KB page with wikilinks, tags, and diagrams.',
+		description: 'Research existing docs and author a well-structured Lolobase page with wikilinks, tags, and diagrams.',
 		arguments: [
 			{ name: 'topic', description: 'Subject or title of the wiki page to write', required: true },
 			{
@@ -50,7 +50,7 @@ export const MCP_PROMPTS: McpPromptDefinition[] = [
 					content: {
 						type: 'text',
 						text: [
-							`Create or update a high-quality Wiki KB page about: ${topic}.`,
+							`Create or update a high-quality Lolobase page about: ${topic}.`,
 							targetPath,
 							'',
 							'Follow this workflow:',
@@ -85,7 +85,7 @@ export const MCP_PROMPTS: McpPromptDefinition[] = [
 					content: {
 						type: 'text',
 						text: [
-							'Inspect and improve the Wiki KB Knowledge Graph connectivity.',
+							'Inspect and improve the Lolobase Knowledge Graph connectivity.',
 							scopeNote,
 							'',
 							'Follow this workflow:',
@@ -125,13 +125,13 @@ export const MCP_PROMPTS: McpPromptDefinition[] = [
 	}
 ];
 
-export function buildWikiKbSkillMarkdown(endpointUrl = 'http://localhost:3000/_mcp'): string {
+export function buildLolobaseSkillMarkdown(endpointUrl = 'http://localhost:3000/_mcp'): string {
 	return `---
-name: wiki-kb
-description: Read, search, author, and organize documentation in the local Wiki KB via its Streamable HTTP MCP server. Use whenever you need to look up internal knowledge, create or update wiki pages, link articles in the Knowledge Graph, or submit edit proposals.
+name: lolobase
+description: Read, search, author, and organize documentation in Lolobase via its Streamable HTTP MCP server. Use whenever you need to look up internal knowledge, create or update wiki pages, link articles in the Knowledge Graph, or submit edit proposals.
 ---
 
-# Wiki KB MCP Authoring & Usage Skill
+# Lolobase MCP Authoring & Usage Skill
 
 Endpoint: \`${endpointUrl}\` (Streamable HTTP JSON-RPC 2.0, Bearer token auth).
 
@@ -158,7 +158,7 @@ Endpoint: \`${endpointUrl}\` (Streamable HTTP JSON-RPC 2.0, Bearer token auth).
 
 ## 3. Connecting the Knowledge Graph (\`[[wikilinks]]\`)
 
-The Wiki KB automatically indexes \`[[...]]\` links into SurrealDB \`links_to\` graph edges for \`/_graph\`:
+Lolobase automatically indexes \`[[...]]\` links into SurrealDB \`links_to\` graph edges for \`/_graph\`:
 
 - Link by exact path: \`[[architecture/surrealdb]]\`
 - Link with custom label: \`[[architecture/surrealdb|SurrealDB Storage Architecture]]\`

@@ -5,7 +5,7 @@ process.env.ORIGIN ??= `http://${process.env.HOST}:${process.env.PORT}`;
 const mod = await import('../build/index.js');
 
 function gracefulShutdown(signal) {
-	console.log(`Received ${signal}, shutting down Wiki KB...`);
+	console.log(`Received ${signal}, shutting down Lolobase...`);
 	const forceTimer = setTimeout(() => process.exit(0), 1500);
 	forceTimer.unref();
 	try {

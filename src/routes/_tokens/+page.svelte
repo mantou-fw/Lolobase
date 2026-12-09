@@ -94,7 +94,7 @@
 </script>
 
 <svelte:head>
-	<title>MCP & Access Tokens · Wiki KB</title>
+	<title>MCP & Access Tokens · Lolobase</title>
 </svelte:head>
 
 <AsyncBoundary>
@@ -126,7 +126,7 @@
 						<span>MCP &amp; Access Tokens</span>
 					</h1>
 					<p class="text-sm text-muted-foreground">
-						Issue scoped, expiring personal access tokens to connect Claude Code, Cursor, VS Code, or custom agents to your local Wiki KB via Streamable HTTP MCP.
+						Issue scoped, expiring personal access tokens to connect Claude Code, Cursor, VS Code, or custom agents to Lolobase via Streamable HTTP MCP.
 					</p>
 				</div>
 

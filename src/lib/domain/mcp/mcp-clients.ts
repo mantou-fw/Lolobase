@@ -7,13 +7,13 @@ export interface McpClientSnippet {
 	buildSnippet: (endpointUrl: string, token: string) => string;
 }
 
-const SERVER_NAME = 'wiki-kb';
+const SERVER_NAME = 'lolobase';
 
 export const MCP_CLIENT_SNIPPETS: McpClientSnippet[] = [
 	{
 		key: 'claude-code',
 		label: 'Claude Code',
-		hint: 'Run in your terminal to register this local wiki MCP server',
+		hint: 'Run in your terminal to register this Lolobase MCP server',
 		buildSnippet: (url, token) =>
 			`claude mcp add --transport http ${SERVER_NAME} ${url} --header "Authorization: Bearer ${token}"`
 	},

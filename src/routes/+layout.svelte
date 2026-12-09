@@ -13,7 +13,7 @@
 
 <svelte:head>
 	<link rel="icon" href={favicon} />
-	<title>Wiki KB</title>
+	<title>Lolobase</title>
 </svelte:head>
 
 <ModeWatcher />
@@ -31,7 +31,7 @@
 				>
 					<BookOpen class="size-4" />
 				</div>
-				<span>Wiki KB</span>
+				<span>Lolobase</span>
 			</div>
 			<ThemeToggle />
 		</header>

@@ -14,7 +14,7 @@
 </script>
 
 <svelte:head>
-	<title>Settings · Wiki KB</title>
+	<title>Settings · Lolobase</title>
 </svelte:head>
 
 <div class="space-y-6">
@@ -23,7 +23,7 @@
 	<div class="space-y-1">
 		<h1 class="text-2xl font-bold tracking-tight">General &amp; Backups</h1>
 		<p class="text-sm text-muted-foreground">
-			Configure your local SvelteKit + SurrealDB knowledge base and export portable backups
+			Configure your local Lolobase knowledge base and export portable backups
 		</p>
 	</div>
 

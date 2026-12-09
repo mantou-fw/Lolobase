@@ -86,7 +86,7 @@
 </script>
 
 <svelte:head>
-	<title>Canvas & Excalidraw Studio · Wiki KB</title>
+	<title>Canvas & Excalidraw Studio · Lolobase</title>
 </svelte:head>
 
 <div class="space-y-6">

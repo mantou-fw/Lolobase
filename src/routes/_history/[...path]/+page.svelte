@@ -38,7 +38,7 @@
 </script>
 
 <svelte:head>
-	<title>History · /{normalizedPath} · Wiki KB</title>
+	<title>History · /{normalizedPath} · Lolobase</title>
 </svelte:head>
 
 <AsyncBoundary>

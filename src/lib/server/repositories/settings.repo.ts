@@ -10,7 +10,7 @@ export async function readWorkspaceSettings(
 		(await findWorkspaceBySlug(DEFAULT_WORKSPACE_SLUG));
 
 	return {
-		siteTitle: workspace?.name || 'Wiki KB',
+		siteTitle: workspace?.name || 'Lolobase',
 		siteDescription: workspace?.description ?? '',
 		homePath: workspace?.homePath || 'home',
 		showDraftsInSidebar: workspace?.showDraftsInSidebar ?? true,

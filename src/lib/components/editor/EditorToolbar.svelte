@@ -77,7 +77,7 @@
 			insertion: {
 				prefix: '\n```plantuml\n@startuml\n',
 				suffix: '\n@enduml\n```\n',
-				placeholder: 'Alice -> Bob: Hello Wiki KB'
+				placeholder: 'Alice -> Bob: Hello Lolobase'
 			}
 		},
 		{

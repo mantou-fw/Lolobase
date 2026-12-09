@@ -19,7 +19,7 @@
 </script>
 
 <svelte:head>
-	<title>Kanban Board · Wiki KB</title>
+	<title>Kanban Board · Lolobase</title>
 </svelte:head>
 
 <AsyncBoundary>

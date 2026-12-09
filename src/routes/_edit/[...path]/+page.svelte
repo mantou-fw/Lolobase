@@ -16,7 +16,7 @@
 </script>
 
 <svelte:head>
-	<title>Edit /{normalizedPath} · Wiki KB</title>
+	<title>Edit /{normalizedPath} · Lolobase</title>
 </svelte:head>
 
 <AsyncBoundary>

@@ -1,4 +1,4 @@
-import { buildWikiKbSkillMarkdown } from '../../domain/mcp/mcp-guide.js';
+import { buildLolobaseSkillMarkdown } from '../../domain/mcp/mcp-guide.js';
 import {
 	createTaskSchema,
 	moveTaskSchema,
@@ -63,7 +63,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 	{
 		name: 'get_agent_guide',
 		description:
-			'Return the complete Wiki KB authoring playbook (path conventions, [[wikilinks]] for Knowledge Graph, Mermaid/KaTeX/PlantUML/Kroki/Excalidraw syntax, and approval workflow). Call this first if you are unfamiliar with this wiki.',
+			'Return the complete Lolobase authoring playbook (path conventions, [[wikilinks]] for Knowledge Graph, Mermaid/KaTeX/PlantUML/Kroki/Excalidraw syntax, and approval workflow). Call this first if you are unfamiliar with Lolobase.',
 		readOnly: true,
 		requiredScopes: ['mcp:read'],
 		requiredPermissions: ['mcp:use'],
@@ -74,7 +74,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		execute: async (ctx) => ({
 			workspaceId: ctx.workspaceId,
 			tokenScopes: ctx.token.scopes,
-			guideMarkdown: buildWikiKbSkillMarkdown()
+			guideMarkdown: buildLolobaseSkillMarkdown()
 		})
 	},
 	{
