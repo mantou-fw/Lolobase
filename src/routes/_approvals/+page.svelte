@@ -88,7 +88,7 @@
 					{@const diffLines = computeLineDiff(proposal.currentContent, proposal.proposedContent)}
 					{@const diffSummary = summarizeDiff(diffLines)}
 
-					<Card.Root>
+					<Card.Root id={proposal.id} class="scroll-mt-20">
 						<Card.Header class="pb-3">
 							<div class="flex flex-wrap items-start justify-between gap-3">
 								<div class="min-w-0 space-y-1">

@@ -5,55 +5,67 @@ function splitLines(text: string): string[] {
 	return text.replace(/\r\n/g, '\n').split('\n');
 }
 
-function buildLcsMatrix(left: string[], right: string[]): number[][] {
-	const rows = left.length;
-	const cols = right.length;
-	const matrix: number[][] = Array.from({ length: rows + 1 }, () => new Array(cols + 1).fill(0));
-
-	for (let i = rows - 1; i >= 0; i--) {
-		for (let j = cols - 1; j >= 0; j--) {
-			matrix[i][j] =
-				left[i] === right[j]
-					? matrix[i + 1][j + 1] + 1
-					: Math.max(matrix[i + 1][j], matrix[i][j + 1]);
-		}
-	}
-	return matrix;
-}
+// Trim shared edges before computing the longest common subsequence. For very
+// large rewrites show the middle as a replacement instead of allocating an
+// unbounded quadratic matrix in the browser or server.
+const MAX_CELLS = 2_000_000;
 
 export function computeLineDiff(beforeText: string, afterText: string): PageDiffLine[] {
 	const left = splitLines(beforeText);
 	const right = splitLines(afterText);
-	const matrix = buildLcsMatrix(left, right);
 	const lines: PageDiffLine[] = [];
-
 	let i = 0;
 	let j = 0;
+	let endLeft = left.length;
+	let endRight = right.length;
 
-	while (i < left.length && j < right.length) {
-		if (left[i] === right[j]) {
-			lines.push({ type: 'same', content: left[i], leftLine: i + 1, rightLine: j + 1 });
-			i += 1;
-			j += 1;
-		} else if (matrix[i + 1][j] >= matrix[i][j + 1]) {
-			lines.push({ type: 'removed', content: left[i], leftLine: i + 1, rightLine: null });
-			i += 1;
-		} else {
-			lines.push({ type: 'added', content: right[j], leftLine: null, rightLine: j + 1 });
-			j += 1;
+	function same() {
+		lines.push({ type: 'same', content: left[i], leftLine: i + 1, rightLine: j + 1 });
+		i++;
+		j++;
+	}
+	while (i < endLeft && j < endRight && left[i] === right[j]) same();
+	while (endLeft > i && endRight > j && left[endLeft - 1] === right[endRight - 1]) {
+		endLeft--;
+		endRight--;
+	}
+
+	const offset = i;
+	const width = endRight - offset + 1;
+	const cells = (endLeft - offset + 1) * width;
+	if (i < endLeft && j < endRight && cells <= MAX_CELLS) {
+		const lengths = new Uint32Array(cells);
+		const index = (row: number, col: number) => (row - offset) * width + col - offset;
+		for (let r = endLeft - 1; r >= offset; r--) {
+			for (let c = endRight - 1; c >= offset; c--) {
+				const k = index(r, c);
+				lengths[k] = left[r] === right[c]
+					? lengths[k + width + 1] + 1
+					: Math.max(lengths[k + width], lengths[k + 1]);
+			}
+		}
+		while (i < endLeft && j < endRight) {
+			if (left[i] === right[j]) {
+				same();
+			} else if (lengths[index(i + 1, j)] >= lengths[index(i, j + 1)]) {
+				lines.push({ type: 'removed', content: left[i], leftLine: i + 1, rightLine: null });
+				i++;
+			} else {
+				lines.push({ type: 'added', content: right[j], leftLine: null, rightLine: j + 1 });
+				j++;
+			}
 		}
 	}
 
-	while (i < left.length) {
+	while (i < endLeft) {
 		lines.push({ type: 'removed', content: left[i], leftLine: i + 1, rightLine: null });
-		i += 1;
+		i++;
 	}
-
-	while (j < right.length) {
+	while (j < endRight) {
 		lines.push({ type: 'added', content: right[j], leftLine: null, rightLine: j + 1 });
-		j += 1;
+		j++;
 	}
-
+	while (i < left.length) same();
 	return lines;
 }
 

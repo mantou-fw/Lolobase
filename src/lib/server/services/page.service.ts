@@ -1,9 +1,10 @@
+import { serial } from '../db/serial.js';
 import { estimateReadingTime } from '../../domain/format.js';
 import { extractInternalLinks } from '../../domain/page/page-links.js';
 import { buildPageTree } from '../../domain/page/page-tree.js';
 import type { CreatePageInput, UpdatePageInput } from '../../domain/page/page.schema.js';
 import type { PageDetail, PageSummary, TreeNode } from '../../domain/page/page.types.js';
-import { canAccessPage } from '../../domain/rbac/rbac.policy.js';
+import { canAccessPage, hasPermission } from '../../domain/rbac/rbac.policy.js';
 import type { RbacRole } from '../../domain/rbac/rbac.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { deleteCommentsByPageId } from '../repositories/comment.repo.js';
@@ -11,7 +12,7 @@ import { listFolders } from '../repositories/folder.repo.js';
 import { findBacklinks, findOutboundLinks } from '../repositories/link.repo.js';
 import {
 	deletePageById,
-	findAllPages,
+	findPageSummaries,
 	findPageByPath,
 	insertPage,
 	setPageLockedFlag,
@@ -25,7 +26,7 @@ import {
 	deleteVersionsByPageId,
 	getNextVersionNumber,
 	insertPageVersion,
-	listVersionsByPageId
+	countPageVersions
 } from '../repositories/version.repo.js';
 import {
 	reconnectInboundLinksToPath,
@@ -34,11 +35,11 @@ import {
 } from './link.service.js';
 import { renderMarkdownDocument } from './markdown.service.js';
 
-async function hydratePageDetail(row: PageRow): Promise<PageDetail> {
+async function hydratePageDetail(row: PageRow, role?: RbacRole): Promise<PageDetail> {
 	const rendered = renderMarkdownDocument(row.content);
 	const reading = estimateReadingTime(row.content);
-	const [versions, outboundLinks, backlinks] = await Promise.all([
-		listVersionsByPageId(row.id),
+	const [versionCount, outboundLinks, backlinks] = await Promise.all([
+		countPageVersions(row.id),
 		findOutboundLinks(row.id),
 		findBacklinks(row.id)
 	]);
@@ -50,34 +51,41 @@ async function hydratePageDetail(row: PageRow): Promise<PageDetail> {
 		toc: rendered.toc,
 		wordCount: reading.words,
 		readingTimeMinutes: reading.minutes,
-		versionCount: versions.length,
-		outboundLinks,
-		backlinks
+		versionCount,
+		outboundLinks: outboundLinks.filter((p) => !role || canAccessPage(role, 'pages:read', p.path)),
+		backlinks: backlinks.filter((p) => !role || canAccessPage(role, 'pages:read', p.path))
 	};
 }
 
 export async function getPageDetailByPath(
 	pagePath: string,
-	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole
 ): Promise<PageDetail | null> {
+	if (role && !canAccessPage(role, 'pages:read', pagePath)) return null;
 	const row = await findPageByPath(pagePath, workspaceId);
 	if (!row) return null;
-	return hydratePageDetail(row);
+	return hydratePageDetail(row, role);
 }
 
 export async function getHomePageDetail(
-	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole
 ): Promise<{ workspaceSlug: string; homePath: string; page: PageDetail | null }> {
 	const settings = await readWorkspaceSettings(workspaceId);
-	const page = await getPageDetailByPath(settings.homePath, workspaceId);
+	if (role && !canAccessPage(role, 'pages:read', settings.homePath)) {
+		return { workspaceSlug: workspaceId, homePath: '', page: null };
+	}
+	const page = await getPageDetailByPath(settings.homePath, workspaceId, role);
 	return { workspaceSlug: workspaceId, homePath: settings.homePath, page };
 }
 
 export async function listPageSummaries(
-	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole
 ): Promise<PageSummary[]> {
-	const rows = await findAllPages(workspaceId);
-	return rows.map(toPageSummary);
+	const rows = await findPageSummaries(workspaceId);
+	return rows.filter((row) => !role || canAccessPage(role, 'pages:read', row.path));
 }
 
 export async function getSidebarTree(
@@ -85,7 +93,7 @@ export async function getSidebarTree(
 	role?: RbacRole | null
 ): Promise<TreeNode[]> {
 	const [rows, folders, settings] = await Promise.all([
-		findAllPages(workspaceId),
+		findPageSummaries(workspaceId),
 		listFolders(workspaceId),
 		readWorkspaceSettings(workspaceId)
 	]);
@@ -95,12 +103,13 @@ export async function getSidebarTree(
 	if (role) {
 		visible = visible.filter((row) => canAccessPage(role, 'pages:read', row.path));
 	}
-	return buildPageTree(visible.map(toPageSummary), folders);
+	return buildPageTree(visible, folders);
 }
 
 export async function createPage(
 	input: CreatePageInput,
-	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole
 ): Promise<PageDetail> {
 	const existing = await findPageByPath(input.path, workspaceId);
 	if (existing) {
@@ -138,19 +147,42 @@ export async function createPage(
 
 	await syncOutboundLinksForPage(created.id, outboundTargets, workspaceId);
 	await reconnectInboundLinksToPath(created.id, created.path, workspaceId);
-	return hydratePageDetail(created);
+	return hydratePageDetail(created, role);
+}
+
+export async function assertDirectEditsAllowed(workspaceId: string, role: RbacRole) {
+	if (!hasPermission(role, 'approvals:review') && (await readWorkspaceSettings(workspaceId)).requireApprovalForEdits) {
+		throw new Error('This workspace requires approval. Submit an edit proposal instead.');
+	}
 }
 
 export async function updatePage(
 	input: UpdatePageInput,
-	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole,
+	expected?: { pageId: string; baseVersionNumber: number }
 ): Promise<PageDetail> {
+	return serial('page:' + workspaceId + ':' + input.currentPath, () => updatePageLocked(input, workspaceId, role, expected));
+}
+
+async function updatePageLocked(
+	input: UpdatePageInput,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole,
+	expected?: { pageId: string; baseVersionNumber: number }
+): Promise<PageDetail> {
+	if (role) await assertDirectEditsAllowed(workspaceId, role);
 	const existing = await findPageByPath(input.currentPath, workspaceId);
 	if (!existing) {
 		throw new Error(`Page not found at "${input.currentPath}"`);
 	}
 	if (existing.isLocked) {
 		throw new Error('This page is locked for editing');
+	}
+
+	if (expected && (expected.pageId !== existing.id ||
+		expected.baseVersionNumber !== (await getNextVersionNumber(existing.id)) - 1)) {
+		throw new Error('The page has changed since this proposal. Reject it and request a new proposal.');
 	}
 
 	const isMoved = input.path !== input.currentPath;
@@ -195,13 +227,14 @@ export async function updatePage(
 	if (isMoved) {
 		await reconnectInboundLinksToPath(updated.id, updated.path, workspaceId);
 	}
-	return hydratePageDetail(updated);
+	return hydratePageDetail(updated, role);
 }
 
 export async function movePagePath(
 	fromPath: string,
 	toPath: string,
-	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole
 ): Promise<PageDetail> {
 	const existing = await findPageByPath(fromPath, workspaceId);
 	if (!existing) {
@@ -219,7 +252,8 @@ export async function movePagePath(
 			publishState: existing.publishState,
 			reason: `Moved from ${fromPath} to ${toPath}`
 		},
-		workspaceId
+		workspaceId,
+		role
 	);
 }
 

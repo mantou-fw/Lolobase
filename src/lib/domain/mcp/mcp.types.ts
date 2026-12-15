@@ -5,6 +5,7 @@ export const MCP_SCOPES = [
 	'pages:write',
 	'comments:read',
 	'comments:write',
+	'approvals:read',
 	'approvals:submit',
 	'notes:read',
 	'notes:write',
@@ -70,6 +71,11 @@ export const MCP_SCOPE_DESCRIPTIONS: McpScopeMeta[] = [
 		scope: 'comments:write',
 		label: 'Post Comments',
 		description: 'Add comments and annotations to wiki pages'
+	},
+	{
+		scope: 'approvals:read',
+		label: 'Read Pending Reviews',
+		description: 'Include pending proposal titles and authors in the brief and answers'
 	},
 	{
 		scope: 'approvals:submit',

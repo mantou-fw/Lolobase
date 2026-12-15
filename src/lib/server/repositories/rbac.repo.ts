@@ -7,7 +7,7 @@ import {
 } from '../../domain/rbac/rbac.types.js';
 import { getDb } from '../db/bootstrap.js';
 import { runQuery } from '../db/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/record-id.js';
+import { entityId, toIdString, toIsoString } from '../db/record-id.js';
 
 interface RawRoleRecord {
 	id: unknown;
@@ -134,7 +134,7 @@ export async function updateRoleRecord(input: {
 			updated_at = $now
 		RETURN AFTER;`,
 		{
-			id: toRecordId(input.id),
+			id: entityId('rbac_role', input.id),
 			name: input.name,
 			description: input.description,
 			permissions: input.permissions,
@@ -149,5 +149,5 @@ export async function updateRoleRecord(input: {
 
 export async function deleteRoleById(roleRecordId: string): Promise<void> {
 	const db = await getDb();
-	await runQuery(db, 'DELETE $id;', { id: toRecordId(roleRecordId) });
+	await runQuery(db, 'DELETE $id;', { id: entityId('rbac_role', roleRecordId) });
 }

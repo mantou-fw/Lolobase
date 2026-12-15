@@ -2,7 +2,7 @@ import type { PageVersion, VersionAction } from '../../domain/page/page.types.js
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { getDb } from '../db/bootstrap.js';
 import { runQuery } from '../db/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/record-id.js';
+import { entityId, toIdString, toIsoString } from '../db/record-id.js';
 
 interface RawVersionRecord {
 	id: unknown;
@@ -54,6 +54,15 @@ function mapRawToVersion(raw: RawVersionRecord): PageVersion {
 	};
 }
 
+export async function countPageVersions(pageId: string): Promise<number> {
+	const [rows] = await runQuery<[Array<{ total: number }>]>(
+		await getDb(),
+		'SELECT count() AS total FROM page_version WHERE page_id = $pageId GROUP ALL;',
+		{ pageId }
+	);
+	return Number(rows[0]?.total ?? 0);
+}
+
 export async function listVersionsByPageId(pageId: string): Promise<PageVersion[]> {
 	const db = await getDb();
 	const [rows] = await runQuery<[RawVersionRecord[]]>(
@@ -67,7 +76,7 @@ export async function listVersionsByPageId(pageId: string): Promise<PageVersion[
 export async function findVersionById(versionId: string): Promise<PageVersion | null> {
 	const db = await getDb();
 	const [rows] = await runQuery<[RawVersionRecord[]]>(db, 'SELECT * FROM $id LIMIT 1;', {
-		id: toRecordId(versionId)
+		id: entityId('page_version', versionId)
 	});
 	const first = rows?.[0];
 	return first ? mapRawToVersion(first) : null;

@@ -8,13 +8,14 @@ export interface TaskPositionUpdate {
 
 export function isDoneColumn(column: Pick<KanbanColumn, 'id' | 'title'>): boolean {
 	const id = column.id.toLowerCase();
-	const title = column.title.toLowerCase();
+	const title = column.title.trim().toLowerCase();
 	return (
 		id === 'done' ||
 		id === 'completed' ||
 		id === 'closed' ||
 		title === 'done' ||
 		title === 'completed' ||
+		title === 'closed' ||
 		title === '已完成'
 	);
 }

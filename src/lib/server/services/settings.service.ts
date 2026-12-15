@@ -3,7 +3,7 @@ import type { WorkspaceSettings, WorkspaceStats } from '../../domain/settings/se
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { listAssets } from '../repositories/asset.repo.js';
 import { listAllGraphEdges } from '../repositories/link.repo.js';
-import { findAllPages } from '../repositories/page.repo.js';
+import { findPageSummaries } from '../repositories/page.repo.js';
 import { readWorkspaceSettings, writeWorkspaceSettings } from '../repositories/settings.repo.js';
 import { countAllVersions } from '../repositories/version.repo.js';
 
@@ -33,7 +33,7 @@ export async function getWorkspaceStats(
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<WorkspaceStats> {
 	const [pages, versionCount, assets, edges] = await Promise.all([
-		findAllPages(workspaceId),
+		findPageSummaries(workspaceId),
 		countAllVersions(workspaceId),
 		listAssets(workspaceId),
 		listAllGraphEdges(workspaceId)

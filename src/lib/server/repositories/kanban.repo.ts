@@ -9,7 +9,7 @@ import {
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { getDb } from '../db/bootstrap.js';
 import { runQuery } from '../db/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/record-id.js';
+import { entityId, toIdString, toIsoString } from '../db/record-id.js';
 
 export interface KanbanBoardRow {
 	id: string;
@@ -115,7 +115,7 @@ export async function listBoardRows(
 export async function findBoardById(boardId: string): Promise<KanbanBoardRow | null> {
 	const db = await getDb();
 	const [rows] = await runQuery<[RawBoardRecord[]]>(db, 'SELECT * FROM $id LIMIT 1;', {
-		id: toRecordId(boardId)
+		id: entityId('kanban_board', boardId)
 	});
 	const first = rows?.[0];
 	return first ? mapRawToBoard(first) : null;
@@ -180,7 +180,7 @@ export async function updateBoardRecord(input: {
 			updated_at = $now
 		RETURN AFTER;`,
 		{
-			id: toRecordId(input.id),
+			id: entityId('kanban_board', input.id),
 			title: input.title,
 			description: input.description,
 			icon: input.icon,
@@ -195,7 +195,7 @@ export async function updateBoardRecord(input: {
 
 export async function deleteBoardById(boardId: string): Promise<void> {
 	const db = await getDb();
-	await runQuery(db, 'DELETE $id;', { id: toRecordId(boardId) });
+	await runQuery(db, 'DELETE $id;', { id: entityId('kanban_board', boardId) });
 }
 
 export async function listTasksByBoard(boardId: string): Promise<KanbanTask[]> {
@@ -206,6 +206,15 @@ export async function listTasksByBoard(boardId: string): Promise<KanbanTask[]> {
 		{ boardId }
 	);
 	return (rows ?? []).map(mapRawToTask);
+}
+
+export async function listTaskHeaders(workspaceId: string): Promise<KanbanTask[]> {
+	const [rows] = await runQuery<[RawTaskRecord[]]>(
+		await getDb(),
+		'SELECT * OMIT description, checklist_json FROM kanban_task WHERE workspace_id = $ws;',
+		{ ws: workspaceId }
+	);
+	return rows.map(mapRawToTask);
 }
 
 export async function listTasksByWorkspace(
@@ -223,7 +232,7 @@ export async function listTasksByWorkspace(
 export async function findTaskById(taskId: string): Promise<KanbanTask | null> {
 	const db = await getDb();
 	const [rows] = await runQuery<[RawTaskRecord[]]>(db, 'SELECT * FROM $id LIMIT 1;', {
-		id: toRecordId(taskId)
+		id: entityId('kanban_task', taskId)
 	});
 	const first = rows?.[0];
 	return first ? mapRawToTask(first) : null;
@@ -328,7 +337,7 @@ export async function updateTaskRecord(input: {
 			updated_at = $now
 		RETURN AFTER;`,
 		{
-			id: toRecordId(input.id),
+			id: entityId('kanban_task', input.id),
 			columnId: input.columnId,
 			position: input.position,
 			title: input.title,
@@ -349,42 +358,33 @@ export async function updateTaskRecord(input: {
 	return mapRawToTask(updated);
 }
 
-export async function updateTaskPosition(
-	taskId: string,
-	columnId: string,
-	position: number,
-	now: string
+// One database round trip for a whole move, including normalization of both columns.
+// Only the moved card should appear in recent activity.
+export async function updateTaskPositions(
+	updates: Array<{ id: string; columnId: string; position: number }>,
+	movedId?: string
 ): Promise<void> {
-	const db = await getDb();
+	if (!updates.length) return;
 	await runQuery(
-		db,
-		'UPDATE $id SET column_id = $columnId, position = $position, updated_at = $now;',
+		await getDb(),
+		`BEGIN TRANSACTION;
+		FOR $item IN $updates {
+			UPDATE $item.record SET column_id = $item.columnId, position = $item.position,
+				updated_at = IF $item.moved THEN $now ELSE updated_at END;
+		};
+		COMMIT TRANSACTION;`,
 		{
-			id: toRecordId(taskId),
-			columnId,
-			position,
-			now
+			updates: updates.map(({ id, ...fields }) => ({
+				...fields, record: entityId('kanban_task', id), moved: id === movedId
+			})),
+			now: new Date().toISOString()
 		}
-	);
-}
-
-export async function reassignTasksFromColumn(
-	boardId: string,
-	fromColumnId: string,
-	toColumnId: string,
-	now: string
-): Promise<void> {
-	const db = await getDb();
-	await runQuery(
-		db,
-		'UPDATE kanban_task SET column_id = $toColumnId, updated_at = $now WHERE board_id = $boardId AND column_id = $fromColumnId;',
-		{ boardId, fromColumnId, toColumnId, now }
 	);
 }
 
 export async function deleteTaskById(taskId: string): Promise<void> {
 	const db = await getDb();
-	await runQuery(db, 'DELETE $id;', { id: toRecordId(taskId) });
+	await runQuery(db, 'DELETE $id;', { id: entityId('kanban_task', taskId) });
 }
 
 export async function deleteTasksByBoard(boardId: string): Promise<void> {

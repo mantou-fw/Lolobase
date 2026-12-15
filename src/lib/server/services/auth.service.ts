@@ -1,3 +1,4 @@
+import { serial } from '../db/serial.js';
 import type { SignInInput, SignUpInput } from '../../domain/auth/auth.schema.js';
 import type { PublicUser, UserRole } from '../../domain/auth/auth.types.js';
 import { findRoleBySlug } from '../repositories/rbac.repo.js';
@@ -26,7 +27,13 @@ export async function hasRegisteredUsers(): Promise<boolean> {
 	return (await countUsers()) > 0;
 }
 
-export async function registerUser(input: SignUpInput): Promise<NativeAuthResult> {
+// Serialize registration in the embedded server so concurrent first sign-ups
+// cannot both claim the initial administrator role.
+export function registerUser(input: SignUpInput): Promise<NativeAuthResult> {
+	return serial('register', () => registerNextUser(input));
+}
+
+async function registerNextUser(input: SignUpInput): Promise<NativeAuthResult> {
 	const existing = await findPublicUserByEmail(input.email);
 	if (existing) {
 		throw new Error('An account with this email already exists');

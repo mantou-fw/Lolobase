@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { page } from '$app/state';
 	import {
+		Sunrise,
 		FilePlus2,
 		FolderPlus,
 		FolderTree,
@@ -36,6 +37,7 @@
 	let folderParentPath = $state('');
 
 	const primaryLinks = [
+		{ href: '/_work', label: 'Daily brief', icon: Sunrise },
 		{ href: '/', label: 'Home', icon: Home },
 		{ href: '/_notes', label: 'Notes', icon: StickyNote },
 		{ href: '/_kanban', label: 'Kanban', icon: Kanban },

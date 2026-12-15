@@ -13,6 +13,12 @@
 	import { fetchAllTags } from '#lib/remote/tags.remote.js';
 
 	let queryText = $state('');
+	let debouncedQuery = $state('');
+	$effect(() => {
+		const value = queryText.trim().slice(0, 200);
+		const timer = setTimeout(() => debouncedQuery = value, 180);
+		return () => clearTimeout(timer);
+	});
 	let scope = $state<UnifiedSearchScope>('all');
 	let publishState = $state<'all' | 'published' | 'draft'>('all');
 	let selectedTags = $state<string[]>([]);
@@ -41,16 +47,18 @@
 	<div class="space-y-1">
 		<h1 class="text-2xl font-bold tracking-tight">Search Workspace</h1>
 		<p class="text-sm text-muted-foreground">
-			Hybrid SurrealDB BM25 full-text + fuzzy search across Wiki Pages, Notes, and Kanban Tasks
+			Find pages, notes and tasks, or <a class="font-medium text-foreground underline underline-offset-4" href="/_work">ask a question in your daily brief</a>.
 		</p>
 	</div>
 
 	<div class="space-y-3">
-		<div class="flex flex-col gap-3 sm:flex-row">
+		<div class="flex flex-col gap-3 xl:flex-row">
 			<div class="relative flex-1">
 				<Search class="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
 				<Input
 					bind:value={queryText}
+					maxlength={200}
+					aria-label="Search workspace"
 					placeholder="Type keywords, paths, notes, tasks, or tags..."
 					class="pl-9"
 				/>
@@ -107,7 +115,7 @@
 
 	<AsyncBoundary>
 		{@const results = await searchWorkspaceAll({
-			query: queryText,
+			query: debouncedQuery,
 			scope,
 			tags: selectedTags,
 			publishState,
@@ -130,7 +138,7 @@
 						<a href={result.href} class="block transition-transform hover:-translate-y-0.5">
 							<Card.Root class="hover:border-primary/40">
 								<Card.Header class="pb-2">
-									<div class="flex items-start justify-between gap-2">
+									<div class="flex flex-wrap items-start justify-between gap-2">
 										<div class="min-w-0">
 											<Card.Title class="flex items-center gap-2 text-base">
 												<span class="flex size-5 shrink-0 items-center justify-center">
@@ -150,7 +158,7 @@
 												<HighlightedText text={result.subtitle} {terms} />
 											</p>
 										</div>
-										<div class="flex shrink-0 flex-wrap items-center gap-1.5">
+										<div class="flex flex-wrap items-center gap-1.5">
 											<Badge variant="outline" class="h-5 px-1.5 text-[10px] capitalize">
 												{result.kind}
 											</Badge>

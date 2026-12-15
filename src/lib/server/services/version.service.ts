@@ -2,7 +2,9 @@ import { computeLineDiff, summarizeDiff } from '../../domain/page/page-diff.js';
 import { extractInternalLinks } from '../../domain/page/page-links.js';
 import type { PageDiffLine, PageDiffSummary, PageVersion } from '../../domain/page/page.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
-import { findPageByPath, updatePageRecord } from '../repositories/page.repo.js';
+import { canAccessPage } from '../../domain/rbac/rbac.policy.js';
+import type { RbacRole } from '../../domain/rbac/rbac.types.js';
+import { findPageById, findPageByPath, updatePageRecord } from '../repositories/page.repo.js';
 import {
 	findVersionById,
 	getNextVersionNumber,
@@ -44,13 +46,17 @@ export async function getPageVersionHistory(
 
 export async function comparePageVersions(
 	fromVersionId: string,
-	toVersionId: string
+	toVersionId: string,
+	workspaceId: string,
+	role: RbacRole
 ): Promise<VersionComparison> {
 	const [fromVersion, toVersion] = await Promise.all([
 		findVersionById(fromVersionId),
 		findVersionById(toVersionId)
 	]);
-	if (!fromVersion || !toVersion) {
+	const page = fromVersion && await findPageById(fromVersion.pageId);
+	if (!fromVersion || !toVersion || fromVersion.pageId !== toVersion.pageId ||
+		!page || page.workspaceId !== workspaceId || !canAccessPage(role, 'pages:read', page.path)) {
 		throw new Error('One or both requested versions could not be found');
 	}
 	const lines = computeLineDiff(fromVersion.content, toVersion.content);

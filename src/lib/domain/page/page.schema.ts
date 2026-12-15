@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { isReservedPath, normalizePagePath, normalizeSegment } from './page-path.js';
+import { decodeSafePath, isReservedPath, normalizePagePath, normalizeSegment } from './page-path.js';
 
 export const publishStateSchema = z.enum(['published', 'draft']);
 
@@ -8,6 +8,7 @@ export const pagePathSchema = z
 	.trim()
 	.min(1, 'Path is required')
 	.max(255, 'Path is too long')
+	.refine((value) => !isReservedPath(decodeSafePath(value)), 'Reserved system path')
 	.transform((value) => normalizePagePath(value))
 	.refine((value) => value.length > 0, 'Path must contain letters or numbers')
 	.refine((value) => !isReservedPath(value), 'Paths starting with "_" are reserved');

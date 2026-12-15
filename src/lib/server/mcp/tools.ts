@@ -1,13 +1,15 @@
+import { askSchema, briefSchema } from '../../domain/work/work.js';
+import { askWorkspace, getWorkBrief } from '../services/work.service.js';
 import { buildWikiKbSkillMarkdown } from '../../domain/mcp/mcp-guide.js';
 import {
 	createTaskSchema,
-	moveTaskSchema,
-	updateTaskSchema
+	moveTaskSchema
 } from '../../domain/kanban/kanban.schema.js';
-import { createNoteSchema, updateNoteSchema } from '../../domain/note/note.schema.js';
+import { createNoteSchema, openDailyNoteSchema, updateNoteSchema } from '../../domain/note/note.schema.js';
 import { normalizePagePath } from '../../domain/page/page-path.js';
 import { createPageSchema, pagePathSchema, searchPagesSchema } from '../../domain/page/page.schema.js';
-import { canAccessPage } from '../../domain/rbac/rbac.policy.js';
+import type { KanbanTask } from '../../domain/kanban/kanban.types.js';
+import { canAccessPage, hasPermission } from '../../domain/rbac/rbac.policy.js';
 import { submitEditProposal } from '../services/approval.service.js';
 import { addPageComment, getPageCommentThreads } from '../services/comment.service.js';
 import { buildKnowledgeGraph } from '../services/graph.service.js';
@@ -17,13 +19,14 @@ import {
 	getBoardWithTasks,
 	listWorkspaceBoards,
 	moveTask,
-	updateTask
+	patchTask
 } from '../services/kanban.service.js';
 import {
 	createNote,
 	deleteNote,
 	getNoteDetail,
 	listWorkspaceNotes,
+	openOrCreateDailyNote,
 	updateNote
 } from '../services/note.service.js';
 import {
@@ -59,7 +62,57 @@ function assertWritablePath(ctx: AuthenticatedMcpContext, rawPath: string): stri
 	return parsed.data;
 }
 
+function visiblePageLink(ctx: AuthenticatedMcpContext, path: string) {
+	return ctx.token.scopes.includes('pages:read') && canAccessPage(ctx.role, 'pages:read', path) ? path : '';
+}
+
+function visibleTask(ctx: AuthenticatedMcpContext, task: KanbanTask) {
+	return {
+		...task,
+		linkedPagePath: visiblePageLink(ctx, task.linkedPagePath),
+		linkedNoteId: ctx.token.scopes.includes('notes:read') ? task.linkedNoteId : ''
+	};
+}
+
+const workInputs = {
+	date: { type: 'string', format: 'date', description: 'Local YYYY-MM-DD, defaults to the server date' },
+	mine: { type: 'boolean', description: 'Limit tasks to those assigned to the token owner' }
+};
+
 export const MCP_TOOLS: RegisteredMcpTool[] = [
+	{
+		name: 'get_work_brief',
+		description: 'Read the daily brief with open tasks, reviews, discussions and recent sources. Each data type requires its own read scope.',
+		readOnly: true,
+		requiredScopes: ['mcp:read', 'pages:read'],
+		requiredPermissions: ['pages:read'],
+		inputSchema: { type: 'object', properties: workInputs },
+		execute: async (ctx, args) => {
+			const input = briefSchema.safeParse(args);
+			if (!input.success) throw new McpToolError('Expected YYYY-MM-DD and optional boolean mine');
+			return getWorkBrief({ ...ctx, scopes: ctx.token.scopes }, input.data);
+		}
+	},
+	{
+		name: 'ask_workspace',
+		description: 'Find cited passages and connected work, or ask about assignees, deadlines, reviews and recent changes. Read scopes limit every source.',
+		readOnly: true,
+		requiredScopes: ['mcp:read', 'pages:read'],
+		requiredPermissions: ['pages:read'],
+		inputSchema: {
+			type: 'object', required: ['question'],
+			properties: {
+				...workInputs,
+				question: { type: 'string', minLength: 1, maxLength: 200 },
+				timeZone: { type: 'string', description: 'IANA time zone for recent changes' }
+			}
+		},
+		execute: async (ctx, args) => {
+			const input = askSchema.safeParse(args);
+			if (!input.success) throw new McpToolError(input.error.issues[0].message);
+			return askWorkspace({ ...ctx, scopes: ctx.token.scopes }, input.data);
+		}
+	},
 	{
 		name: 'get_agent_guide',
 		description:
@@ -147,7 +200,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		},
 		execute: async (ctx, args) => {
 			const pagePath = assertReadablePath(ctx, String(args.path ?? ''));
-			const detail = await getPageDetailByPath(pagePath, ctx.workspaceId);
+			const detail = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role);
 			if (!detail) {
 				throw new McpToolError(`Page not found or not accessible: /${pagePath}`);
 			}
@@ -173,7 +226,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		requiredPermissions: ['pages:read'],
 		inputSchema: { type: 'object', properties: {} },
 		execute: async (ctx) => {
-			return listTagsWithCounts(ctx.workspaceId);
+			return listTagsWithCounts(ctx.workspaceId, ctx.role);
 		}
 	},
 	{
@@ -266,7 +319,8 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		},
 		execute: async (ctx, args) => {
 			const pagePath = assertWritablePath(ctx, String(args.path ?? ''));
-			const existing = await getPageDetailByPath(pagePath, ctx.workspaceId);
+			if (typeof args.content !== 'string') throw new McpToolError('Page content is required');
+			const existing = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role);
 			if (!existing) {
 				throw new McpToolError(`Page not found: /${pagePath}`);
 			}
@@ -286,7 +340,8 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 								? `${args.reason.trim()} (via MCP)`
 								: `Updated via MCP (${ctx.token.name})`
 					},
-					ctx.workspaceId
+					ctx.workspaceId,
+					ctx.role
 				);
 				return { path: updated.path, title: updated.title, versionCount: updated.versionCount };
 			} catch (err) {
@@ -344,7 +399,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		},
 		execute: async (ctx, args) => {
 			const pagePath = assertReadablePath(ctx, String(args.path ?? ''));
-			const existing = await getPageDetailByPath(pagePath, ctx.workspaceId);
+			const existing = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role);
 			if (!existing) throw new McpToolError(`Page not found: /${pagePath}`);
 
 			const proposal = await submitEditProposal(
@@ -390,11 +445,12 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 			const view = ['active', 'pinned', 'daily', 'archived', 'all'].includes(viewRaw)
 				? (viewRaw as 'active' | 'pinned' | 'daily' | 'archived' | 'all')
 				: 'active';
-			return listWorkspaceNotes(ctx.workspaceId, {
+			const notes = await listWorkspaceNotes(ctx.workspaceId, {
 				view,
 				tag: typeof args.tag === 'string' ? args.tag : '',
 				query: typeof args.query === 'string' ? args.query : ''
 			});
+			return notes.map((note) => ({ ...note, linkedPagePath: visiblePageLink(ctx, note.linkedPagePath) }));
 		}
 	},
 	{
@@ -425,10 +481,24 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 				isArchived: note.isArchived,
 				isDaily: note.isDaily,
 				dailyDate: note.dailyDate,
-				linkedPagePath: note.linkedPagePath,
+				linkedPagePath: visiblePageLink(ctx, note.linkedPagePath),
 				checklist: note.checklist,
 				updatedAt: note.updatedAt
 			};
+		}
+	},
+	{
+		name: 'open_daily_note',
+		description: 'Open the shared workspace note for YYYY-MM-DD. Creates it once if missing. Returns the note ID for get_note and update_note.',
+		readOnly: false,
+		requiredScopes: ['mcp:read', 'mcp:write', 'notes:read', 'notes:write'],
+		requiredPermissions: ['pages:read', 'notes:write'],
+		inputSchema: { type: 'object', properties: { date: workInputs.date } },
+		execute: async (ctx, args) => {
+			const parsed = openDailyNoteSchema.safeParse(args);
+			if (!parsed.success) throw new McpToolError('Use a valid YYYY-MM-DD date');
+			const { note, created } = await openOrCreateDailyNote(parsed.data.date, ctx.user, ctx.workspaceId);
+			return { id: note.id, title: note.title, date: note.dailyDate, created };
 		}
 	},
 	{
@@ -564,7 +634,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 			if (!boardId) throw new McpToolError('boardId is required');
 			const result = await getBoardWithTasks(boardId, ctx.workspaceId);
 			if (!result) throw new McpToolError(`Kanban board not found: ${boardId}`);
-			return result;
+			return { ...result, tasks: result.tasks.map((task) => visibleTask(ctx, task)) };
 		}
 	},
 	{
@@ -584,6 +654,8 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 				priority: { type: 'string', enum: ['low', 'medium', 'high', 'urgent'] },
 				dueDate: { type: 'string', description: 'Optional YYYY-MM-DD due date' },
 				tags: { type: 'array', items: { type: 'string' } },
+				assignToMe: { type: 'boolean', description: 'Assign to the token owner' },
+				assigneeId: { type: 'string' },
 				assigneeName: { type: 'string', description: 'Optional assignee display name' },
 				linkedPagePath: { type: 'string', description: 'Optional linked wiki page path' },
 				linkedNoteId: { type: 'string', description: 'Optional linked note ID' }
@@ -598,7 +670,8 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 				priority: args.priority,
 				dueDate: args.dueDate,
 				tags: args.tags,
-				assigneeName: args.assigneeName,
+				assigneeId: args.assignToMe === true ? ctx.user.id : args.assigneeId,
+				assigneeName: args.assignToMe === true ? ctx.user.name : args.assigneeName,
 				linkedPagePath: args.linkedPagePath,
 				linkedNoteId: args.linkedNoteId
 			});
@@ -610,13 +683,13 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 	},
 	{
 		name: 'update_kanban_task',
-		description: 'Update an existing Kanban task card fields (title, description, priority, due date, tags, checklist, or column).',
+		description: 'Patch only the supplied Kanban task fields (title, description, priority, due date, tags, checklist, or column).',
 		readOnly: false,
 		requiredScopes: ['mcp:write', 'tasks:write'],
 		requiredPermissions: ['tasks:write'],
 		inputSchema: {
 			type: 'object',
-			required: ['id', 'title'],
+			required: ['id'],
 			properties: {
 				id: { type: 'string', description: 'Task record ID' },
 				title: { type: 'string' },
@@ -627,28 +700,22 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 				tags: { type: 'array', items: { type: 'string' } },
 				assigneeId: { type: 'string' },
 				assigneeName: { type: 'string' },
+				checklist: {
+					type: 'array',
+					items: {
+						type: 'object', required: ['id', 'text'],
+						properties: { id: { type: 'string' }, text: { type: 'string' }, done: { type: 'boolean' } }
+					}
+				},
 				linkedPagePath: { type: 'string' },
 				linkedNoteId: { type: 'string' }
 			}
 		},
 		execute: async (ctx, args) => {
-			const parsed = updateTaskSchema.safeParse({
-				id: args.id,
-				columnId: args.columnId,
-				title: args.title,
-				description: args.description,
-				priority: args.priority,
-				dueDate: args.dueDate,
-				tags: args.tags,
-				assigneeId: args.assigneeId,
-				assigneeName: args.assigneeName,
-				linkedPagePath: args.linkedPagePath,
-				linkedNoteId: args.linkedNoteId
-			});
-			if (!parsed.success) {
-				throw new McpToolError(parsed.error.issues[0]?.message || 'Invalid task update payload');
-			}
-			return updateTask(parsed.data, ctx.workspaceId);
+			const id = String(args.id ?? '').trim();
+			const updated = await patchTask(id, args, ctx.workspaceId);
+			return ctx.token.scopes.includes('tasks:read') && ctx.token.scopes.includes('mcp:read') &&
+				hasPermission(ctx.role, 'pages:read') ? visibleTask(ctx, updated) : { id: updated.id, updatedAt: updated.updatedAt };
 		}
 	},
 	{

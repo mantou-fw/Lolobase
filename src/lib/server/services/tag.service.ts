@@ -1,12 +1,16 @@
 import type { PageSummary } from '../../domain/page/page.types.js';
 import type { TagSummary } from '../../domain/tag/tag.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
-import { findAllPages, replacePageTags, toPageSummary } from '../repositories/page.repo.js';
+import { canAccessPage } from '../../domain/rbac/rbac.policy.js';
+import type { RbacRole } from '../../domain/rbac/rbac.types.js';
+import { listPageSummaries } from './page.service.js';
+import { replacePageTags } from '../repositories/page.repo.js';
 
 export async function listTagsWithCounts(
-	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole
 ): Promise<TagSummary[]> {
-	const pages = await findAllPages(workspaceId);
+	const pages = await listPageSummaries(workspaceId, role);
 	const counts = new Map<string, number>();
 
 	for (const page of pages) {
@@ -22,30 +26,32 @@ export async function listTagsWithCounts(
 
 export async function listPagesByTags(
 	selectedTags: string[],
-	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole
 ): Promise<PageSummary[]> {
-	const pages = await findAllPages(workspaceId);
-	if (selectedTags.length === 0) return pages.map(toPageSummary);
+	const pages = await listPageSummaries(workspaceId, role);
+	if (selectedTags.length === 0) return pages;
 
 	const required = selectedTags.map((tag) => tag.toLowerCase());
 	return pages
 		.filter((page) => {
 			const pageSet = new Set(page.tags.map((tag) => tag.toLowerCase()));
 			return required.every((tag) => pageSet.has(tag));
-		})
-		.map(toPageSummary);
+		});
 }
 
 export async function renameTagAcrossPages(
 	fromTag: string,
 	toTag: string,
-	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole
 ): Promise<{ updatedPages: number }> {
 	if (fromTag === toTag) return { updatedPages: 0 };
-	const pages = await findAllPages(workspaceId);
+	const pages = await listPageSummaries(workspaceId, role);
 	let updatedPages = 0;
 
 	for (const page of pages) {
+		if (role && !canAccessPage(role, 'pages:manage', page.path)) continue;
 		if (!page.tags.includes(fromTag)) continue;
 		const nextTags = [...new Set(page.tags.map((tag) => (tag === fromTag ? toTag : tag)))];
 		await replacePageTags(page.id, nextTags);
@@ -57,12 +63,14 @@ export async function renameTagAcrossPages(
 
 export async function deleteTagAcrossPages(
 	tagToRemove: string,
-	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole
 ): Promise<{ updatedPages: number }> {
-	const pages = await findAllPages(workspaceId);
+	const pages = await listPageSummaries(workspaceId, role);
 	let updatedPages = 0;
 
 	for (const page of pages) {
+		if (role && !canAccessPage(role, 'pages:manage', page.path)) continue;
 		if (!page.tags.includes(tagToRemove)) continue;
 		const nextTags = page.tags.filter((tag) => tag !== tagToRemove);
 		await replacePageTags(page.id, nextTags);

@@ -1,3 +1,4 @@
+import { serial } from '../db/serial.js';
 import {
 	buildDailyNoteTemplate,
 	buildDailyNoteTitle,
@@ -105,6 +106,14 @@ export async function createNote(
 }
 
 export async function openOrCreateDailyNote(
+	dateInput: string | undefined,
+	actor: { id: string; name: string },
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<{ note: NoteDetail; created: boolean }> {
+	return serial('daily:' + workspaceId, () => openDaily(dateInput, actor, workspaceId));
+}
+
+async function openDaily(
 	dateInput: string | undefined,
 	actor: { id: string; name: string },
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG

@@ -52,11 +52,12 @@
 			variant="outline"
 			size="sm"
 			onclick={onOpenCommand}
-			class="h-8 w-40 justify-between text-muted-foreground sm:w-60"
+			aria-label="Search workspace"
+			class="size-9 justify-between text-muted-foreground sm:h-8 sm:w-60"
 		>
 			<span class="flex items-center gap-2 text-xs">
 				<Search class="size-3.5 shrink-0" />
-				<span class="truncate">Search wiki...</span>
+				<span class="hidden truncate sm:inline">Search workspace</span>
 			</span>
 			<kbd
 				class="pointer-events-none hidden rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-medium sm:inline-block"

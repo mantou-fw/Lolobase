@@ -11,29 +11,29 @@ import {
 } from '#lib/server/services/tag.service.js';
 
 export const fetchAllTags = query(async () => {
-	await assertPermission('pages:read');
+	const actor = await assertPermission('pages:read');
 	const workspace = await resolveActiveWorkspaceSlug();
-	return listTagsWithCounts(workspace);
+	return listTagsWithCounts(workspace, actor.rbacRole);
 });
 
 export const fetchPagesByTags = query(z.array(z.string()), async (tags) => {
-	await assertPermission('pages:read');
+	const actor = await assertPermission('pages:read');
 	const workspace = await resolveActiveWorkspaceSlug();
-	return listPagesByTags(tags, workspace);
+	return listPagesByTags(tags, workspace, actor.rbacRole);
 });
 
 export const renameTagCommand = command(renameTagSchema, async ({ fromTag, toTag }) => {
-	await assertPermission('pages:manage');
+	const actor = await assertPermission('pages:manage');
 	const workspace = await resolveActiveWorkspaceSlug();
-	const result = await renameTagAcrossPages(fromTag, toTag, workspace);
+	const result = await renameTagAcrossPages(fromTag, toTag, workspace, actor.rbacRole);
 	await fetchAllTags().refresh();
 	return result;
 });
 
 export const deleteTagCommand = command(deleteTagSchema, async ({ tag }) => {
-	await assertPermission('pages:manage');
+	const actor = await assertPermission('pages:manage');
 	const workspace = await resolveActiveWorkspaceSlug();
-	const result = await deleteTagAcrossPages(tag, workspace);
+	const result = await deleteTagAcrossPages(tag, workspace, actor.rbacRole);
 	await fetchAllTags().refresh();
 	return result;
 });

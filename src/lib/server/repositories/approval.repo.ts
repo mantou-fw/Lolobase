@@ -3,7 +3,7 @@ import type { PublishState } from '../../domain/page/page.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { getDb } from '../db/bootstrap.js';
 import { runQuery } from '../db/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/record-id.js';
+import { entityId, toIdString, toIsoString } from '../db/record-id.js';
 
 interface RawProposalRecord {
 	id: unknown;
@@ -86,6 +86,21 @@ export async function listProposals(
 	return (rows ?? []).map(mapRawToProposal);
 }
 
+export type PendingReview = Pick<ProposalRow, 'id' | 'pageId' | 'pagePath' | 'authorName' | 'proposedTitle' | 'createdAt'>;
+
+export async function pendingReviews(workspaceId: string): Promise<PendingReview[]> {
+	const [rows] = await runQuery<[RawProposalRecord[]]>(
+		await getDb(),
+		"SELECT id, page_id, page_path, author_name, proposed_title, created_at FROM edit_proposal WHERE workspace_id = $ws AND status = 'pending' ORDER BY created_at DESC;",
+		{ ws: workspaceId }
+	);
+	return rows.map((row) => ({
+		id: toIdString(row.id), pageId: row.page_id, pagePath: row.page_path,
+		authorName: row.author_name || 'Local Author', proposedTitle: row.proposed_title,
+		createdAt: toIsoString(row.created_at)
+	}));
+}
+
 export async function countPendingProposals(
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<number> {
@@ -101,7 +116,7 @@ export async function countPendingProposals(
 export async function findProposalById(proposalId: string): Promise<ProposalRow | null> {
 	const db = await getDb();
 	const [rows] = await runQuery<[RawProposalRecord[]]>(db, 'SELECT * FROM $id LIMIT 1;', {
-		id: toRecordId(proposalId)
+		id: entityId('edit_proposal', proposalId)
 	});
 	const first = rows?.[0];
 	return first ? mapRawToProposal(first) : null;
@@ -171,9 +186,9 @@ export async function updateProposalReviewStatus(input: {
 			reviewer_name = $reviewerName,
 			review_note = $reviewNote,
 			reviewed_at = $reviewedAt
-		RETURN AFTER;`,
+		WHERE status = 'pending' RETURN AFTER;`,
 		{
-			id: toRecordId(input.proposalId),
+			id: entityId('edit_proposal', input.proposalId),
 			status: input.status,
 			reviewerId: input.reviewerId,
 			reviewerName: input.reviewerName,

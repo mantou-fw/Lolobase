@@ -1,7 +1,7 @@
 import type { WorkspaceSummary } from '../../domain/workspace/workspace.types.js';
 import { getDb } from '../db/bootstrap.js';
 import { runQuery } from '../db/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/record-id.js';
+import { entityId, toIdString, toIsoString } from '../db/record-id.js';
 
 interface RawWorkspaceRecord {
 	id: unknown;
@@ -113,7 +113,7 @@ export async function updateWorkspaceRecord(
 			updated_at = $now
 		RETURN AFTER;`,
 		{
-			id: toRecordId(input.id),
+			id: entityId('workspace', input.id),
 			name: input.name,
 			description: input.description,
 			icon: input.icon,
@@ -130,5 +130,5 @@ export async function updateWorkspaceRecord(
 
 export async function deleteWorkspaceById(workspaceRecordId: string): Promise<void> {
 	const db = await getDb();
-	await runQuery(db, 'DELETE $id;', { id: toRecordId(workspaceRecordId) });
+	await runQuery(db, 'DELETE $id;', { id: entityId('workspace', workspaceRecordId) });
 }

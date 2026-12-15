@@ -11,6 +11,14 @@
 </script>
 
 <div class="py-10">
+	{#if !path}
+		<EmptyState icon={FileQuestion} title="Home page unavailable"
+			description="Your role does not have access to this workspace’s home page.">
+			{#snippet action()}
+				<Button href="/_work">Open daily brief</Button>
+			{/snippet}
+		</EmptyState>
+	{:else}
 	<EmptyState
 		icon={FileQuestion}
 		title={`Page "/${path}" does not exist yet`}
@@ -29,4 +37,5 @@
 			</div>
 		{/snippet}
 	</EmptyState>
+	{/if}
 </div>

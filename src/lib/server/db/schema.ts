@@ -208,6 +208,13 @@ DEFINE INDEX IF NOT EXISTS note_daily_idx ON note FIELDS workspace_id, daily_dat
 DEFINE INDEX IF NOT EXISTS note_title_fts ON note FIELDS title FULLTEXT ANALYZER wiki_fts BM25;
 DEFINE INDEX IF NOT EXISTS note_content_fts ON note FIELDS content FULLTEXT ANALYZER wiki_fts BM25;
 
+DEFINE TABLE IF NOT EXISTS saved_question SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS workspace_id ON saved_question TYPE string;
+DEFINE FIELD IF NOT EXISTS user_id ON saved_question TYPE string;
+DEFINE FIELD IF NOT EXISTS question ON saved_question TYPE string;
+DEFINE FIELD IF NOT EXISTS created_at ON saved_question TYPE string;
+DEFINE INDEX IF NOT EXISTS saved_question_owner ON saved_question FIELDS workspace_id, user_id;
+
 DEFINE TABLE IF NOT EXISTS kanban_board SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS workspace_id ON kanban_board TYPE string DEFAULT 'default';
 DEFINE FIELD IF NOT EXISTS title ON kanban_board TYPE string;

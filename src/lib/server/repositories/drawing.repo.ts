@@ -3,7 +3,7 @@ import type { DrawingDetail, DrawingSummary } from '../../domain/drawing/drawing
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { getDb } from '../db/bootstrap.js';
 import { runQuery } from '../db/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/record-id.js';
+import { entityId, toIdString, toIsoString } from '../db/record-id.js';
 
 interface RawDrawingRecord {
 	id: unknown;
@@ -55,7 +55,7 @@ export async function listDrawings(
 export async function findDrawingById(drawingId: string): Promise<DrawingDetail | null> {
 	const db = await getDb();
 	const [rows] = await runQuery<[RawDrawingRecord[]]>(db, 'SELECT * FROM $id LIMIT 1;', {
-		id: toRecordId(drawingId)
+		id: entityId('drawing', drawingId)
 	});
 	const first = rows?.[0];
 	return first ? mapRawToDetail(first) : null;
@@ -109,7 +109,7 @@ export async function updateDrawingRecord(input: {
 			updated_at = $now
 		RETURN AFTER;`,
 		{
-			id: toRecordId(input.id),
+			id: entityId('drawing', input.id),
 			title: input.title,
 			description: input.description,
 			sceneJson: input.sceneJson,
@@ -124,7 +124,7 @@ export async function updateDrawingRecord(input: {
 
 export async function deleteDrawingById(drawingId: string): Promise<void> {
 	const db = await getDb();
-	await runQuery(db, 'DELETE $id;', { id: toRecordId(drawingId) });
+	await runQuery(db, 'DELETE $id;', { id: entityId('drawing', drawingId) });
 }
 
 export async function deleteDrawingsByWorkspace(workspaceId: string): Promise<void> {

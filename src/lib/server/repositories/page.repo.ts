@@ -2,7 +2,7 @@ import type { PageSummary, PublishState } from '../../domain/page/page.types.js'
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { getDb } from '../db/bootstrap.js';
 import { runQuery } from '../db/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/record-id.js';
+import { entityId, toIdString, toIsoString } from '../db/record-id.js';
 
 export interface PageRow extends PageSummary {
 	workspaceId: string;
@@ -105,7 +105,7 @@ export async function findPageByPath(
 export async function findPageById(pageId: string): Promise<PageRow | null> {
 	const db = await getDb();
 	const [rows] = await runQuery<[RawPageRecord[]]>(db, 'SELECT * FROM $id LIMIT 1;', {
-		id: toRecordId(pageId)
+		id: entityId('page', pageId)
 	});
 	const first = rows?.[0];
 	return first ? mapRawToPageRow(first) : null;
@@ -121,6 +121,16 @@ export async function findAllPages(
 		{ ws: workspaceId }
 	);
 	return (rows ?? []).map(mapRawToPageRow);
+}
+
+// Navigation, tags and briefs don't need Markdown bodies or link targets.
+export async function findPageSummaries(workspaceId: string): Promise<PageSummary[]> {
+	const [rows] = await runQuery<[RawPageRecord[]]>(
+		await getDb(),
+		'SELECT * OMIT content, outbound_targets FROM page WHERE workspace_id = $ws ORDER BY is_pinned DESC, updated_at DESC;',
+		{ ws: workspaceId }
+	);
+	return rows.map((row) => toPageSummary(mapRawToPageRow(row)));
 }
 
 export async function countPagesByWorkspace(): Promise<Map<string, number>> {
@@ -193,7 +203,7 @@ export async function updatePageRecord(input: UpdatePageRecordInput): Promise<Pa
 			updated_at = $now
 		RETURN AFTER;`,
 		{
-			id: toRecordId(input.id),
+			id: entityId('page', input.id),
 			path: input.path,
 			title: input.title,
 			description: input.description,
@@ -215,7 +225,7 @@ export async function setPagePinnedFlag(pageId: string, isPinned: boolean): Prom
 	const [rows] = await runQuery<[RawPageRecord[]]>(
 		db,
 		'UPDATE $id SET is_pinned = $isPinned, updated_at = $now RETURN AFTER;',
-		{ id: toRecordId(pageId), isPinned, now: new Date().toISOString() }
+		{ id: entityId('page', pageId), isPinned, now: new Date().toISOString() }
 	);
 	const updated = rows?.[0];
 	if (!updated) throw new Error('Page not found');
@@ -227,7 +237,7 @@ export async function setPageLockedFlag(pageId: string, isLocked: boolean): Prom
 	const [rows] = await runQuery<[RawPageRecord[]]>(
 		db,
 		'UPDATE $id SET is_locked = $isLocked, updated_at = $now RETURN AFTER;',
-		{ id: toRecordId(pageId), isLocked, now: new Date().toISOString() }
+		{ id: entityId('page', pageId), isLocked, now: new Date().toISOString() }
 	);
 	const updated = rows?.[0];
 	if (!updated) throw new Error('Page not found');
@@ -237,7 +247,7 @@ export async function setPageLockedFlag(pageId: string, isLocked: boolean): Prom
 export async function replacePageTags(pageId: string, tags: string[]): Promise<void> {
 	const db = await getDb();
 	await runQuery(db, 'UPDATE $id SET tags = $tags, updated_at = $now;', {
-		id: toRecordId(pageId),
+		id: entityId('page', pageId),
 		tags,
 		now: new Date().toISOString()
 	});
@@ -245,7 +255,7 @@ export async function replacePageTags(pageId: string, tags: string[]): Promise<v
 
 export async function deletePageById(pageId: string): Promise<void> {
 	const db = await getDb();
-	await runQuery(db, 'DELETE $id;', { id: toRecordId(pageId) });
+	await runQuery(db, 'DELETE $id;', { id: entityId('page', pageId) });
 }
 
 export async function deletePagesByWorkspace(workspaceId: string): Promise<void> {

@@ -48,7 +48,7 @@
 				block.innerHTML = `<div class="my-4 overflow-x-auto rounded-lg border border-border bg-card p-4 text-center">${svg}</div>`;
 			} catch (err) {
 				const msg = err instanceof Error ? err.message : 'Invalid Mermaid syntax';
-				block.innerHTML = `<div class="my-4 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive">Mermaid render error: ${msg}</div>`;
+				block.replaceChildren(createEl('div', 'my-4 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive', 'Mermaid render error: ' + msg));
 			}
 		}
 	}
@@ -65,17 +65,19 @@
 				if (drawingId) {
 					const detail = await fetchDrawingById(drawingId);
 					if (!detail) {
-						block.innerHTML = `<div class="my-4 rounded-lg border border-dashed border-border p-4 text-xs text-muted-foreground">Excalidraw drawing "${drawingId}" not found.</div>`;
+						block.replaceChildren(createEl('div', 'my-4 rounded-lg border border-dashed border-border p-4 text-xs text-muted-foreground', 'Drawing not found in this workspace.'));
 						continue;
 					}
 					const svg = renderExcalidrawSceneToSvg(detail.scene);
 					block.innerHTML = `<div class="my-4 overflow-hidden rounded-lg border border-border bg-card">
 						<div class="flex items-center justify-between border-b border-border bg-muted/40 px-3 py-1.5 text-xs">
-							<span class="font-medium text-foreground">${detail.title}</span>
+							<span class="font-medium text-foreground" data-drawing-title></span>
 							<a href="/_draw/${encodeURIComponent(detail.id)}" class="text-primary hover:underline">Open in Canvas Studio</a>
 						</div>
 						<div class="p-4">${svg}</div>
 					</div>`;
+					const title = block.querySelector('[data-drawing-title]');
+					if (title) title.textContent = detail.title;
 				} else if (encodedSource) {
 					const rawJson = decodeBase64Utf8(encodedSource);
 					const scene = parseExcalidrawScene(rawJson);

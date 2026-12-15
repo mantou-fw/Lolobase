@@ -58,6 +58,20 @@ describe('page-links domain utilities', () => {
 });
 
 describe('page-diff domain utilities', () => {
+	it('preserves both inputs and line numbers for a large rewrite', () => {
+		const before = ['head', ...Array(12000).fill('old'), 'tail'];
+		const after = ['head', ...Array(16000).fill('new'), 'tail'];
+		const lines = computeLineDiff(before.join('\n'), after.join('\n'));
+		expect(lines.filter((l) => l.type !== 'added').map((l) => l.content)).toEqual(before);
+		expect(lines.filter((l) => l.type !== 'removed').map((l) => l.content)).toEqual(after);
+		expect(lines.at(-1)).toMatchObject({ type: 'same', leftLine: before.length, rightLine: after.length });
+	});
+
+	it('aligns the suffix after an insertion in a long unchanged document', () => {
+		const shared = 'same\n'.repeat(15000);
+		const lines = computeLineDiff(shared + 'tail', shared + 'new\ntail');
+		expect(summarizeDiff(lines)).toEqual({ unchanged: 15001, added: 1, removed: 0 });
+	});
 	it('computes line diffs and summary accurately', () => {
 		const lines = computeLineDiff('alpha\nbeta\ngamma', 'alpha\nbeta-2\ngamma\ndelta');
 		const summary = summarizeDiff(lines);

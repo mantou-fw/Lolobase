@@ -1,11 +1,12 @@
 import { error } from '@sveltejs/kit';
 import { assertPermission } from '#lib/server/security/auth-guard.js';
+import { resolveActiveWorkspaceSlug } from '#lib/server/security/workspace-context.js';
 import { readAssetBinary } from '#lib/server/services/asset.service.js';
 import type { RequestHandler } from './$types';
 
 export const GET: RequestHandler = async ({ params }) => {
 	await assertPermission('pages:read');
-	const asset = await readAssetBinary(params.id);
+	const asset = await readAssetBinary(params.id, await resolveActiveWorkspaceSlug());
 	if (!asset) {
 		error(404, 'Asset not found');
 	}
@@ -14,7 +15,7 @@ export const GET: RequestHandler = async ({ params }) => {
 		headers: {
 			'Content-Type': asset.mimeType,
 			'Content-Disposition': `inline; filename="${asset.fileName.replace(/"/g, '')}"`,
-			'Cache-Control': 'public, max-age=3600',
+			'Cache-Control': 'private, no-store',
 			'X-Content-Type-Options': 'nosniff'
 		}
 	});

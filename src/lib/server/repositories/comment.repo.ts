@@ -2,7 +2,7 @@ import type { PageComment } from '../../domain/comment/comment.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { getDb } from '../db/bootstrap.js';
 import { runQuery } from '../db/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/record-id.js';
+import { entityId, toIdString, toIsoString } from '../db/record-id.js';
 
 interface RawCommentRecord {
 	id: unknown;
@@ -46,10 +46,19 @@ export async function listCommentsByPageId(pageId: string): Promise<PageComment[
 	return (rows ?? []).map(mapRawToComment);
 }
 
+export async function listOpenDiscussions(workspaceId: string): Promise<PageComment[]> {
+	const [rows] = await runQuery<[RawCommentRecord[]]>(
+		await getDb(),
+		'SELECT * FROM page_comment WHERE workspace_id = $workspaceId AND is_resolved = false ORDER BY updated_at DESC;',
+		{ workspaceId }
+	);
+	return rows.map(mapRawToComment).filter((row) => !row.parentId);
+}
+
 export async function findCommentById(commentId: string): Promise<PageComment | null> {
 	const db = await getDb();
 	const [rows] = await runQuery<[RawCommentRecord[]]>(db, 'SELECT * FROM $id LIMIT 1;', {
-		id: toRecordId(commentId)
+		id: entityId('page_comment', commentId)
 	});
 	const first = rows?.[0];
 	return first ? mapRawToComment(first) : null;
@@ -100,7 +109,7 @@ export async function setCommentResolvedFlag(
 	const [rows] = await runQuery<[RawCommentRecord[]]>(
 		db,
 		'UPDATE $id SET is_resolved = $resolved, updated_at = $now RETURN AFTER;',
-		{ id: toRecordId(commentId), resolved, now: new Date().toISOString() }
+		{ id: entityId('page_comment', commentId), resolved, now: new Date().toISOString() }
 	);
 	const updated = rows?.[0];
 	if (!updated) throw new Error('Comment not found');
@@ -110,7 +119,7 @@ export async function setCommentResolvedFlag(
 export async function deleteCommentAndReplies(commentId: string): Promise<void> {
 	const db = await getDb();
 	await runQuery(db, 'DELETE page_comment WHERE parent_id = $parentId;', { parentId: commentId });
-	await runQuery(db, 'DELETE $id;', { id: toRecordId(commentId) });
+	await runQuery(db, 'DELETE $id;', { id: entityId('page_comment', commentId) });
 }
 
 export async function deleteCommentsByPageId(pageId: string): Promise<void> {

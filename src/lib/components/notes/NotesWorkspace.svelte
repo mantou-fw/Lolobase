@@ -5,6 +5,7 @@
 	import { toast } from 'svelte-sonner';
 	import EmptyState from '#lib/components/shared/EmptyState.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
+	import { formatDailyDate } from '#lib/domain/note/note-checklist.js';
 	import type { NoteDetail, NoteSummary } from '#lib/domain/note/note.types.js';
 	import type { PageSummary } from '#lib/domain/page/page.types.js';
 	import {
@@ -35,15 +36,16 @@
 
 	async function loadDetail(noteId: string) {
 		selectedId = noteId;
+		selectedDetail = null;
 		try {
-			selectedDetail = await fetchNoteById(noteId);
+			const detail = await fetchNoteById(noteId);
+			if (selectedId === noteId) selectedDetail = detail;
 		} catch {
-			selectedDetail = null;
+			if (selectedId === noteId) toast.error('Could not open this note');
 		}
 	}
 
 	function selectNote(noteId: string) {
-		void loadDetail(noteId);
 		void goto(`/_notes?id=${encodeURIComponent(noteId)}`, { replaceState: true });
 	}
 
@@ -58,10 +60,8 @@
 				isPinned: false,
 				linkedPagePath: ''
 			});
-			selectedId = created.id;
-			selectedDetail = created;
 			toast.success(`Created "${created.title}"`);
-			void goto(`/_notes?id=${encodeURIComponent(created.id)}`, {
+			await goto(`/_notes?id=${encodeURIComponent(created.id)}`, {
 				replaceState: true
 			});
 		} catch (err) {
@@ -74,11 +74,9 @@
 	async function handleOpenDailyNote() {
 		isBusy = true;
 		try {
-			const result = await openDailyNoteCommand({});
-			selectedId = result.note.id;
-			selectedDetail = result.note;
+			const result = await openDailyNoteCommand({ date: formatDailyDate() });
 			toast.success(result.created ? "Created today's Daily Note" : "Opened today's Daily Note");
-			void goto(`/_notes?id=${encodeURIComponent(result.note.id)}`, {
+			await goto(`/_notes?id=${encodeURIComponent(result.note.id)}`, {
 				replaceState: true
 			});
 		} catch (err) {
@@ -95,6 +93,7 @@
 			return;
 		}
 
+		if (!urlDailyFlag) handledDailyParam = false;
 		if (urlNoteId && urlNoteId !== selectedId) {
 			void loadDetail(urlNoteId);
 			return;
@@ -127,12 +126,12 @@
 				{canWritePages}
 				{canWriteTasks}
 				onUpdated={(updated) => {
-					selectedDetail = updated;
+					if (updated.id === selectedId) selectedDetail = updated;
 				}}
 				onDeleted={(deletedId) => {
 					if (selectedId === deletedId) {
-						selectedId = null;
 						selectedDetail = null;
+						void goto('/_notes', { replaceState: true }).then(() => selectedId = null);
 					}
 				}}
 			/>

@@ -29,20 +29,20 @@ import {
 } from '#lib/server/services/page.service.js';
 
 export const fetchHomePage = query(async () => {
-	await assertPermission('pages:read');
+	const actor = await assertPermission('pages:read');
 	const workspace = await resolveActiveWorkspaceSlug();
-	return getHomePageDetail(workspace);
+	return getHomePageDetail(workspace, actor.rbacRole);
 });
 
 export const fetchPageByPath = query(pagePathSchema, async (path) => {
-	await assertPagePermission('pages:read', path);
+	const actor = await assertPagePermission('pages:read', path);
 	const workspace = await resolveActiveWorkspaceSlug();
-	return getPageDetailByPath(path, workspace);
+	return getPageDetailByPath(path, workspace, actor.rbacRole);
 });
 
 export const fetchWorkspaceHomePage = query(workspaceSlugSchema, async (workspaceSlug) => {
-	await assertPermission('pages:read');
-	return getHomePageDetail(workspaceSlug);
+	const actor = await assertPermission('pages:read');
+	return getHomePageDetail(workspaceSlug, actor.rbacRole);
 });
 
 export const fetchWorkspacePageByPath = query(
@@ -51,8 +51,8 @@ export const fetchWorkspacePageByPath = query(
 		path: pagePathSchema
 	}),
 	async ({ workspaceSlug, path }) => {
-		await assertPagePermission('pages:read', path);
-		return getPageDetailByPath(path, workspaceSlug);
+		const actor = await assertPagePermission('pages:read', path);
+		return getPageDetailByPath(path, workspaceSlug, actor.rbacRole);
 	}
 );
 
@@ -63,9 +63,9 @@ export const fetchSidebarTree = query(async () => {
 });
 
 export const fetchAllPageSummaries = query(async () => {
-	await assertPermission('pages:read');
+	const actor = await assertPermission('pages:read');
 	const workspace = await resolveActiveWorkspaceSlug();
-	return listPageSummaries(workspace);
+	return listPageSummaries(workspace, actor.rbacRole);
 });
 
 async function refreshPageState(...paths: string[]): Promise<void> {
@@ -81,36 +81,36 @@ async function refreshPageState(...paths: string[]): Promise<void> {
 export const previewMarkdown = command(
 	z.object({ content: z.string().max(500_000) }),
 	async ({ content }) => {
-		await assertPermission('pages:read');
+		const actor = await assertPermission('pages:read');
 		return renderMarkdownDocument(content);
 	}
 );
 
 export const createPageCommand = command(createPageSchema, async (input) => {
-	await assertPagePermission('pages:write', input.path);
+	const actor = await assertPagePermission('pages:write', input.path);
 	const workspace = await resolveActiveWorkspaceSlug();
-	const created = await createPage(input, workspace);
+	const created = await createPage(input, workspace, actor.rbacRole);
 	await refreshPageState(created.path);
 	return created;
 });
 
 export const updatePageCommand = command(updatePageSchema, async (input) => {
-	await assertPagePermission('pages:write', input.currentPath);
+	const actor = await assertPagePermission('pages:write', input.currentPath);
 	if (input.path !== input.currentPath) {
 		await assertPagePermission('pages:manage', input.currentPath);
 		await assertPagePermission('pages:write', input.path);
 	}
 	const workspace = await resolveActiveWorkspaceSlug();
-	const updated = await updatePage(input, workspace);
+	const updated = await updatePage(input, workspace, actor.rbacRole);
 	await refreshPageState(input.currentPath, updated.path);
 	return updated;
 });
 
 export const movePageCommand = command(movePageSchema, async ({ fromPath, toPath }) => {
-	await assertPagePermission('pages:manage', fromPath);
+	const actor = await assertPagePermission('pages:manage', fromPath);
 	await assertPagePermission('pages:write', toPath);
 	const workspace = await resolveActiveWorkspaceSlug();
-	const moved = await movePagePath(fromPath, toPath, workspace);
+	const moved = await movePagePath(fromPath, toPath, workspace, actor.rbacRole);
 	await refreshPageState(fromPath, moved.path);
 	return moved;
 });

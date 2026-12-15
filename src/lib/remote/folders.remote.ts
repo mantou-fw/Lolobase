@@ -29,9 +29,9 @@ export const createFolderCommand = command(createFolderSchema, async (input) => 
 });
 
 export const renameFolderCommand = command(renameFolderSchema, async (input) => {
-	await assertPermission('folders:manage');
+	const actor = await assertPermission('folders:manage');
 	const workspace = await resolveActiveWorkspaceSlug();
-	const result = await renameFolder(input, workspace);
+	const result = await renameFolder(input, workspace, actor.rbacRole);
 	await Promise.all([fetchFolders().refresh(), fetchSidebarTree().refresh()]);
 	return result;
 });

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import {
+		Sunrise,
 		CalendarDays,
 		CheckSquare,
 		FilePlus2,
@@ -160,6 +161,10 @@
 		<Command.Separator />
 
 		<Command.Group heading="Quick Actions">
+			<Command.Item value="action-brief" onSelect={() => navigateTo('/_work')}>
+				<Sunrise class="mr-2 size-4" />
+				<span>Daily brief and workspace answers</span>
+			</Command.Item>
 			<Command.Item value="action-notes" onSelect={() => navigateTo('/_notes')}>
 				<StickyNote class="mr-2 size-4" />
 				<span>Open Notes</span>

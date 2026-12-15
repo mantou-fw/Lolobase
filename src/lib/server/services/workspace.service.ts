@@ -21,6 +21,7 @@ import { deleteFoldersByWorkspace } from '../repositories/folder.repo.js';
 import { deleteKanbanByWorkspace } from '../repositories/kanban.repo.js';
 import { deleteLinksByWorkspace } from '../repositories/link.repo.js';
 import { deleteMcpTokensByWorkspace } from '../repositories/mcp-token.repo.js';
+import { deleteSavedQuestions } from '../repositories/work.repo.js';
 import { deleteNotesByWorkspace } from '../repositories/note.repo.js';
 import { countPagesByWorkspace, deletePagesByWorkspace } from '../repositories/page.repo.js';
 import { deleteVersionsByWorkspace } from '../repositories/version.repo.js';
@@ -41,6 +42,7 @@ This is the home page for the **${name}** workspace (\`/w/${slug}\`).
 
 ## Getting Started
 
+- Open the [Daily brief](/_work) to check deadlines, ask questions and create tasks.
 - Create new path-routed pages using the **New Page** button in the sidebar.
 - Connect pages with \`[[path/to/page]]\` WikiLinks to build this workspace's Knowledge Graph.
 - Switch between workspaces anytime from the sidebar switcher or [Manage Workspaces](/_workspaces).
@@ -149,6 +151,7 @@ export async function deleteWorkspace(slug: string): Promise<{ deletedSlug: stri
 	await deleteProposalsByWorkspace(existing.slug);
 	await deleteDrawingsByWorkspace(existing.slug);
 	await deleteNotesByWorkspace(existing.slug);
+	await deleteSavedQuestions(existing.slug);
 	await deleteKanbanByWorkspace(existing.slug);
 	await deleteFoldersByWorkspace(existing.slug);
 	await deleteMcpTokensByWorkspace(existing.slug);

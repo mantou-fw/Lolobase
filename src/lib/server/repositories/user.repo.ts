@@ -2,7 +2,7 @@ import type { PublicUser, UserRole } from '../../domain/auth/auth.types.js';
 import { getServerConfig } from '../config/env.js';
 import { getDb } from '../db/bootstrap.js';
 import { runQuery } from '../db/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/record-id.js';
+import { entityId, toIdString, toIsoString } from '../db/record-id.js';
 
 interface RawUserRecord {
 	id: unknown;
@@ -65,7 +65,7 @@ export async function findPublicUserById(userId: string): Promise<PublicUser | n
 	const [rows] = await runQuery<[RawUserRecord[]]>(
 		db,
 		'SELECT id, email, name, role, avatar_color, created_at FROM $id LIMIT 1;',
-		{ id: toRecordId(userId) }
+		{ id: entityId('user', userId) }
 	);
 	const first = rows?.[0];
 	return first ? toPublicUser(first) : null;
@@ -163,7 +163,7 @@ export async function updateUserRoleRecord(userId: string, role: UserRole): Prom
 		db,
 		`UPDATE $id SET role = $role, updated_at = $now
 		RETURN id, email, name, role, avatar_color, created_at;`,
-		{ id: toRecordId(userId), role, now: new Date().toISOString() }
+		{ id: entityId('user', userId), role, now: new Date().toISOString() }
 	);
 	const updated = rows?.[0];
 	if (!updated) throw new Error('User not found');

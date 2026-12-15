@@ -46,7 +46,7 @@ const optionalDueDateSchema = z
 	.trim()
 	.optional()
 	.default('')
-	.refine((val) => val === '' || /^\d{4}-\d{2}-\d{2}$/.test(val), 'Due date must be YYYY-MM-DD');
+	.refine((val) => val === '' || z.iso.date().safeParse(val).success, 'Due date must be YYYY-MM-DD');
 
 const optionalLinkedPagePathSchema = z
 	.string()

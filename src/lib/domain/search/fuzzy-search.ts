@@ -219,10 +219,10 @@ export function scoreHybridSearchDocument(
 	const tags = doc.tags.map((tag) => tag.toLowerCase());
 	const content = doc.content.toLowerCase();
 
-	const titleWords = extractUniqueWords(title, 40);
-	const pathWords = extractUniqueWords(path, 30);
-	const descWords = extractUniqueWords(description, 60);
-	const contentWords = extractUniqueWords(content, 240);
+	let titleWords: string[] | undefined;
+	let pathWords: string[] | undefined;
+	let descWords: string[] | undefined;
+	let contentWords: string[] | undefined;
 
 	let exactHits = 0;
 	let fuzzyHits = 0;
@@ -275,13 +275,13 @@ export function scoreHybridSearchDocument(
 		if (token.kind === 'word') {
 			const maxDist = maxEditDistanceForToken(token.value);
 			if (maxDist > 0) {
-				const titleFuzzy = findBestFuzzyWordMatch(token.value, titleWords, maxDist);
+				const titleFuzzy = findBestFuzzyWordMatch(token.value, titleWords ??= extractUniqueWords(title, 40), maxDist);
 				if (titleFuzzy) {
 					score += titleFuzzy.dist === 1 ? 10 : 6;
 					addMatchedTerm(matchedTerms, titleFuzzy.word);
 				}
 
-				const pathFuzzy = findBestFuzzyWordMatch(token.value, pathWords, maxDist);
+				const pathFuzzy = findBestFuzzyWordMatch(token.value, pathWords ??= extractUniqueWords(path, 30), maxDist);
 				if (pathFuzzy) {
 					score += pathFuzzy.dist === 1 ? 8 : 5;
 					addMatchedTerm(matchedTerms, pathFuzzy.word);
@@ -293,14 +293,14 @@ export function scoreHybridSearchDocument(
 					addMatchedTerm(matchedTerms, tagFuzzy.word);
 				}
 
-				const descFuzzy = findBestFuzzyWordMatch(token.value, descWords, maxDist);
+				const descFuzzy = findBestFuzzyWordMatch(token.value, descWords ??= extractUniqueWords(description, 60), maxDist);
 				if (descFuzzy) {
 					score += descFuzzy.dist === 1 ? 5 : 3;
 					addMatchedTerm(matchedTerms, descFuzzy.word);
 				}
 
 				if (score === 0) {
-					const contentFuzzy = findBestFuzzyWordMatch(token.value, contentWords, maxDist);
+					const contentFuzzy = findBestFuzzyWordMatch(token.value, contentWords ??= extractUniqueWords(content, 240), maxDist);
 					if (contentFuzzy) {
 						score += contentFuzzy.dist === 1 ? 3.5 : 2;
 						addMatchedTerm(matchedTerms, contentFuzzy.word);

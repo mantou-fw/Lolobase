@@ -22,6 +22,14 @@ export function toRecordId(idOrTable: string, key?: string): RecordId {
 	return new RecordId(table, rawKey);
 }
 
+// Caller-supplied IDs must belong to the entity the repository operates on.
+export function entityId(table: string, id: string): RecordId {
+	if (!id.startsWith(`${table}:`) || id.length === table.length + 1) {
+		throw new Error(`Invalid ${table} record ID`);
+	}
+	return toRecordId(id);
+}
+
 export function toIsoString(value: unknown): string {
 	if (typeof value === 'string') return value;
 	if (value instanceof Date) return value.toISOString();

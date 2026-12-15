@@ -3,7 +3,7 @@ import { MCP_SCOPES, type McpScope, type McpTokenSummary } from '../../domain/mc
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { getDb } from '../db/bootstrap.js';
 import { runQuery } from '../db/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/record-id.js';
+import { entityId, toIdString, toIsoString } from '../db/record-id.js';
 
 export interface McpTokenRow extends McpTokenSummary {
 	tokenHash: string;
@@ -140,7 +140,7 @@ export async function findMcpTokenByHash(tokenHash: string): Promise<McpTokenRow
 export async function findMcpTokenById(tokenId: string): Promise<McpTokenRow | null> {
 	const db = await getDb();
 	const [rows] = await runQuery<[RawMcpTokenRecord[]]>(db, 'SELECT * FROM $id LIMIT 1;', {
-		id: toRecordId(tokenId)
+		id: entityId('mcp_token', tokenId)
 	});
 	const first = rows?.[0];
 	return first ? mapRawToRow(first) : null;
@@ -149,7 +149,7 @@ export async function findMcpTokenById(tokenId: string): Promise<McpTokenRow | n
 export async function touchMcpTokenLastUsed(tokenId: string): Promise<void> {
 	const db = await getDb();
 	await runQuery(db, 'UPDATE $id SET last_used_at = $now;', {
-		id: toRecordId(tokenId),
+		id: entityId('mcp_token', tokenId),
 		now: new Date().toISOString()
 	});
 }
@@ -159,7 +159,7 @@ export async function revokeMcpTokenById(tokenId: string): Promise<McpTokenRow> 
 	const [rows] = await runQuery<[RawMcpTokenRecord[]]>(
 		db,
 		'UPDATE $id SET is_revoked = true RETURN AFTER;',
-		{ id: toRecordId(tokenId) }
+		{ id: entityId('mcp_token', tokenId) }
 	);
 	const updated = rows?.[0];
 	if (!updated) throw new Error('Token not found');
@@ -168,7 +168,7 @@ export async function revokeMcpTokenById(tokenId: string): Promise<McpTokenRow> 
 
 export async function deleteMcpTokenById(tokenId: string): Promise<void> {
 	const db = await getDb();
-	await runQuery(db, 'DELETE $id;', { id: toRecordId(tokenId) });
+	await runQuery(db, 'DELETE $id;', { id: entityId('mcp_token', tokenId) });
 }
 
 export async function deleteMcpTokensByWorkspace(workspaceId: string): Promise<void> {

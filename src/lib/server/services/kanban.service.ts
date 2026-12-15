@@ -1,3 +1,4 @@
+import { serial } from '../db/serial.js';
 import {
 	computeTaskMoveUpdates,
 	getTaskDueStatus,
@@ -6,6 +7,7 @@ import {
 import {
 	DEFAULT_KANBAN_COLUMNS,
 	normalizeKanbanColumns,
+	updateTaskSchema,
 	type CreateBoardInput,
 	type CreateTaskInput,
 	type MoveTaskInput,
@@ -28,10 +30,9 @@ import {
 	insertTask,
 	listBoardRows,
 	listTasksByBoard,
-	listTasksByWorkspace,
-	reassignTasksFromColumn,
+	listTaskHeaders,
 	updateBoardRecord,
-	updateTaskPosition,
+	updateTaskPositions,
 	updateTaskRecord,
 	type KanbanBoardRow
 } from '../repositories/kanban.repo.js';
@@ -64,6 +65,13 @@ export async function ensureDefaultKanbanBoard(
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
 	creatorName = 'System'
 ): Promise<KanbanBoardRow> {
+	return serial('kanban:' + workspaceId, () => ensureBoard(workspaceId, creatorName));
+}
+
+async function ensureBoard(
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	creatorName = 'System'
+): Promise<KanbanBoardRow> {
 	const existing = await listBoardRows(workspaceId);
 	if (existing.length > 0) return existing[0];
 
@@ -88,7 +96,7 @@ export async function listWorkspaceBoards(
 		boards = [created];
 	}
 
-	const allTasks = await listTasksByWorkspace(workspaceId);
+	const allTasks = await listTaskHeaders(workspaceId);
 	const tasksByBoard = new Map<string, KanbanTask[]>();
 	for (const task of allTasks) {
 		const bucket = tasksByBoard.get(task.boardId);
@@ -146,6 +154,13 @@ export async function updateBoard(
 	input: UpdateBoardInput,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<KanbanBoardSummary> {
+	return serial('kanban:' + workspaceId, () => updateBoardLocked(input, workspaceId));
+}
+
+async function updateBoardLocked(
+	input: UpdateBoardInput,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<KanbanBoardSummary> {
 	const existing = await findBoardById(input.id);
 	if (!existing || existing.workspaceId !== workspaceId) {
 		throw new Error('Kanban board not found in active workspace');
@@ -156,10 +171,11 @@ export async function updateBoard(
 	const fallbackColumnId = nextColumns[0].id;
 	const now = new Date().toISOString();
 
-	for (const prevCol of existing.columns) {
-		if (!nextColumnIds.has(prevCol.id)) {
-			await reassignTasksFromColumn(existing.id, prevCol.id, fallbackColumnId, now);
-		}
+	if (existing.columns.some((col) => !nextColumnIds.has(col.id))) {
+		const tasks = await listTasksByBoard(existing.id);
+		let position = tasks.filter((t) => t.columnId === fallbackColumnId).length;
+		await updateTaskPositions(tasks.filter((t) => !nextColumnIds.has(t.columnId))
+			.map((t) => ({ id: t.id, columnId: fallbackColumnId, position: position++ })));
 	}
 
 	const updated = await updateBoardRecord({
@@ -176,6 +192,13 @@ export async function updateBoard(
 }
 
 export async function deleteBoard(
+	boardId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<{ deletedId: string }> {
+	return serial('kanban:' + workspaceId, () => deleteBoardLocked(boardId, workspaceId));
+}
+
+async function deleteBoardLocked(
 	boardId: string,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<{ deletedId: string }> {
@@ -199,13 +222,23 @@ export async function createTask(
 	creatorName: string,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<KanbanTask> {
+	return serial('kanban:' + workspaceId, () => createTaskLocked(input, creatorName, workspaceId));
+}
+
+async function createTaskLocked(
+	input: CreateTaskInput,
+	creatorName: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<KanbanTask> {
 	const board = await findBoardById(input.boardId);
 	if (!board || board.workspaceId !== workspaceId) {
 		throw new Error('Kanban board not found in active workspace');
 	}
 
-	const columnExists = board.columns.some((col) => col.id === input.columnId);
-	const targetColumnId = columnExists ? input.columnId : board.columns[0].id;
+	if (!board.columns.some((col) => col.id === input.columnId)) {
+		throw new Error('Column does not exist on this board');
+	}
+	const targetColumnId = input.columnId;
 
 	const existingTasks = await listTasksByBoard(board.id);
 	const columnCount = existingTasks.filter((task) => task.columnId === targetColumnId).length;
@@ -230,7 +263,24 @@ export async function createTask(
 	});
 }
 
+export function patchTask(id: string, fields: Record<string, unknown>, workspaceId: string) {
+	return serial('kanban:' + workspaceId, async () => {
+		const existing = await findTaskById(id);
+		if (!existing || existing.workspaceId !== workspaceId) throw new Error('Task not found');
+		const parsed = updateTaskSchema.safeParse({ ...existing, ...fields, id });
+		if (!parsed.success) throw new Error(parsed.error.issues[0].message);
+		return updateTaskLocked(parsed.data, workspaceId);
+	});
+}
+
 export async function updateTask(
+	input: UpdateTaskInput,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<KanbanTask> {
+	return serial('kanban:' + workspaceId, () => updateTaskLocked(input, workspaceId));
+}
+
+async function updateTaskLocked(
 	input: UpdateTaskInput,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<KanbanTask> {
@@ -253,7 +303,9 @@ export async function updateTask(
 		}
 		const boardTasks = await listTasksByBoard(board.id);
 		nextColumnId = input.columnId;
-		nextPosition = boardTasks.filter((t) => t.columnId === nextColumnId).length;
+		const updates = computeTaskMoveUpdates(boardTasks, existing.id, input.columnId, boardTasks.length);
+		nextPosition = updates.find((u) => u.id === existing.id)!.position;
+		await updateTaskPositions(updates.filter((u) => u.id !== existing.id));
 	}
 
 	return updateTaskRecord({
@@ -278,6 +330,13 @@ export async function moveTask(
 	input: MoveTaskInput,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<KanbanBoardWithTasks> {
+	return serial('kanban:' + workspaceId, () => moveTaskLocked(input, workspaceId));
+}
+
+async function moveTaskLocked(
+	input: MoveTaskInput,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<KanbanBoardWithTasks> {
 	const existing = await findTaskById(input.id);
 	if (!existing || existing.workspaceId !== workspaceId) {
 		throw new Error('Kanban task not found in active workspace');
@@ -299,11 +358,7 @@ export async function moveTask(
 		input.targetColumnId,
 		input.targetIndex
 	);
-	const now = new Date().toISOString();
-
-	for (const update of updates) {
-		await updateTaskPosition(update.id, update.columnId, update.position, now);
-	}
+	await updateTaskPositions(updates, existing.id);
 
 	const refreshedTasks = await listTasksByBoard(board.id);
 	return {
@@ -313,6 +368,13 @@ export async function moveTask(
 }
 
 export async function deleteTask(
+	taskId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<{ deletedId: string; boardId: string }> {
+	return serial('kanban:' + workspaceId, () => deleteTaskLocked(taskId, workspaceId));
+}
+
+async function deleteTaskLocked(
 	taskId: string,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<{ deletedId: string; boardId: string }> {
@@ -327,12 +389,9 @@ export async function deleteTask(
 	const remaining = (await listTasksByBoard(existing.boardId)).filter(
 		(t) => t.columnId === existing.columnId
 	);
-	const now = new Date().toISOString();
-	for (let i = 0; i < remaining.length; i += 1) {
-		if (remaining[i].position !== i) {
-			await updateTaskPosition(remaining[i].id, existing.columnId, i, now);
-		}
-	}
+	await updateTaskPositions(remaining.flatMap((task, position) =>
+		task.position === position ? [] : [{ id: task.id, columnId: existing.columnId, position }]
+	));
 
 	return { deletedId: existing.id, boardId: existing.boardId };
 }

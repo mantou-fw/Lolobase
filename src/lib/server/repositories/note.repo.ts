@@ -3,7 +3,7 @@ import { NOTE_COLORS, type NoteColor, type NoteSummary } from '../../domain/note
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { getDb } from '../db/bootstrap.js';
 import { runQuery } from '../db/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/record-id.js';
+import { entityId, toIdString, toIsoString } from '../db/record-id.js';
 
 export interface NoteRow {
 	id: string;
@@ -88,6 +88,15 @@ export function toNoteSummary(row: NoteRow): NoteSummary {
 	};
 }
 
+export async function listActiveNoteHeaders(workspaceId: string): Promise<NoteRow[]> {
+	const [rows] = await runQuery<[RawNoteRecord[]]>(
+		await getDb(),
+		'SELECT * OMIT content FROM note WHERE workspace_id = $ws AND is_archived = false;',
+		{ ws: workspaceId }
+	);
+	return rows.map(mapRawToNoteRow);
+}
+
 export async function findAllNotes(
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<NoteRow[]> {
@@ -103,7 +112,7 @@ export async function findAllNotes(
 export async function findNoteById(noteId: string): Promise<NoteRow | null> {
 	const db = await getDb();
 	const [rows] = await runQuery<[RawNoteRecord[]]>(db, 'SELECT * FROM $id LIMIT 1;', {
-		id: toRecordId(noteId)
+		id: entityId('note', noteId)
 	});
 	const first = rows?.[0];
 	return first ? mapRawToNoteRow(first) : null;
@@ -189,7 +198,7 @@ export async function updateNoteRecord(input: {
 			updated_at = $now
 		RETURN AFTER;`,
 		{
-			id: toRecordId(input.id),
+			id: entityId('note', input.id),
 			title: input.title,
 			content: input.content,
 			tags: input.tags,
@@ -207,7 +216,7 @@ export async function updateNoteRecord(input: {
 
 export async function deleteNoteById(noteId: string): Promise<void> {
 	const db = await getDb();
-	await runQuery(db, 'DELETE $id;', { id: toRecordId(noteId) });
+	await runQuery(db, 'DELETE $id;', { id: entityId('note', noteId) });
 }
 
 export async function deleteNotesByWorkspace(workspaceId: string): Promise<void> {

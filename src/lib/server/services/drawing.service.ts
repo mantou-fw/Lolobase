@@ -20,8 +20,12 @@ export async function listWorkspaceDrawings(
 	return listDrawings(workspaceId);
 }
 
-export async function getDrawingDetail(drawingId: string): Promise<DrawingDetail | null> {
-	return findDrawingById(drawingId);
+export async function getDrawingDetail(
+	drawingId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<DrawingDetail | null> {
+	const drawing = await findDrawingById(drawingId);
+	return drawing?.workspaceId === workspaceId ? drawing : null;
 }
 
 export async function createDrawing(

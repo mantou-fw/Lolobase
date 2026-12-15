@@ -44,6 +44,7 @@ export async function buildKnowledgeGraph(
 	const brokenLinks: BrokenLinkItem[] = [];
 	for (const page of pages) {
 		for (const targetPath of page.outboundTargets) {
+			if (role && !canAccessPage(role, 'pages:read', targetPath)) continue;
 			if (existingPaths.has(targetPath)) continue;
 			brokenLinks.push({
 				sourcePath: page.path,

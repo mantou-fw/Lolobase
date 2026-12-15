@@ -2,7 +2,7 @@ import type { FolderItem } from '../../domain/folder/folder.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { getDb } from '../db/bootstrap.js';
 import { runQuery } from '../db/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/record-id.js';
+import { entityId, toIdString, toIsoString } from '../db/record-id.js';
 
 interface RawFolderRecord {
 	id: unknown;
@@ -87,7 +87,7 @@ export async function updateFolderRecord(input: {
 	const [rows] = await runQuery<[RawFolderRecord[]]>(
 		db,
 		`UPDATE $id SET path = $path, label = $label, updated_at = $now RETURN AFTER;`,
-		{ id: toRecordId(input.id), path: input.path, label: input.label, now: input.now }
+		{ id: entityId('folder', input.id), path: input.path, label: input.label, now: input.now }
 	);
 	const updated = rows?.[0];
 	if (!updated) throw new Error('Folder not found');
@@ -96,7 +96,7 @@ export async function updateFolderRecord(input: {
 
 export async function deleteFolderById(folderId: string): Promise<void> {
 	const db = await getDb();
-	await runQuery(db, 'DELETE $id;', { id: toRecordId(folderId) });
+	await runQuery(db, 'DELETE $id;', { id: entityId('folder', folderId) });
 }
 
 export async function deleteFoldersByWorkspace(workspaceId: string): Promise<void> {

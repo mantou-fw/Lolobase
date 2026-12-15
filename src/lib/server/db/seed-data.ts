@@ -18,7 +18,15 @@ export const INITIAL_SEED_PAGES: SeedPageDefinition[] = [
 		isPinned: true,
 		content: `# Welcome to Your Local Wiki KB
 
-This is your **local-first Knowledge Base**, redesigned from Wiki.js on top of **SvelteKit Fullstack**, **embedded SurrealDB**, and **shadcn-svelte**.
+Start with your [Daily brief](/_work). Ask “What changed recently?” to see the latest work, or search for “Embedded SurrealDB Storage” and open a cited page.
+
+## Plan your day
+
+- Choose **New task** to set an owner, priority and due date. Switch to **Assigned to me** to see your own queue.
+- Open **Daily note** to capture team decisions. The workspace shares one note per day.
+- Choose **Follow up** beside a source to connect a task to a page or note.
+- Save a question to run it again against the latest workspace records. Your saved questions are private to your account.
+- Connect an agent from [MCP & Tokens](/_tokens) to read the brief or propose edits with your chosen permissions.
 
 ## Key Capabilities
 

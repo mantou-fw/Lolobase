@@ -2,7 +2,7 @@ import type { AssetItem, AssetKind } from '../../domain/asset/asset.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { getDb } from '../db/bootstrap.js';
 import { runQuery } from '../db/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/record-id.js';
+import { entityId, toIdString, toIsoString } from '../db/record-id.js';
 
 export interface AssetRow extends AssetItem {
 	workspaceId: string;
@@ -91,7 +91,7 @@ export async function countAssetsByWorkspace(): Promise<Map<string, number>> {
 export async function findAssetById(assetId: string): Promise<AssetRow | null> {
 	const db = await getDb();
 	const [rows] = await runQuery<[RawAssetRecord[]]>(db, 'SELECT * FROM $id LIMIT 1;', {
-		id: toRecordId(assetId)
+		id: entityId('asset', assetId)
 	});
 	const first = rows?.[0];
 	return first ? mapRawToAssetRow(first) : null;
@@ -119,7 +119,7 @@ export async function insertAsset(input: InsertAssetInput): Promise<AssetRow> {
 
 export async function deleteAssetById(assetId: string): Promise<void> {
 	const db = await getDb();
-	await runQuery(db, 'DELETE $id;', { id: toRecordId(assetId) });
+	await runQuery(db, 'DELETE $id;', { id: entityId('asset', assetId) });
 }
 
 export async function deleteAssetsByWorkspace(workspaceId: string): Promise<void> {

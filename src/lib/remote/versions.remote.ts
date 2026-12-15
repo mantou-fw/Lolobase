@@ -8,6 +8,7 @@ import {
 	getPageVersionHistory,
 	restorePageVersion
 } from '#lib/server/services/version.service.js';
+import { assertDirectEditsAllowed } from '#lib/server/services/page.service.js';
 import { fetchHomePage, fetchPageByPath, fetchSidebarTree } from './pages.remote.js';
 
 export const fetchPageHistory = query(pagePathSchema, async (path) => {
@@ -22,14 +23,15 @@ export const fetchVersionDiff = query(
 		toVersionId: z.string().min(1)
 	}),
 	async ({ fromVersionId, toVersionId }) => {
-		await assertPermission('pages:read');
-		return comparePageVersions(fromVersionId, toVersionId);
+		const actor = await assertPermission('pages:read');
+		return comparePageVersions(fromVersionId, toVersionId, await resolveActiveWorkspaceSlug(), actor.rbacRole);
 	}
 );
 
 export const restoreVersionCommand = command(restoreVersionSchema, async ({ path, versionId }) => {
-	await assertPagePermission('pages:manage', path);
+	const actor = await assertPagePermission('pages:manage', path);
 	const workspace = await resolveActiveWorkspaceSlug();
+	await assertDirectEditsAllowed(workspace, actor.rbacRole);
 	const restored = await restorePageVersion(path, versionId, workspace);
 	await Promise.all([
 		fetchSidebarTree().refresh(),

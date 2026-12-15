@@ -1,6 +1,6 @@
 import type { CreateCommentInput } from '../../domain/comment/comment.schema.js';
 import type { CommentThread, PageComment } from '../../domain/comment/comment.types.js';
-import { hasPermission } from '../../domain/rbac/rbac.policy.js';
+import { canAccessPage, hasPermission } from '../../domain/rbac/rbac.policy.js';
 import type { RbacRole } from '../../domain/rbac/rbac.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import {
@@ -10,8 +10,7 @@ import {
 	listCommentsByPageId,
 	setCommentResolvedFlag
 } from '../repositories/comment.repo.js';
-import { findPageByPath } from '../repositories/page.repo.js';
-import type { RequestActor } from '../security/auth-guard.js';
+import { findPageById, findPageByPath } from '../repositories/page.repo.js';
 
 function groupIntoThreads(comments: PageComment[]): CommentThread[] {
 	const roots: PageComment[] = [];
@@ -80,19 +79,32 @@ export async function addPageComment(
 	});
 }
 
+async function requireVisibleComment(commentId: string, workspaceId: string, role?: RbacRole) {
+	const comment = await findCommentById(commentId);
+	const page = comment && await findPageById(comment.pageId);
+	if (!comment || comment.workspaceId !== workspaceId || page?.workspaceId !== workspaceId ||
+		(role && !canAccessPage(role, 'pages:read', page.path))) {
+		throw new Error('Comment not found');
+	}
+	return comment;
+}
+
 export async function toggleCommentResolved(
 	commentId: string,
-	resolved: boolean
+	resolved: boolean,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole
 ): Promise<PageComment> {
+	await requireVisibleComment(commentId, workspaceId, role);
 	return setCommentResolvedFlag(commentId, resolved);
 }
 
 export async function removeComment(
 	commentId: string,
-	actor: CommentActor
+	actor: CommentActor,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<{ deletedId: string }> {
-	const existing = await findCommentById(commentId);
-	if (!existing) throw new Error('Comment not found');
+	const existing = await requireVisibleComment(commentId, workspaceId, actor.rbacRole);
 
 	const canModerate =
 		actor.role === 'admin' || hasPermission(actor.rbacRole, 'comments:moderate');

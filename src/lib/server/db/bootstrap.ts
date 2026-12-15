@@ -157,30 +157,13 @@ async function seedInitialPagesIfEmpty(db: Surreal): Promise<void> {
 async function ensureSystemRoles(db: Surreal): Promise<void> {
 	const now = new Date().toISOString();
 	for (const seed of SYSTEM_ROLE_SEEDS) {
-		const [existing] = await runQuery<[Array<{ id: unknown; permissions?: string[] }>]>(
+		const [existing] = await runQuery<[Array<{ id: unknown }>]>(
 			db,
-			'SELECT id, permissions FROM rbac_role WHERE slug = $slug LIMIT 1;',
+			'SELECT id FROM rbac_role WHERE slug = $slug LIMIT 1;',
 			{ slug: seed.slug }
 		);
-		if (existing && existing.length > 0) {
-			const currentPerms = Array.isArray(existing[0].permissions) ? existing[0].permissions : [];
-			const backfillCandidates = ['mcp:use', 'notes:write', 'tasks:write'] as const;
-			const missing = backfillCandidates.filter(
-				(perm) => seed.permissions.includes(perm) && !currentPerms.includes(perm)
-			);
-			if (missing.length > 0) {
-				await runQuery(
-					db,
-					'UPDATE $id SET permissions = $permissions, updated_at = $now;',
-					{
-						id: existing[0].id,
-						permissions: [...currentPerms, ...missing],
-						now
-					}
-				);
-			}
-			continue;
-		}
+		// Persist administrator changes to built-in roles across restarts.
+		if (existing?.length) continue;
 
 		await runQuery(
 			db,

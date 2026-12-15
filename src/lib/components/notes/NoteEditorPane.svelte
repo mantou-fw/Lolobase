@@ -126,7 +126,7 @@
 	});
 
 	async function handleSave() {
-		if (!canWriteNotes || isSaving) return;
+		if (!canWriteNotes || isSaving) return false;
 		isSaving = true;
 		try {
 			const updated = await updateNoteCommand({
@@ -140,8 +140,10 @@
 			previewHtml = updated.renderedHtml;
 			onUpdated(updated);
 			toast.success('Note saved');
+			return true;
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : 'Unable to save note');
+			return false;
 		} finally {
 			isSaving = false;
 		}
@@ -171,9 +173,7 @@
 
 	async function handleToggleChecklist(lineIndex: number) {
 		if (!canWriteNotes) return;
-		if (isDirty) {
-			await handleSave();
-		}
+		if (isDirty && !(await handleSave())) return;
 		try {
 			const updated = await toggleNoteChecklistCommand({ id: note.id, lineIndex });
 			content = updated.content;

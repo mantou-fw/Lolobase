@@ -72,9 +72,9 @@ export async function saveUploadedAsset(
 	return toPublicAsset(created);
 }
 
-export async function readAssetBinary(assetId: string): Promise<AssetBinaryResult | null> {
+export async function readAssetBinary(assetId: string, workspaceId: string): Promise<AssetBinaryResult | null> {
 	const row = await findAssetById(assetId);
-	if (!row) return null;
+	if (!row || row.workspaceId !== workspaceId) return null;
 
 	const { assetsDir } = getServerConfig();
 	const targetPath = resolveSafeAssetPath(assetsDir, row.storedName);

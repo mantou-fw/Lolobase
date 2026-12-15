@@ -39,6 +39,7 @@
 		'mcp:read',
 		'pages:read',
 		'comments:read',
+		'approvals:read',
 		'notes:read',
 		'tasks:read'
 	];
@@ -48,6 +49,7 @@
 		'pages:read',
 		'pages:write',
 		'comments:read',
+		'approvals:read',
 		'comments:write',
 		'approvals:submit',
 		'notes:read',

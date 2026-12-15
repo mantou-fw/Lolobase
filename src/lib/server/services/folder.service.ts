@@ -9,8 +9,10 @@ import {
 	listFolders,
 	updateFolderRecord
 } from '../repositories/folder.repo.js';
-import { findAllPages, findPageByPath } from '../repositories/page.repo.js';
-import { movePagePath } from './page.service.js';
+import { findPageSummaries, findPageByPath } from '../repositories/page.repo.js';
+import type { RbacRole } from '../../domain/rbac/rbac.types.js';
+import { canAccessPage } from '../../domain/rbac/rbac.policy.js';
+import { assertDirectEditsAllowed, movePagePath } from './page.service.js';
 
 export async function listWorkspaceFolders(
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
@@ -44,7 +46,8 @@ export async function createFolder(
 
 export async function renameFolder(
 	input: RenameFolderInput,
-	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole
 ): Promise<{ path: string; movedPages: number }> {
 	if (input.fromPath === input.toPath && !input.label) {
 		return { path: input.toPath, movedPages: 0 };
@@ -54,10 +57,27 @@ export async function renameFolder(
 	const newLabel = input.label || formatSegmentLabel(getPathSlug(input.toPath));
 	const existing = await findFolderByPath(input.fromPath, workspaceId);
 
-	if (input.fromPath !== input.toPath) {
-		const targetCollision = await findFolderByPath(input.toPath, workspaceId);
-		if (targetCollision) {
-			throw new Error(`Target folder "${input.toPath}" already exists`);
+	const prefix = input.fromPath + '/';
+	const moving = input.fromPath !== input.toPath;
+	const [allFolders, allPages] = moving
+		? await Promise.all([listFolders(workspaceId), findPageSummaries(workspaceId)])
+		: [[], []];
+	if (moving) {
+		if (input.toPath.startsWith(prefix)) throw new Error('Cannot move a folder into itself');
+		const occupied = new Set([...allFolders, ...allPages].map((row) => row.path));
+		if (occupied.has(input.toPath)) throw new Error('Target path already exists');
+		for (const row of [...allFolders, ...allPages]) {
+			if (!row.path.startsWith(prefix)) continue;
+			const target = input.toPath + '/' + row.path.slice(prefix.length);
+			if (occupied.has(target)) throw new Error('Conflicting child path');
+			if ('isLocked' in row && (row.isLocked || (role && (
+				!canAccessPage(role, 'pages:manage', row.path) ||
+				!canAccessPage(role, 'pages:read', row.path) ||
+				!canAccessPage(role, 'pages:write', target)
+			)))) throw new Error('Cannot move a locked or restricted page');
+		}
+		if (role && allPages.some((page) => page.path.startsWith(prefix))) {
+			await assertDirectEditsAllowed(workspaceId, role);
 		}
 	}
 
@@ -79,13 +99,7 @@ export async function renameFolder(
 	}
 
 	let movedPages = 0;
-	if (input.fromPath !== input.toPath) {
-		const prefix = `${input.fromPath}/`;
-		const [allFolders, allPages] = await Promise.all([
-			listFolders(workspaceId),
-			findAllPages(workspaceId)
-		]);
-
+	if (moving) {
 		for (const childFolder of allFolders) {
 			if (!childFolder.path.startsWith(prefix)) continue;
 			const nextChildPath = `${input.toPath}/${childFolder.path.slice(prefix.length)}`;
@@ -114,7 +128,7 @@ export async function deleteFolder(
 ): Promise<{ deletedPath: string }> {
 	const prefix = `${folderPath}/`;
 	const [allPages, allFolders] = await Promise.all([
-		findAllPages(workspaceId),
+		findPageSummaries(workspaceId),
 		listFolders(workspaceId)
 	]);
 

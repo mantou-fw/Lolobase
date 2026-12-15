@@ -23,7 +23,7 @@ export const fetchDrawings = query(async () => {
 
 export const fetchDrawingById = query(z.string().min(1), async (drawingId) => {
 	await assertPermission('pages:read');
-	return getDrawingDetail(drawingId);
+	return getDrawingDetail(drawingId, await resolveActiveWorkspaceSlug());
 });
 
 export const createDrawingCommand = command(createDrawingSchema, async (input) => {

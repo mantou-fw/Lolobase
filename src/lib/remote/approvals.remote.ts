@@ -15,15 +15,15 @@ import {
 import { fetchHomePage, fetchPageByPath, fetchSidebarTree } from './pages.remote.js';
 
 export const fetchEditProposals = query(approvalStatusFilterSchema, async (status) => {
-	await assertPermission('pages:read');
+	const actor = await assertPermission('pages:read');
 	const workspace = await resolveActiveWorkspaceSlug();
-	return listWorkspaceProposals(workspace, status);
+	return listWorkspaceProposals(workspace, status, actor.rbacRole);
 });
 
 export const fetchPendingProposalCount = query(async () => {
-	await assertPermission('pages:read');
+	const actor = await assertPermission('pages:read');
 	const workspace = await resolveActiveWorkspaceSlug();
-	return getPendingProposalCount(workspace);
+	return getPendingProposalCount(workspace, actor.rbacRole);
 });
 
 export const submitEditProposalCommand = command(submitEditProposalSchema, async (input) => {
