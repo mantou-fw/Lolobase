@@ -89,16 +89,14 @@ async function handleToolCall(
 		}
 	} finally {
 		if (name) {
-			try {
-				await recordMcpToolCall({
-					workspaceSlug: ctx.workspaceId,
-					toolName: name.slice(0, 100),
-					success,
-					durationMs: Date.now() - startedAt
-				});
-			} catch {
-				// Analytics must never affect the MCP tool response.
-			}
+			void recordMcpToolCall({
+				workspaceSlug: ctx.workspaceId,
+				toolName: name.slice(0, 100),
+				success,
+				durationMs: Date.now() - startedAt
+			}).catch(() => {
+				// Analytics is fire-and-forget and must never affect the MCP tool response.
+			});
 		}
 	}
 }

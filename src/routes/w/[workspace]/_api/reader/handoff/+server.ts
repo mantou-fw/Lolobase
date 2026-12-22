@@ -1,6 +1,9 @@
 import { readerHandoffRateLimiter } from '#lib/server/security/route-limits.js';
-import { readLimitedJsonBody } from '#lib/server/security/request-body.js';
-import { ReaderInputError } from '#lib/server/services/reader.service.js';
+import { hasJsonContentType, readLimitedJsonBody } from '#lib/server/security/request-body.js';
+import {
+	ReaderInputError,
+	resolvePublicReaderWorkspace
+} from '#lib/server/services/reader.service.js';
 import { createReaderHandoff } from '#lib/server/services/reader-handoff.service.js';
 import type { RequestHandler } from './$types';
 
@@ -27,9 +30,13 @@ function safeClientKey(getClientAddress: (() => string) | undefined): string {
 }
 
 export const POST: RequestHandler = async ({ request, params, getClientAddress }) => {
-	const workspaceSlug = params.workspace ?? '';
+	const workspace = await resolvePublicReaderWorkspace(params.workspace ?? '');
+	if (!workspace) return jsonResponse({ error: 'Not found' }, 404);
+	if (!hasJsonContentType(request)) {
+		return jsonResponse({ error: 'Unsupported Media Type' }, 415);
+	}
 	const rate = readerHandoffRateLimiter.consume(
-		`handoff:${workspaceSlug}:${safeClientKey(getClientAddress as (() => string) | undefined)}`
+		`handoff:${workspace.slug}:${safeClientKey(getClientAddress as (() => string) | undefined)}`
 	);
 	if (!rate.allowed) {
 		return jsonResponse(
@@ -48,7 +55,7 @@ export const POST: RequestHandler = async ({ request, params, getClientAddress }
 
 	try {
 		const result = await createReaderHandoff({
-			workspaceSlug,
+			workspaceSlug: workspace.slug,
 			question: body.question,
 			pagePath: body.pagePath,
 			pageUrl: body.pageUrl,

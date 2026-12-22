@@ -738,6 +738,54 @@ export const docsEvents = pgTable(
 	]
 );
 
+export const githubSyncState = pgTable(
+	'github_sync_state',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		repo: text('repo').notNull(),
+		branch: text('branch').notNull(),
+		lastSha: text('last_sha').notNull().default(''),
+		lastBeforeSha: text('last_before_sha').notNull().default(''),
+		lastCommitAt: timestampWithTimezone('last_commit_at'),
+		lastSyncedAt: timestampWithTimezone('last_synced_at').notNull().defaultNow(),
+		createdAt: timestampWithTimezone('created_at').notNull().defaultNow(),
+		updatedAt: timestampWithTimezone('updated_at').notNull().defaultNow()
+	},
+	(t) => [uniqueIndex('github_sync_state_repo_branch_unique').on(t.repo, t.branch)]
+);
+
+export const githubSyncCommits = pgTable(
+	'github_sync_commits',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		repo: text('repo').notNull(),
+		branch: text('branch').notNull(),
+		sha: text('sha').notNull(),
+		commitAt: timestampWithTimezone('commit_at'),
+		syncedAt: timestampWithTimezone('synced_at').notNull().defaultNow()
+	},
+	(t) => [
+		uniqueIndex('github_sync_commits_repo_branch_sha_unique').on(t.repo, t.branch, t.sha),
+		index('github_sync_commits_repo_branch_idx').on(t.repo, t.branch)
+	]
+);
+
+export const githubWebhookDeliveries = pgTable(
+	'github_webhook_deliveries',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		deliveryId: text('delivery_id').notNull(),
+		event: text('event').notNull().default(''),
+		repo: text('repo').notNull().default(''),
+		receivedAt: timestampWithTimezone('received_at').notNull().defaultNow(),
+		expiresAt: timestampWithTimezone('expires_at').notNull()
+	},
+	(t) => [
+		uniqueIndex('github_webhook_deliveries_delivery_id_unique').on(t.deliveryId),
+		index('github_webhook_deliveries_expires_idx').on(t.expiresAt)
+	]
+);
+
 export const searchAnalytics = pgTable(
 	'search_analytics',
 	{
@@ -791,3 +839,6 @@ export type DocChunkRow = typeof docChunks.$inferSelect;
 export type SearchAnalyticsRow = typeof searchAnalytics.$inferSelect;
 export type ReaderEscalationRow = typeof readerEscalations.$inferSelect;
 export type DocsEventRow = typeof docsEvents.$inferSelect;
+export type GitHubSyncStateRow = typeof githubSyncState.$inferSelect;
+export type GitHubSyncCommitRow = typeof githubSyncCommits.$inferSelect;
+export type GitHubWebhookDeliveryRow = typeof githubWebhookDeliveries.$inferSelect;

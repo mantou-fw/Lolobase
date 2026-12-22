@@ -1016,6 +1016,14 @@ async function main() {
       body: JSON.stringify({ question: 'What did smoke-test edit?' })
     });
     assert(askResponse.status === 200, `reader ask expected 200, got ${askResponse.status}`);
+    assert(
+      askResponse.headers.get('cache-control') === 'no-store',
+      `reader ask must keep no-store cache-control, got ${askResponse.headers.get('cache-control')}`
+    );
+    assert(
+      askResponse.headers.get('x-content-type-options') === 'nosniff',
+      'reader ask missing nosniff header'
+    );
     const askJson = await askResponse.json();
     assert(
       askJson.status === 'answered' && askJson.answered === true,
@@ -1064,6 +1072,10 @@ async function main() {
       })
     });
     assert(handoffResponse.status === 201, `reader handoff expected 201, got ${handoffResponse.status}`);
+    assert(
+      handoffResponse.headers.get('cache-control') === 'no-store',
+      `reader handoff must keep no-store cache-control, got ${handoffResponse.headers.get('cache-control')}`
+    );
     const handoffJson = await handoffResponse.json();
     assert(
       typeof handoffJson.referenceId === 'string' && handoffJson.status === 'open',
@@ -1079,6 +1091,24 @@ async function main() {
     assert(
       missingWorkspace.status === 404,
       `reader ask invalid workspace expected 404, got ${missingWorkspace.status}`
+    );
+    const missingHandoff = await fetch(`${base}/w/no-such-workspace/_api/reader/handoff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: 'Any public docs?' })
+    });
+    assert(
+      missingHandoff.status === 404,
+      `reader handoff invalid workspace expected 404, got ${missingHandoff.status}`
+    );
+    const wrongType = await fetch(`${base}/w/default/_api/reader/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ question: 'What did smoke-test edit?' })
+    });
+    assert(
+      wrongType.status === 415,
+      `reader ask wrong content-type expected 415, got ${wrongType.status}`
     );
   });
 
@@ -1172,7 +1202,15 @@ async function main() {
       copyResult?.recorded === true,
       `recordPageCopyCommand failed: ${JSON.stringify(copyResult)}`
     );
-    const summary = await callRemote('analytics', 'fetchAnalyticsSummary', undefined);
+    let summary = await callRemote('analytics', 'fetchAnalyticsSummary', undefined);
+    for (
+      let attempt = 0;
+      attempt < 20 && !(summary?.mcpTools?.total > 0);
+      attempt += 1
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      summary = await callRemote('analytics', 'fetchAnalyticsSummary', undefined);
+    }
     assert(summary?.workspaceSlug === 'default', 'analytics summary workspace mismatch');
     assert(summary.copyMarkdown.total >= 1, 'analytics missing copy event total');
     assert(

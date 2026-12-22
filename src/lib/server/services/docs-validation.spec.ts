@@ -153,6 +153,171 @@ describe('docs validation service and CLI', () => {
 		).toBeGreaterThanOrEqual(2);
 	});
 
+	it('validates object and string OpenAPI content in docs.json manifests and rejects Swagger 2.0 objects', () => {
+		const swaggerObject = { openapi: '2.0', info: { title: 'Old', version: '1' }, paths: {} };
+		const invalidObject = { foo: 'bar' };
+		const validObject = {
+			openapi: '3.0.3',
+			info: { title: 'Object API', version: '1.0.0' },
+			paths: {}
+		};
+		const manifest = (openapi: Record<string, unknown>) =>
+			JSON.stringify({
+				name: 'Manifest OpenAPI Tests',
+				openapi
+			});
+		const swaggerContent = validateDocsSet(
+			[
+				{
+					path: 'docs/docs.json',
+					content: manifest({ content: swaggerObject })
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(swaggerContent.ok).toBe(false);
+		expect(swaggerContent.issues.some((item) => item.code === 'invalid_openapi')).toBe(true);
+
+		const swaggerSource = validateDocsSet(
+			[
+				{
+					path: 'docs/docs.json',
+					content: manifest({
+						sources: { legacy: { content: swaggerObject } }
+					})
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(swaggerSource.ok).toBe(false);
+		expect(swaggerSource.issues.some((item) => item.code === 'invalid_openapi')).toBe(true);
+
+		const invalidObjectResult = validateDocsSet(
+			[
+				{
+					path: 'docs/docs.json',
+					content: manifest({ content: invalidObject })
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(invalidObjectResult.ok).toBe(false);
+		expect(invalidObjectResult.issues.some((item) => item.code === 'invalid_openapi')).toBe(true);
+
+		const validObjectResult = validateDocsSet(
+			[
+				{
+					path: 'docs/docs.json',
+					content: manifest({
+						content: validObject,
+						sources: { sample: { content: validObject } }
+					})
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(validObjectResult.ok).toBe(true);
+		expect(validObjectResult.issues).toEqual([]);
+
+		const validStringResult = validateDocsSet(
+			[
+				{
+					path: 'docs/docs.json',
+					content: manifest({
+						content: VALID_OPENAPI,
+						sources: { sample: { content: VALID_OPENAPI } }
+					})
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(validStringResult.ok).toBe(true);
+	});
+
+	it('covers reference links, HTML href anchors, docsRoot skipping, manifest ghost pages, and full OpenAPI sniffing', () => {
+		const outsideRoot = validateDocsSet(
+			[
+				{
+					path: 'README.md',
+					content: '---\ntitle: [broken\n---\n# Readme\n'
+				},
+				{
+					path: 'docs/guide.md',
+					content: '---\ntitle: Guide\n---\n# Guide\n\n[Ok](#guide)\n'
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(outsideRoot.ok).toBe(true);
+		expect(outsideRoot.issues).toEqual([]);
+
+		const linkGaps = validateDocsSet(
+			[
+				{
+					path: 'docs/guide.md',
+					content: [
+						'# Guide',
+						'',
+						'[Reference][missing-ref]',
+						'[Anchor](#no-such-heading)',
+						'[Valid anchor](#guide)',
+						'<a href="docs/missing-html.md">HTML</a>',
+						'',
+						'[missing-ref]: api/ghost.md'
+					].join('\n')
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(linkGaps.ok).toBe(false);
+		expect(
+			linkGaps.issues.filter(
+				(item) => item.code === 'dead_link' && item.path === 'docs/guide.md'
+			).length
+		).toBe(3);
+		expect(linkGaps.issues.some((item) => item.message.includes('api/ghost.md'))).toBe(true);
+		expect(linkGaps.issues.some((item) => item.message.includes('no-such-heading'))).toBe(true);
+		expect(linkGaps.issues.some((item) => item.message.includes('docs/missing-html.md'))).toBe(true);
+		expect(linkGaps.issues.some((item) => item.message.includes('#guide'))).toBe(false);
+
+		const ghostManifest = validateDocsSet(
+			[
+				{
+					path: 'docs/docs.json',
+					content: JSON.stringify({
+						name: 'Ghosts',
+						navigation: { groups: [{ group: 'Guides', pages: ['guide', 'ghost/page'] }] },
+						openapi: { page: 'ghost/openapi' }
+					})
+				},
+				{ path: 'docs/guide.md', content: '# Guide' }
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(ghostManifest.ok).toBe(false);
+		expect(
+			ghostManifest.issues.filter(
+				(item) => item.code === 'invalid_manifest' && item.path === 'docs/docs.json'
+			).length
+		).toBeGreaterThanOrEqual(2);
+
+		const longSniff = validateDocsSet(
+			[
+				{
+					path: 'docs/api/spec.yaml',
+					content: `${'# padding line\n'.repeat(500)}openapi: 2.0\ninfo:\n  title: Bad\n  version: 1\npaths: {}\n`
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(longSniff.ok).toBe(false);
+		expect(
+			longSniff.issues.some(
+				(item) => item.path === 'docs/api/spec.yaml' && item.code === 'invalid_openapi'
+			)
+		).toBe(true);
+	});
+
 	it('runs as a standalone CLI with zero/non-zero exit codes and JSON output', async () => {
 		const dir = await mkdtemp(path.join(os.tmpdir(), 'lolobase-check-docs-'));
 		try {

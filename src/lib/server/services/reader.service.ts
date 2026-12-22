@@ -9,8 +9,10 @@ import {
 } from '../config/reader-config.js';
 import { normalizeStoredDocsManifest } from '../../domain/docs/docs-manifest.js';
 import {
+	decodeSafePath,
 	isReservedPath,
 	isValidPagePath,
+	isValidSegment,
 	normalizePagePath,
 	normalizeSegment
 } from '../../domain/page/page-path.js';
@@ -51,18 +53,20 @@ export interface ResolvedReaderWorkspace {
 	name: string;
 }
 
-/** Valid workspace + valid stored manifest; invalid/missing workspaces return null (uniform 404). */
+/** Valid workspace + valid manifest + at least one exposed public page (uniform 404 otherwise). */
 export async function resolvePublicReaderWorkspace(
 	rawSlug: string
 ): Promise<ResolvedReaderWorkspace | null> {
-	const slug = normalizeSegment(rawSlug ?? '');
-	if (!slug) return null;
+	const slug = normalizeSegment(decodeSafePath(rawSlug ?? ''));
+	if (!slug || !isValidSegment(slug)) return null;
 	const workspace = await findWorkspaceBySlug(slug);
 	if (!workspace) return null;
 	const row = await findWorkspaceDocsManifestBySlug(slug);
 	if (!row) return null;
 	const manifest = normalizeStoredDocsManifest(row.docsManifest);
 	if (!manifest) return null;
+	const publicPages = await getPublicPages(workspace.slug);
+	if (publicPages.length === 0) return null;
 	return { slug: workspace.slug, name: workspace.name };
 }
 
@@ -125,7 +129,9 @@ export function buildReaderMessages(
 ): ChatMessage[] {
 	const contextBlocks = chunks.map((chunk, index) => {
 		const headingPath = headingPathFromMetadata(chunk).join(' > ') || chunk.heading;
-		const safeContent = chunk.content.replace(/<\/context/gi, '&lt;/context');
+		const safeContent = chunk.content.replace(/<\/?context/gi, (match) =>
+			match.replace('<', '&lt;')
+		);
 		return [
 			`<context index="${index + 1}" path="${escapeAttribute(chunk.pagePath)}" title="${escapeAttribute(chunk.title)}" heading="${escapeAttribute(headingPath)}">`,
 			safeContent,
@@ -153,6 +159,7 @@ function sanitizeAnchor(raw: string): string {
 }
 
 function citedContextIndexes(answer: string, maxIndex: number): number[] {
+	if (maxIndex <= 0) return [];
 	const seen = new Set<number>();
 	const ordered: number[] = [];
 	for (const match of answer.matchAll(/\[(\d{1,3})\]/g)) {
@@ -162,7 +169,8 @@ function citedContextIndexes(answer: string, maxIndex: number): number[] {
 		ordered.push(index);
 	}
 	if (ordered.length > 0) return ordered;
-	return Array.from({ length: maxIndex }, (_, index) => index + 1);
+	// Never blindly attach every retrieved chunk when the model omitted markers.
+	return [1];
 }
 
 export function buildReaderCitations(
@@ -230,15 +238,19 @@ export async function askReader(
 			config
 		});
 		if (!queryEmbedding) throw new ReaderProviderError('invalid_response', 'Missing query embedding');
+		// Revalidate against the current public docs exposure policy (manifest exclude, visibility, status).
+		const publicPages = await getPublicPages(workspace.slug);
+		const publicPageTitles = new Map(publicPages.map((page) => [page.path, page.title]));
+		if (publicPages.length === 0) {
+			return unansweredResult('No public documentation is available for this workspace.');
+		}
 		const matches = await searchPublicDocChunks({
 			workspaceSlug: workspace.slug,
 			queryEmbedding,
 			minSimilarity,
-			limit: Math.min(50, topK * 4)
+			limit: Math.min(50, topK * 4),
+			allowedPagePaths: [...publicPageTitles.keys()]
 		});
-		// Revalidate against the current public docs exposure policy (manifest exclude, visibility, status).
-		const publicPages = await getPublicPages(workspace.slug);
-		const publicPageTitles = new Map(publicPages.map((page) => [page.path, page.title]));
 		const retrieved = matches
 			.filter(
 				(match) =>
@@ -254,15 +266,16 @@ export async function askReader(
 			fetchImpl: options.fetchImpl,
 			config
 		});
-		if (!answer || /^INSUFFICIENT_CONTEXT\s*[.!]?$/i.test(answer)) {
+		const trimmedAnswer = answer.trim();
+		if (!trimmedAnswer || /^INSUFFICIENT_CONTEXT\b/i.test(trimmedAnswer)) {
 			return unansweredResult('The public documentation does not contain enough information.');
 		}
-		const citations = buildReaderCitations(answer, retrieved, workspace.slug, publicPageTitles);
+		const citations = buildReaderCitations(trimmedAnswer, retrieved, workspace.slug, publicPageTitles);
 		return {
 			status: 'answered',
 			answered: true,
 			unanswered: false,
-			answer,
+			answer: trimmedAnswer,
 			citations,
 			handoffAvailable: true
 		};
@@ -291,7 +304,7 @@ export function normalizeHandoffPagePath(raw: unknown): string {
 	return normalized;
 }
 
-export function normalizeHandoffPageUrl(raw: unknown): string {
+export function normalizeHandoffPageUrl(raw: unknown, workspaceSlug = ''): string {
 	if (raw === undefined || raw === null) return '';
 	if (typeof raw !== 'string') throw new ReaderInputError('Invalid page URL');
 	const trimmed = raw.trim();
@@ -299,24 +312,46 @@ export function normalizeHandoffPageUrl(raw: unknown): string {
 	if (trimmed.length > 500 || /[\u0000-\u001f\u007f\s]/.test(trimmed)) {
 		throw new ReaderInputError('Invalid page URL');
 	}
-	if (trimmed.startsWith('/')) {
-		if (trimmed.startsWith('//')) throw new ReaderInputError('Invalid page URL');
-		return trimmed;
-	}
-	try {
-		const parsed = new URL(trimmed);
-		if (
-			(parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
-			!parsed.hostname ||
-			parsed.username ||
-			parsed.password
-		) {
-			throw new ReaderInputError('Invalid page URL');
-		}
-		return parsed.toString();
-	} catch {
+	if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.includes('\\')) {
 		throw new ReaderInputError('Invalid page URL');
 	}
+	const pathPartRaw = trimmed.split(/[?#]/)[0] ?? '';
+	let decoded = pathPartRaw;
+	for (let step = 0; step < 2; step += 1) {
+		try {
+			const next = decodeURIComponent(decoded);
+			if (next === decoded) break;
+			decoded = next;
+		} catch {
+			throw new ReaderInputError('Invalid page URL');
+		}
+	}
+	if (!decoded.startsWith('/') || decoded.startsWith('//') || decoded.includes('\\')) {
+		throw new ReaderInputError('Invalid page URL');
+	}
+	if (/[\u0000-\u001f\u007f\s]/.test(decoded)) {
+		throw new ReaderInputError('Invalid page URL');
+	}
+	const withoutTrailingSlash = decoded.replace(/\/+$/, '') || '/';
+	const segments = withoutTrailingSlash.split('/');
+	if (segments.some((segment) => segment === '.' || segment === '..')) {
+		throw new ReaderInputError('Invalid page URL');
+	}
+	if (segments.length > 1 && segments[1]!.startsWith('_')) {
+		throw new ReaderInputError('Invalid page URL');
+	}
+	if (segments.findIndex((segment, index) => index > 0 && segment.length === 0) > 0) {
+		throw new ReaderInputError('Invalid page URL');
+	}
+	if (segments[1] === 'w') {
+		const canonicalWorkspace = normalizeSegment(workspaceSlug ?? '');
+		const urlWorkspace = normalizeSegment(segments[2] ?? '');
+		if (!canonicalWorkspace || urlWorkspace !== canonicalWorkspace) {
+			throw new ReaderInputError('Invalid page URL');
+		}
+		return trimmed;
+	}
+	return trimmed;
 }
 
 export function normalizeHandoffContact(raw: unknown): string {

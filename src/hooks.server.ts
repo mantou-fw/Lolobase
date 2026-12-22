@@ -66,7 +66,8 @@ export const handle: Handle = async ({ event, resolve }) => {
 	const isDocsHtmlRoute =
 		(pathname === '/w' || pathname.startsWith('/w/')) &&
 		!pathname.endsWith('.md') &&
-		!pathname.includes('/_assets/');
+		!pathname.includes('/_assets/') &&
+		!/\/_api(?:\/|$)/.test(pathname);
 	if (isDocsHtmlRoute) {
 		const headers = new Headers(response.headers);
 		if (event.locals.user) {

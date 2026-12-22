@@ -1,5 +1,6 @@
 import { json } from '@sveltejs/kit';
 import { getServerConfig } from '#lib/server/config/env.js';
+import { githubWebhookRateLimiter } from '#lib/server/security/route-limits.js';
 import {
 	MAX_WEBHOOK_BODY_BYTES,
 	processGitHubEvent,
@@ -9,11 +10,23 @@ import type { RequestHandler } from './$types';
 
 const MAX_SUPPORTED_BODY_BYTES = MAX_WEBHOOK_BODY_BYTES;
 
-function jsonResponse(body: unknown, status = 200): Response {
+function jsonResponse(
+	body: unknown,
+	status = 200,
+	extraHeaders: Record<string, string> = {}
+): Response {
 	return json(body, {
 		status,
-		headers: { 'Cache-Control': 'no-store' }
+		headers: { 'Cache-Control': 'no-store', ...extraHeaders }
 	});
+}
+
+function safeClientKey(getClientAddress: (() => string) | undefined): string {
+	try {
+		return (typeof getClientAddress === 'function' ? getClientAddress() : '')?.trim() || 'shared';
+	} catch {
+		return 'shared';
+	}
 }
 
 async function readLimitedBody(request: Request): Promise<Uint8Array | null> {
@@ -45,7 +58,15 @@ async function readLimitedBody(request: Request): Promise<Uint8Array | null> {
 	return combined;
 }
 
-export const POST: RequestHandler = async ({ request }) => {
+export const POST: RequestHandler = async ({ request, getClientAddress }) => {
+	const rate = githubWebhookRateLimiter.consume(
+		`webhook:${safeClientKey(getClientAddress as (() => string) | undefined)}`
+	);
+	if (!rate.allowed) {
+		return jsonResponse({ error: 'Too many webhook requests' }, 429, {
+			'Retry-After': String(rate.retryAfterSeconds)
+		});
+	}
 	const secret = getServerConfig().githubWebhookSecret;
 	if (!secret) {
 		return jsonResponse({ error: 'GitHub webhook secret is not configured' }, 503);
@@ -79,11 +100,13 @@ export const POST: RequestHandler = async ({ request }) => {
 	} catch {
 		return jsonResponse({ error: 'Invalid JSON payload' }, 400);
 	}
-	if (event === 'ping') {
-		return jsonResponse({ event: 'ping', status: 'pong' }, 200);
-	}
+	const deliveryId = (request.headers.get('x-github-delivery') ?? '').trim() || undefined;
 	try {
-		const report = await processGitHubEvent(event, payload);
+		const report = await processGitHubEvent(event, payload, { deliveryId });
+		if (event === 'ping') {
+			if (report.status === 'ignored') return jsonResponse(report, 202);
+			return jsonResponse({ event: 'ping', status: 'pong', ...(deliveryId ? { deliveryId } : {}) }, 200);
+		}
 		const status = report.status === 'ignored' ? 202 : report.status === 'rejected' ? 400 : 200;
 		return jsonResponse(report, status);
 	} catch (error) {

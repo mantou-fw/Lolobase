@@ -50,6 +50,13 @@
       "when": 1797929776800,
       "tag": "0006_phase6b_reader_analytics",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797932475874,
+      "tag": "0007_phase6_qa_m1_sync_state",
+      "breakpoints": true
     }
   ]
 }

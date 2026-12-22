@@ -41,6 +41,33 @@ const MAX_CHAT_RESPONSE_BYTES = 2 * 1024 * 1024;
 const EMBEDDING_BATCH_SIZE = 32;
 const MAX_EMBEDDING_INPUT_CHARS = 8000;
 const MAX_CHAT_ANSWER_CHARS = 12_000;
+export const MAX_PROVIDER_CONCURRENCY = 4;
+
+class ProviderSemaphore {
+	private active = 0;
+	private queue: Array<() => void> = [];
+
+	async acquire(): Promise<() => void> {
+		if (this.active < MAX_PROVIDER_CONCURRENCY) {
+			this.active += 1;
+			return () => this.release();
+		}
+		return new Promise((resolve) => {
+			this.queue.push(() => {
+				this.active += 1;
+				resolve(() => this.release());
+			});
+		});
+	}
+
+	private release(): void {
+		this.active = Math.max(0, this.active - 1);
+		const next = this.queue.shift();
+		if (next) next();
+	}
+}
+
+const providerSemaphore = new ProviderSemaphore();
 
 export function getReaderProviderConfig(): ReaderProviderConfig {
 	return resolveReaderProviderConfig(process.env);
@@ -131,32 +158,37 @@ async function providerFetchJson(
 	maxBytes: number,
 	fetchImpl: typeof fetch
 ): Promise<unknown> {
-	const headers: Record<string, string> = {
-		'Content-Type': 'application/json',
-		Accept: 'application/json'
-	};
-	if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-	let response: Response;
+	const release = await providerSemaphore.acquire();
 	try {
-		response = await fetchImpl(url, {
-			method: 'POST',
-			headers,
-			body: JSON.stringify(payload),
-			redirect: 'error',
-			signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS)
-		});
-	} catch (error) {
-		const name = error instanceof Error ? error.name : '';
-		if (name === 'TimeoutError' || name === 'AbortError') {
-			throw new ReaderProviderError('timeout', 'Provider request timed out');
+		const headers: Record<string, string> = {
+			'Content-Type': 'application/json',
+			Accept: 'application/json'
+		};
+		if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+		let response: Response;
+		try {
+			response = await fetchImpl(url, {
+				method: 'POST',
+				headers,
+				body: JSON.stringify(payload),
+				redirect: 'error',
+				signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS)
+			});
+		} catch (error) {
+			const name = error instanceof Error ? error.name : '';
+			if (name === 'TimeoutError' || name === 'AbortError') {
+				throw new ReaderProviderError('timeout', 'Provider request timed out');
+			}
+			throw new ReaderProviderError('upstream', 'Provider request failed');
 		}
-		throw new ReaderProviderError('upstream', 'Provider request failed');
+		if (!response.ok) {
+			await response.body?.cancel().catch(() => undefined);
+			throw new ReaderProviderError('upstream', `Provider returned HTTP ${response.status}`);
+		}
+		return await readJsonLimited(response, maxBytes);
+	} finally {
+		release();
 	}
-	if (!response.ok) {
-		await response.body?.cancel().catch(() => undefined);
-		throw new ReaderProviderError('upstream', `Provider returned HTTP ${response.status}`);
-	}
-	return readJsonLimited(response, maxBytes);
 }
 
 function validateEmbeddingVector(value: unknown, expectedDimensions: number): number[] {

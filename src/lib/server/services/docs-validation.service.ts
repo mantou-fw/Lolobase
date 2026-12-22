@@ -2,10 +2,12 @@ import path from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import { parseDocsManifest, type DocsManifest } from '../../domain/docs/docs-manifest.js';
+import { getManifestNavGroups } from '../../domain/docs/docs-manifest.js';
 import {
 	isReservedPath,
 	isValidPagePath,
-	normalizePagePath
+	normalizePagePath,
+	slugifyTitle
 } from '../../domain/page/page-path.js';
 import { tagListSchema } from '../../domain/page/page.schema.js';
 import { parseOpenApiDocument } from './openapi.service.js';
@@ -44,6 +46,8 @@ export interface DocsValidationOptions {
 	docsRoot?: string;
 	manifestPath?: string;
 	existingPagePaths?: Iterable<string>;
+	/** When false, skips manifest navigation/openapi.page existence checks (default true). */
+	validateManifestPageReferences?: boolean;
 }
 
 export interface NormalizedDocMetadata {
@@ -134,7 +138,7 @@ export function isOpenApiSpecPath(rawPath: string, content = ''): boolean {
 	const base = normalized.split('/').pop()?.toLowerCase() ?? '';
 	if (!/\.(?:json|ya?ml)$/.test(base)) return false;
 	if (/^(?:openapi(?:\.[^/]*)?|.*\.openapi)\.(?:json|ya?ml)$/i.test(base)) return true;
-	if (/\bapi\b/i.test(normalized) && /\bopenapi\b/i.test(content.slice(0, 4000))) return true;
+	if (/\bapi\b/i.test(normalized) && /\bopenapi\b/i.test(content)) return true;
 	return false;
 }
 
@@ -271,6 +275,42 @@ interface ExtractedDocLink {
 	line: number;
 }
 
+function extractHeadingIds(content: string): Set<string> {
+	const ids = new Set<string>();
+	const counts = new Map<string, number>();
+	let fence: string | null = null;
+	for (const line of content.replace(/\r\n/g, '\n').split('\n')) {
+		const trimmedStart = line.trimStart();
+		const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmedStart);
+		if (fenceMatch) {
+			const marker = fenceMatch[1]![0]!;
+			if (!fence) fence = marker;
+			else if (fence === marker) fence = null;
+			continue;
+		}
+		if (fence) continue;
+		const headingMatch = /^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$/.exec(line);
+		if (!headingMatch) continue;
+		const plain = (headingMatch[2] ?? '')
+			.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+			.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+			.replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, target: string, label?: string) =>
+				(label || target).trim()
+			)
+			.replace(/`([^`]*)`/g, '$1')
+			.replace(/(\*\*|__)(.*?)\1/g, '$2')
+			.replace(/(\*|_)(.*?)\1/g, '$2')
+			.replace(/<[^>]+>/g, '')
+			.replace(/\s+/g, ' ')
+			.trim();
+		const base = slugifyTitle(plain) || 'section';
+		const seen = counts.get(base) ?? 0;
+		counts.set(base, seen + 1);
+		ids.add(seen === 0 ? base : `${base}-${seen}`);
+	}
+	return ids;
+}
+
 function extractDocLinks(body: string, lineOffset: number): ExtractedDocLink[] {
 	const source = stripCodeForLinks(body);
 	const links: ExtractedDocLink[] = [];
@@ -287,6 +327,26 @@ function extractDocLinks(body: string, lineOffset: number): ExtractedDocLink[] {
 			raw: match[1]!.trim(),
 			line: lineNumberAt(source, match.index ?? 0, lineOffset)
 		});
+	}
+	const htmlAnchorRe = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+	for (const match of source.matchAll(htmlAnchorRe)) {
+		const raw = (match[1] ?? match[2] ?? match[3] ?? '').trim();
+		if (raw) {
+			links.push({
+				raw,
+				line: lineNumberAt(source, match.index ?? 0, lineOffset)
+			});
+		}
+	}
+	const referenceDefinitionRe = /^[ \t]*\[([^\]]+)\]:[ \t]*<?([^\s>]+)>?[^\r\n]*$/gm;
+	for (const match of source.matchAll(referenceDefinitionRe)) {
+		const raw = match[2]!.trim();
+		if (raw) {
+			links.push({
+				raw,
+				line: lineNumberAt(source, match.index ?? 0, lineOffset)
+			});
+		}
 	}
 	links.sort((a, b) => a.line - b.line || a.raw.localeCompare(b.raw));
 	return links;
@@ -329,11 +389,24 @@ function isSiteRouteLink(target: string): boolean {
 	);
 }
 
+function checkResolvedAnchor(
+	pagePath: string | null,
+	anchor: string,
+	headingsByPage: Map<string, Set<string>>
+): boolean {
+	if (!anchor) return true;
+	if (!pagePath) return false;
+	const headings = headingsByPage.get(pagePath);
+	if (!headings) return true;
+	return headings.has(anchor);
+}
+
 function checkInternalLinkTarget(
 	rawTarget: string,
-	filePath: string,
+	currentPagePath: string | null,
 	docsRoot: string,
-	knownPagePaths: Set<string>
+	knownPagePaths: Set<string>,
+	headingsByPage: Map<string, Set<string>>
 ): boolean {
 	let target = rawTarget.trim();
 	if (!target) return true;
@@ -343,29 +416,45 @@ function checkInternalLinkTarget(
 		return false;
 	}
 	target = target.replace(/\\/g, '/');
-	if (target.startsWith('#')) return true;
 	if (/^\/\//.test(target)) return false;
-	if (/^\/w\/[^/]+\/(.+)$/i.test(target)) {
-		const match = /^\/w\/[^/]+\/(.+)$/i.exec(target)!;
-		const page = normalizePagePath(match[1]!.split(/[?#]/)[0]!.replace(/\.(?:md|mdx)$/i, ''));
-		return Boolean(page) && knownPagePaths.has(page);
+	const hashIndex = target.indexOf('#');
+	const rawAnchor = hashIndex >= 0 ? target.slice(hashIndex + 1).trim() : '';
+	let decodedAnchor = rawAnchor;
+	try {
+		decodedAnchor = decodeURIComponent(rawAnchor);
+	} catch {
+		return false;
 	}
-	if (target.startsWith('/')) {
-		const pathOnly = target.split(/[?#]/)[0]!;
+	const pathWithQuery = hashIndex >= 0 ? target.slice(0, hashIndex) : target;
+	const pathOnly = pathWithQuery.split('?')[0]!;
+	if (!pathOnly) {
+		return checkResolvedAnchor(currentPagePath, decodedAnchor, headingsByPage);
+	}
+	if (/^\/w\/[^/]+\/(.+)$/i.test(pathOnly)) {
+		const match = /^\/w\/[^/]+\/(.+)$/i.exec(pathOnly)!;
+		const page = normalizePagePath(match[1]!.replace(/\.(?:md|mdx)$/i, ''));
+		if (!page || !knownPagePaths.has(page)) return false;
+		return checkResolvedAnchor(page, decodedAnchor, headingsByPage);
+	}
+	if (pathOnly.startsWith('/')) {
 		if (isSiteRouteLink(pathOnly)) return true;
 		const page = normalizePagePath(pathOnly.replace(/\.(?:md|mdx)$/i, ''));
-		return Boolean(page) && knownPagePaths.has(page);
+		if (!page || !knownPagePaths.has(page)) return false;
+		return checkResolvedAnchor(page, decodedAnchor, headingsByPage);
 	}
 	const candidates = new Set<string>();
-	const pathOnly = target.split(/[?#]/)[0]!.replace(/\.(?:md|mdx)$/i, '');
-	const direct = normalizePagePath(pathOnly);
+	const normalizedPathOnly = pathOnly.replace(/\.(?:md|mdx)$/i, '');
+	const direct = normalizePagePath(normalizedPathOnly);
 	if (direct && !isReservedPath(direct)) candidates.add(direct);
-	if (docsRoot && pathOnly.startsWith(`${docsRoot}/`)) {
-		const stripped = normalizePagePath(pathOnly.slice(docsRoot.length + 1));
+	if (docsRoot && normalizedPathOnly.startsWith(`${docsRoot}/`)) {
+		const stripped = normalizePagePath(normalizedPathOnly.slice(docsRoot.length + 1));
 		if (stripped) candidates.add(stripped);
 	}
-	const baseDir = filePath.split('/').slice(0, -1).join('/');
-	const resolved = path.posix.normalize(`${baseDir}/${pathOnly}`);
+	const baseDir = (currentPagePath ?? '').split('/').slice(0, -1).join('/');
+	const baseDirWithDocsRoot = docsRoot && baseDir ? `${docsRoot}/${baseDir}` : baseDir;
+	const resolved = baseDirWithDocsRoot
+		? path.posix.normalize(`${baseDirWithDocsRoot}/${normalizedPathOnly}`)
+		: path.posix.normalize(normalizedPathOnly);
 	if (resolved && !resolved.startsWith('../') && !resolved.startsWith('/')) {
 		const mappedWithRoot = mapDocsFilePathToPagePath(`${resolved}.md`, docsRoot);
 		if (mappedWithRoot) candidates.add(mappedWithRoot);
@@ -377,13 +466,70 @@ function checkInternalLinkTarget(
 		const fallback = normalizePagePath(strippedResolved);
 		if (fallback) candidates.add(fallback);
 	}
-	return [...candidates].some((candidate) => knownPagePaths.has(candidate));
+	const matched = [...candidates].find((candidate) => knownPagePaths.has(candidate));
+	if (!matched) return false;
+	return checkResolvedAnchor(matched, decodedAnchor, headingsByPage);
+}
+
+export function validateManifestOpenApiContent(manifest: DocsManifest): string[] {
+	const issues: string[] = [];
+	const validateOpenApiSource = (label: string, source: unknown) => {
+		if (source === undefined || source === null) return;
+		if (
+			Array.isArray(source) ||
+			(typeof source !== 'string' && typeof source !== 'object')
+		) {
+			issues.push(`${label}: OpenAPI content must be a string or object`);
+			return;
+		}
+		if (typeof source === 'string' && !source.trim()) {
+			issues.push(`${label}: OpenAPI content must not be empty`);
+			return;
+		}
+		try {
+			parseOpenApiDocument(source as string | Record<string, unknown>);
+		} catch (error) {
+			issues.push(
+				`${label}: ${error instanceof Error ? error.message : 'invalid OpenAPI document'}`
+			);
+		}
+	};
+	validateOpenApiSource('OpenAPI content', manifest.openapi?.content ?? manifest.openapi?.spec);
+	for (const [name, source] of Object.entries(manifest.openapi?.sources ?? {})) {
+		validateOpenApiSource(`OpenAPI source "${name}"`, source.content ?? source.spec);
+	}
+	return issues;
+}
+
+export function validateManifestPageReferences(
+	manifest: DocsManifest,
+	knownPagePaths: Iterable<string>
+): string[] {
+	const known = new Set<string>();
+	for (const pagePath of knownPagePaths) {
+		const normalized = normalizePagePath(pagePath);
+		if (normalized) known.add(normalized);
+	}
+	const issues: string[] = [];
+	for (const group of getManifestNavGroups(manifest)) {
+		for (const page of group.pages) {
+			if (!known.has(page.path)) {
+				issues.push(`Manifest navigation group "${group.title}" references missing page "${page.path}"`);
+			}
+		}
+	}
+	if (manifest.openapi?.page && !known.has(manifest.openapi.page)) {
+		issues.push(`Manifest openapi.page references missing page "${manifest.openapi.page}"`);
+	}
+	return issues;
 }
 
 function validateManifestContent(
 	filePath: string,
 	content: string,
-	issues: DocsValidationIssue[]
+	issues: DocsValidationIssue[],
+	knownPagePaths: Set<string>,
+	checkPageReferences = true
 ): DocsManifest | null {
 	let parsed: unknown;
 	try {
@@ -406,23 +552,13 @@ function validateManifestContent(
 		return null;
 	}
 	const manifest = result.data;
-	const validateOpenApiSource = (label: string, source: unknown) => {
-		if (typeof source !== 'string' || !source.trim()) return;
-		try {
-			parseOpenApiDocument(source);
-		} catch (error) {
-			issues.push(
-				issue(
-					'invalid_openapi',
-					filePath,
-					`${label}: ${error instanceof Error ? error.message : 'invalid OpenAPI document'}`
-				)
-			);
+	for (const message of validateManifestOpenApiContent(manifest)) {
+		issues.push(issue('invalid_openapi', filePath, message));
+	}
+	if (checkPageReferences) {
+		for (const message of validateManifestPageReferences(manifest, knownPagePaths)) {
+			issues.push(issue('invalid_manifest', filePath, message));
 		}
-	};
-	validateOpenApiSource('OpenAPI content', manifest.openapi?.content ?? manifest.openapi?.spec);
-	for (const [name, source] of Object.entries(manifest.openapi?.sources ?? {})) {
-		validateOpenApiSource(`OpenAPI source "${name}"`, source.content ?? source.spec);
 	}
 	return manifest;
 }
@@ -502,11 +638,28 @@ export function validateDocsSet(
 	let manifestPath: string | null = null;
 	if (manifestFile) {
 		manifestPath = manifestFile.path;
-		validateManifestContent(manifestFile.path, manifestFile.content, issues);
+		validateManifestContent(
+			manifestFile.path,
+			manifestFile.content,
+			issues,
+			knownPagePaths,
+			options.validateManifestPageReferences !== false
+		);
+	}
+
+	const headingsByPage = new Map<string, Set<string>>();
+	for (const file of normalizedFiles) {
+		if (!isMarkdownDocPath(file.path)) continue;
+		if (docsRoot && !file.path.startsWith(`${docsRoot}/`)) continue;
+		const pagePath = mapDocsFilePathToPagePath(file.path, docsRoot);
+		if (pagePath) headingsByPage.set(pagePath, extractHeadingIds(file.content));
 	}
 
 	const openApiFiles: string[] = [];
 	for (const file of normalizedFiles) {
+		if (isMarkdownDocPath(file.path) && docsRoot && !file.path.startsWith(`${docsRoot}/`)) {
+			continue;
+		}
 		if (!isMarkdownDocPath(file.path) && !isOpenApiSpecPath(file.path, file.content)) {
 			continue;
 		}
@@ -531,6 +684,11 @@ export function validateDocsSet(
 		const lineOffset = file.content.length - markdown.body.length > 0
 			? file.content.slice(0, file.content.length - markdown.body.length).split('\n').length - 1
 			: 0;
+		const currentPagePath = mapDocsFilePathToPagePath(file.path, docsRoot);
+		const linkHeadings = new Map(headingsByPage);
+		if (currentPagePath) {
+			linkHeadings.set(currentPagePath, extractHeadingIds(markdown.body));
+		}
 		for (const link of extractDocLinks(markdown.body, lineOffset)) {
 			const raw = link.raw;
 			if (!raw) continue;
@@ -548,7 +706,15 @@ export function validateDocsSet(
 				}
 				continue;
 			}
-			if (!checkInternalLinkTarget(raw, file.path, docsRoot, knownPagePaths)) {
+			if (
+				!checkInternalLinkTarget(
+					raw,
+					currentPagePath,
+					docsRoot,
+					knownPagePaths,
+					linkHeadings
+				)
+			) {
 				issues.push(
 					issue(
 						'dead_link',

@@ -3,6 +3,12 @@ export type LimitedJsonBodyResult =
 	| { ok: false; status: 400 | 413; error: string };
 
 /** Read a JSON request body with a hard byte limit (content-length + streamed check). */
+export function hasJsonContentType(request: Request): boolean {
+	const header = request.headers.get('content-type') ?? '';
+	const mediaType = header.split(';')[0]?.trim().toLowerCase() ?? '';
+	return mediaType === 'application/json';
+}
+
 export async function readLimitedJsonBody(
 	request: Request,
 	maxBytes: number

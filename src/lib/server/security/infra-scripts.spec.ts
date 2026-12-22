@@ -25,7 +25,7 @@ describe('QA batch B infrastructure and deploy hardening invariants', () => {
 		expect(host).toContain('deb.nodesource.com/setup_${NODE_MAJOR}.x');
 		expect(host).toContain('npm install -g pnpm@10');
 		const packageJson = JSON.parse(read('package.json'));
-		expect(packageJson.engines.node).toBe('>=22');
+		expect(packageJson.engines.node).toBe('>=22.15');
 	});
 
 	it('H-07: backup runs as postgres-compatible owner, uses custom pg_dump, logs, traps, off-host copy, and docs restore', () => {

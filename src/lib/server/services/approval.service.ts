@@ -111,6 +111,21 @@ export async function reviewEditProposal(
 		const txTyped = tx as DbTransaction;
 		const wsUuid = await resolveWorkspaceIdBySlug(txTyped, workspaceId);
 		if (!wsUuid) throw new Error('Workspace not found');
+		if (input.decision === 'reject') {
+			// Rejecting must work even when the target page was deleted, locked, or changed.
+			return updateProposalReviewStatusTx(
+				txTyped,
+				{
+					proposalId: proposal.id,
+					status: 'rejected',
+					reviewerId: reviewer.id,
+					reviewerName: reviewer.name,
+					reviewNote: input.reviewNote,
+					reviewedAt: now
+				},
+				workspaceId
+			);
+		}
 		const pageConditions = proposal.pageId
 			? and(eq(pages.workspaceId, wsUuid), eq(pages.id, proposal.pageId))
 			: and(eq(pages.workspaceId, wsUuid), eq(pages.slug, proposal.pagePath));

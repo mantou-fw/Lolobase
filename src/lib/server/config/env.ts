@@ -149,8 +149,16 @@ export function getServerConfig(): ServerConfig {
 	let githubApiUrl = 'https://api.github.com';
 	try {
 		const parsed = new URL(rawGithubApiUrl);
-		if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-			githubApiUrl = parsed.toString().replace(/\/+$/, '');
+		const isLocalTestHost = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(
+			parsed.hostname.toLowerCase()
+		);
+		if (
+			parsed.protocol === 'https:' ||
+			(parsed.protocol === 'http:' && isLocalTestHost)
+		) {
+			if (!parsed.username && !parsed.password) {
+				githubApiUrl = parsed.toString().replace(/\/+$/, '');
+			}
 		}
 	} catch {
 		// Keep the safe default when the override is invalid.

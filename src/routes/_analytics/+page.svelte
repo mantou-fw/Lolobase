@@ -127,8 +127,8 @@
 						<span>Zero-result queries</span>
 						<SearchX class="size-3.5" />
 					</div>
-					<p class="mt-1 text-2xl font-bold">{summary.zeroResultQueries.length}</p>
-					<p class="text-xs text-muted-foreground">unique normalized queries</p>
+					<p class="mt-1 text-2xl font-bold">{summary.zeroResultQueriesTotal}</p>
+					<p class="text-xs text-muted-foreground">unique normalized queries (top 10 shown)</p>
 				</Card.Content>
 			</Card.Root>
 			<Card.Root>
@@ -137,8 +137,8 @@
 						<span>Reader handoffs</span>
 						<LifeBuoy class="size-3.5" />
 					</div>
-					<p class="mt-1 text-2xl font-bold">{escalations.length}</p>
-					<p class="text-xs text-muted-foreground">recorded escalations</p>
+					<p class="mt-1 text-2xl font-bold">{summary.readerEscalationsTotal}</p>
+					<p class="text-xs text-muted-foreground">total handoffs (latest 50 shown)</p>
 				</Card.Content>
 			</Card.Root>
 		</div>
@@ -147,7 +147,7 @@
 			<Card.Root>
 				<Card.Header>
 					<Card.Title>Top Zero-Result Queries</Card.Title>
-					<Card.Description>Normalized searches that returned no matches.</Card.Description>
+					<Card.Description>Top 10 normalized searches that returned no matches.</Card.Description>
 				</Card.Header>
 				<Card.Content>
 					{#if summary.zeroResultQueries.length === 0}
@@ -237,7 +237,8 @@
 			<Card.Header>
 				<Card.Title>Reader Assistant Handoffs</Card.Title>
 				<Card.Description>
-					Unanswered public questions handed off to the team (latest 50).
+					Unanswered public questions handed off to the team (latest 50 of
+					{summary.readerEscalationsTotal}).
 				</Card.Description>
 			</Card.Header>
 			<Card.Content>

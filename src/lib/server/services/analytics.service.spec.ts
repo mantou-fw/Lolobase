@@ -1,11 +1,13 @@
 import { readFile } from 'node:fs/promises';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { RbacRole } from '../../domain/rbac/rbac.types.js';
 import { SYSTEM_ROLE_SEEDS, hasPermission } from '../../domain/rbac/rbac.policy.js';
 import { closeTestDatabase, hasTestDatabaseUrl, loadTestEnv, resetTestDatabase } from '../db/test-helpers.js';
 import { getPool } from '../db/client.js';
 import { insertWorkspace } from '../repositories/workspace.repo.js';
+import { insertReaderEscalation } from '../repositories/reader.repo.js';
 import { recordSearchAnalytics } from '../repositories/search.repo.js';
+import { signupNativeUser } from '../repositories/user.repo.js';
 import { handleMcpRpcMessage } from '../mcp/protocol.js';
 import type { AuthenticatedMcpContext } from './mcp-token.service.js';
 import {
@@ -17,7 +19,22 @@ import {
 	resetAnalyticsRateLimitsForTests
 } from './analytics.service.js';
 
+let mockRequestEvent: Record<string, unknown> | null = null;
+vi.mock('$app/server', () => ({
+	getRequestEvent: () => mockRequestEvent
+}));
+
 loadTestEnv();
+
+async function waitForMcpEventCount(target: number, timeoutMs = 2000) {
+	const deadline = Date.now() + timeoutMs;
+	let summary = await getDocsAnalyticsSummary('default');
+	while (summary.mcpTools.total < target && Date.now() < deadline) {
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		summary = await getDocsAnalyticsSummary('default');
+	}
+	return summary;
+}
 
 function roleBySlug(slug: string): RbacRole {
 	const seed = SYSTEM_ROLE_SEEDS.find((item) => item.slug === slug);
@@ -62,6 +79,8 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 6B: Docs Analytics events and aggr
 			expect.objectContaining({ pagePath: 'home', count: 2 })
 		]);
 		expect(summary.zeroResultQueries).toEqual([]);
+		expect(summary.zeroResultQueriesTotal).toBe(0);
+		expect(summary.readerEscalationsTotal).toBe(0);
 		expect(summary.mcpTools).toMatchObject({ total: 0, errorCount: 0, tools: [] });
 		expect((await getDocsAnalyticsSummary('analytics-other')).copyMarkdown.total).toBe(0);
 
@@ -147,14 +166,26 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 6B: Docs Analytics events and aggr
 			scope: 'all',
 			resultCount: 0
 		});
+		await insertReaderEscalation({
+			workspaceId: 'default',
+			question: 'Default handoff'
+		});
+		await insertReaderEscalation({
+			workspaceId: 'analytics-other',
+			question: 'Other handoff'
+		});
 
 		const summary = await getDocsAnalyticsSummary('default');
 		expect(summary.zeroResultQueries).toHaveLength(2);
+		expect(summary.zeroResultQueriesTotal).toBe(2);
+		expect(summary.readerEscalationsTotal).toBe(1);
 		expect(summary.zeroResultQueries[0]).toMatchObject({ query: 'missing page', count: 2 });
 		expect(summary.zeroResultQueries[1]).toMatchObject({ query: 'other gap', count: 1 });
 		expect(summary.zeroResultQueries[0]!.lastSeen).toMatch(/^\d{4}-\d{2}-\d{2}T/);
 
 		const other = await getDocsAnalyticsSummary('analytics-other');
+		expect(other.zeroResultQueriesTotal).toBe(1);
+		expect(other.readerEscalationsTotal).toBe(1);
 		expect(other.zeroResultQueries).toEqual([
 			expect.objectContaining({ query: 'missing page', count: 1 })
 		]);
@@ -212,7 +243,7 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 6B: Docs Analytics events and aggr
 		});
 		expect((unknown?.result as { isError?: boolean })?.isError).toBe(true);
 
-		const summary = await getDocsAnalyticsSummary('default');
+		const summary = await waitForMcpEventCount(3);
 		expect(summary.mcpTools.total).toBe(3);
 		expect(summary.mcpTools.errorCount).toBe(2);
 		expect(summary.mcpTools.tools).toEqual(
@@ -247,6 +278,55 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 6B: Docs Analytics events and aggr
 		).rejects.toBeInstanceOf(AnalyticsInputError);
 	});
 
+	it('behaviorally rejects unauthenticated and viewer access to the /_analytics page guard', async () => {
+		await resetTestDatabase();
+		const originalPassphrase = process.env.WIKI_ADMIN_PASSPHRASE;
+		process.env.WIKI_ADMIN_PASSPHRASE = '';
+		try {
+			const viewer = await signupNativeUser({
+				email: 'analytics-viewer@example.com',
+				name: 'Analytics Viewer',
+				password: 'password123',
+				role: 'viewer',
+				avatarColor: '#0ea5e9'
+			});
+			const admin = await signupNativeUser({
+				email: 'analytics-admin@example.com',
+				name: 'Analytics Admin',
+				password: 'password123',
+				role: 'admin',
+				avatarColor: '#6366f1'
+			});
+			const loadAnalytics = (
+				await import('../../../routes/_analytics/+page.server.js')
+			).load as unknown as (event: Record<string, unknown>) => Promise<unknown>;
+			const statusFor = async (event: Record<string, unknown>) => {
+				mockRequestEvent = event;
+				try {
+					await loadAnalytics(event);
+					return 200;
+				} catch (error) {
+					return typeof (error as { status?: unknown })?.status === 'number'
+						? (error as { status: number }).status
+						: 500;
+				} finally {
+					mockRequestEvent = null;
+				}
+			};
+			const makeEvent = (user: unknown) => ({
+				url: new URL('http://localhost/_analytics'),
+				locals: { user, role: null, workspaceSlug: null },
+				cookies: { get: () => undefined }
+			});
+			expect(await statusFor(makeEvent(null))).toBe(401);
+			expect(await statusFor(makeEvent(viewer.user))).toBe(403);
+			expect(await statusFor(makeEvent(admin.user))).toBe(200);
+		} finally {
+			if (originalPassphrase === undefined) delete process.env.WIKI_ADMIN_PASSPHRASE;
+			else process.env.WIKI_ADMIN_PASSPHRASE = originalPassphrase;
+		}
+	});
+
 	it('guards the analytics admin surface with workspaces:manage', async () => {
 		expect(hasPermission(adminRole, 'workspaces:manage')).toBe(true);
 		expect(hasPermission(viewerRole, 'workspaces:manage')).toBe(false);
@@ -258,6 +338,8 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 6B: Docs Analytics events and aggr
 		const pageSource = await readFile('src/routes/_analytics/+page.svelte', 'utf8');
 		const navSource = await readFile('src/lib/components/layout/admin-nav.ts', 'utf8');
 		expect(pageSource).toContain('fetchAnalyticsSummary');
+		expect(pageSource).toContain('zeroResultQueriesTotal');
+		expect(pageSource).toContain('readerEscalationsTotal');
 		expect(navSource).toContain("requiredPermission: 'workspaces:manage'");
 		expect(navSource).toContain("href: '/_analytics'");
 	});

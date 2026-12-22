@@ -33,7 +33,7 @@ export async function createReaderHandoff(
 	if (!workspace) return null;
 	const question = normalizeReaderQuestion(input.question, config.maxQuestionChars);
 	const pagePath = normalizeHandoffPagePath(input.pagePath);
-	const pageUrl = normalizeHandoffPageUrl(input.pageUrl);
+	const pageUrl = normalizeHandoffPageUrl(input.pageUrl, workspace.slug);
 	const contact = normalizeHandoffContact(input.contact);
 	const created = await insertReaderEscalation({
 		workspaceId: workspace.slug,

@@ -1,7 +1,7 @@
 import { and, asc, desc, eq, sql } from 'drizzle-orm';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import type { DocsEventType } from '../db/schema.js';
-import { docsEvents, searchAnalytics } from '../db/schema.js';
+import { docsEvents, readerEscalations, searchAnalytics } from '../db/schema.js';
 import { isValidUuid } from '../db/record-id.js';
 import { findWorkspaceScope, openWorkspaceScope } from './workspace-scope.js';
 
@@ -111,6 +111,35 @@ export async function listTopZeroResultQueries(
 		count: Number(row.count) || 0,
 		lastSeen: toIso(row.lastSeen)
 	}));
+}
+
+export async function countTopZeroResultQueries(
+	workspaceSlug: string
+): Promise<number> {
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceSlug);
+	if (!wsUuid) return 0;
+	const normalizedQuery = sql`lower(btrim(regexp_replace(${searchAnalytics.query}, '[[:space:]]+', ' ', 'g')))`;
+	const [row] = await db
+		.select({ count: sql<number>`count(distinct ${normalizedQuery})::int` })
+		.from(searchAnalytics)
+		.where(
+			and(
+				eq(searchAnalytics.workspaceId, wsUuid),
+				eq(searchAnalytics.zeroResult, true),
+				sql`btrim(${searchAnalytics.query}) <> ''`
+			)
+		);
+	return Number(row?.count) || 0;
+}
+
+export async function countReaderEscalations(workspaceSlug: string): Promise<number> {
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceSlug);
+	if (!wsUuid) return 0;
+	const [row] = await db
+		.select({ count: sql<number>`count(*)::int` })
+		.from(readerEscalations)
+		.where(eq(readerEscalations.workspaceId, wsUuid));
+	return Number(row?.count) || 0;
 }
 
 export async function getCopyMarkdownStats(

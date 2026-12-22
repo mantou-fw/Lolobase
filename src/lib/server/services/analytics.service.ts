@@ -5,6 +5,8 @@ import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.j
 import { SlidingWindowRateLimiter } from '../security/rate-limit.js';
 import { findPageByPath } from '../repositories/page.repo.js';
 import {
+	countReaderEscalations,
+	countTopZeroResultQueries,
 	getCopyMarkdownStats,
 	getMcpToolCallStats,
 	insertDocsEvent,
@@ -46,6 +48,8 @@ export interface DocsAnalyticsSummary {
 		errorCount: number;
 		tools: McpToolStat[];
 	};
+	zeroResultQueriesTotal: number;
+	readerEscalationsTotal: number;
 }
 
 export async function recordPageCopyEvent(
@@ -103,15 +107,25 @@ export async function recordMcpToolCall(input: {
 export async function getDocsAnalyticsSummary(
 	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<DocsAnalyticsSummary> {
-	const [zeroResultQueries, copyMarkdown, mcpTools] = await Promise.all([
+	const [
+		zeroResultQueries,
+		copyMarkdown,
+		mcpTools,
+		zeroResultQueriesTotal,
+		readerEscalationsTotal
+	] = await Promise.all([
 		listTopZeroResultQueries(workspaceSlug, 10),
 		getCopyMarkdownStats(workspaceSlug, 10),
-		getMcpToolCallStats(workspaceSlug, 20)
+		getMcpToolCallStats(workspaceSlug, 20),
+		countTopZeroResultQueries(workspaceSlug),
+		countReaderEscalations(workspaceSlug)
 	]);
 	return {
 		workspaceSlug,
 		zeroResultQueries,
 		copyMarkdown,
-		mcpTools
+		mcpTools,
+		zeroResultQueriesTotal,
+		readerEscalationsTotal
 	};
 }

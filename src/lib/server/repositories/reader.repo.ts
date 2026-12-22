@@ -91,10 +91,16 @@ export async function searchPublicDocChunks(input: {
 	queryEmbedding: number[];
 	minSimilarity: number;
 	limit: number;
+	allowedPagePaths?: string[];
 }): Promise<ReaderChunkMatch[]> {
 	if (input.queryEmbedding.length === 0) return [];
 	const { db, workspaceId: wsUuid } = await findWorkspaceScope(input.workspaceSlug);
 	if (!wsUuid) return [];
+	const allowedPagePaths =
+		input.allowedPagePaths === undefined
+			? null
+			: [...new Set(input.allowedPagePaths)].filter(Boolean);
+	if (allowedPagePaths && allowedPagePaths.length === 0) return [];
 	const vectorLiteral = `[${input.queryEmbedding.join(',')}]`;
 	const distance = sql<number>`(${docChunks.embedding} <=> ${vectorLiteral}::vector)`;
 	const similarity = sql<number>`(1 - (${docChunks.embedding} <=> ${vectorLiteral}::vector))::float8`;
@@ -123,7 +129,8 @@ export async function searchPublicDocChunks(input: {
 				eq(pages.visibility, 'public'),
 				eq(pages.status, 'published'),
 				sql`${docChunks.embedding} IS NOT NULL`,
-				sql`(1 - (${docChunks.embedding} <=> ${vectorLiteral}::vector)) >= ${input.minSimilarity}`
+				sql`(1 - (${docChunks.embedding} <=> ${vectorLiteral}::vector)) >= ${input.minSimilarity}`,
+				...(allowedPagePaths ? [inArray(pages.slug, allowedPagePaths)] : [])
 			)
 		)
 		.orderBy(asc(distance))

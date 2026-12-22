@@ -32,7 +32,10 @@ const REQUIRED_TABLES = [
 	'doc_chunks',
 	'search_analytics',
 	'docs_events',
-	'reader_escalations'
+	'reader_escalations',
+	'github_sync_state',
+	'github_sync_commits',
+	'github_webhook_deliveries'
 ];
 
 describe.skipIf(!hasTestDatabaseUrl())('Phase 1 live PostgreSQL verification', () => {
@@ -44,14 +47,14 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 1 live PostgreSQL verification', (
 		await closeTestDatabase();
 	});
 
-	it('creates all 25 tables, required indexes, extensions, and generated search vectors', async () => {
+	it('creates all 28 tables, required indexes, extensions, and generated search vectors', async () => {
 		const tableRows = await getPool().query<{ table_name: string }>(
 			`SELECT table_name FROM information_schema.tables
 			 WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
 			 ORDER BY table_name`
 		);
 		const tableNames = tableRows.rows.map((row) => row.table_name);
-		expect(tableNames.length).toBe(25);
+		expect(tableNames.length).toBe(28);
 		expect(tableNames.slice().sort()).toEqual([...REQUIRED_TABLES].sort());
 
 		const indexRows = await getPool().query<{ indexname: string; indexdef: string }>(
