@@ -49,8 +49,8 @@ export const variables = defineEnvVars({
 	},
 	DATABASE_URL: {
 		public: false,
-		schema: optionalString('postgres://lolobase:lolobase@localhost:5432/lolobase'),
-		description: 'PostgreSQL connection string used by the Drizzle/pg data layer'
+		schema: optionalString(''),
+		description: 'PostgreSQL connection string used by the Drizzle/pg data layer (required in production)'
 	},
 	PG_POOL_MAX: {
 		public: false,

@@ -549,41 +549,69 @@ export async function insertTask(input: {
 	createdBy: string;
 	now: string;
 }): Promise<KanbanTask> {
-	const { db, workspaceId: wsUuid } = await openWorkspaceScope(input.workspaceId);
-	const board = await resolveBoardRow(db, wsUuid, input.boardId);
-	if (!board) throw new Error('Failed to create Kanban task: board not found');
-	const column = await resolveColumnRow(db, wsUuid, board.id, input.columnId);
-	if (!column) throw new Error(`Column "${input.columnId}" does not exist on this board`);
-	const linkedPageId = await resolveLinkedPageId(db, wsUuid, input.linkedPagePath);
-	const linkedNoteId = await resolveLinkedNoteId(db, wsUuid, input.linkedNoteId);
+	const { workspaceId: wsUuid } = await openWorkspaceScope(input.workspaceId);
 	const now = new Date(input.now);
-	const [created] = await db
-		.insert(kanbanTasks)
-		.values({
-			workspaceId: wsUuid,
-			boardId: board.id,
-			columnId: column.id,
-			position: roundPosition(Number(input.position) || 0),
-			title: input.title,
-			description: input.description,
-			priority: toTaskPriority(input.priority),
-			dueDate: input.dueDate || null,
-			tags: [...new Set(input.tags)],
-			assigneeId: toNullableUuid(input.assigneeId),
-			assigneeName: input.assigneeName,
-			checklist: input.checklist,
-			linkedPageId,
-			linkedNoteId,
-			createdBy: null,
-			createdByName: input.createdBy || 'Local Author',
-			createdAt: now,
-			updatedAt: now
-		})
-		.returning({ id: kanbanTasks.id });
-	if (!created) throw new Error('Failed to create Kanban task');
-	const task = await findTaskById(created.id, input.workspaceId);
-	if (!task) throw new Error('Failed to create Kanban task');
-	return task;
+	return await withTx(async (tx) => {
+		const board = await resolveBoardRow(tx, wsUuid, input.boardId);
+		if (!board) throw new Error('Failed to create Kanban task: board not found');
+		// Serialize concurrent task creation with moves/rebalances on this board.
+		await lockBoardForMutation(tx, wsUuid, board.id);
+		const column = await resolveColumnRow(tx, wsUuid, board.id, input.columnId);
+		if (!column) throw new Error(`Column "${input.columnId}" does not exist on this board`);
+		const linkedPageId = await resolveLinkedPageId(tx, wsUuid, input.linkedPagePath);
+		const linkedNoteId = await resolveLinkedNoteId(tx, wsUuid, input.linkedNoteId);
+		const existing = await tx
+			.select({ position: kanbanTasks.position })
+			.from(kanbanTasks)
+			.where(
+				and(
+					eq(kanbanTasks.workspaceId, wsUuid),
+					eq(kanbanTasks.boardId, board.id),
+					eq(kanbanTasks.columnId, column.id)
+				)
+			);
+		let position = roundPosition(Number(input.position) || 0);
+		if (existing.some((row) => Math.abs(Number(row.position) - position) < 1e-9)) {
+			// Caller computed a stale position under concurrency; allocate the next slot.
+			const maxPosition = existing.reduce(
+				(max, row) => Math.max(max, Number(row.position)),
+				0
+			);
+			position = roundPosition(maxPosition + POSITION_STEP);
+		}
+		const [created] = await tx
+			.insert(kanbanTasks)
+			.values({
+				workspaceId: wsUuid,
+				boardId: board.id,
+				columnId: column.id,
+				position,
+				title: input.title,
+				description: input.description,
+				priority: toTaskPriority(input.priority),
+				dueDate: input.dueDate || null,
+				tags: [...new Set(input.tags)],
+				assigneeId: toNullableUuid(input.assigneeId),
+				assigneeName: input.assigneeName,
+				checklist: input.checklist,
+				linkedPageId,
+				linkedNoteId,
+				createdBy: null,
+				createdByName: input.createdBy || 'Local Author',
+				createdAt: now,
+				updatedAt: now
+			})
+			.returning({ id: kanbanTasks.id });
+		if (!created) throw new Error('Failed to create Kanban task');
+		const rows = await selectTaskRows(
+			tx,
+			wsUuid,
+			and(eq(kanbanTasks.id, created.id), eq(kanbanTasks.workspaceId, wsUuid))
+		).limit(1);
+		const row = rows[0];
+		if (!row) throw new Error('Failed to create Kanban task');
+		return mapJoinedTaskRow(row, input.workspaceId);
+	});
 }
 
 export async function updateTaskRecord(
@@ -985,7 +1013,7 @@ export async function searchTasksFullTextBm25(
 						OR ${searchVector} @@ ${plainTsQuery}
 						OR ${kanbanTasks.title} ILIKE ${likePattern}
 						OR ${kanbanTasks.description} ILIKE ${likePattern}
-						OR similarity(${kanbanTasks.title}, ${cleaned}) > 0.12
+						OR ${kanbanTasks.title} % ${cleaned}
 					)`
 				)
 			);

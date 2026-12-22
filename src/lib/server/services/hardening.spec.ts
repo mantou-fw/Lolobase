@@ -27,7 +27,7 @@ import {
 	loadTestEnv,
 	resetTestDatabase
 } from '../db/test-helpers.js';
-import { resolveDatabaseUrl } from '../config/env.js';
+import { getServerConfig, resolveDatabaseUrl } from '../config/env.js';
 import { findProposalById } from '../repositories/approval.repo.js';
 import { submitEditProposal, reviewEditProposal } from './approval.service.js';
 import {
@@ -48,7 +48,8 @@ import {
 	getPageDetailByPath,
 	getSidebarTree,
 	listPageSummaries,
-	togglePageLocked
+	togglePageLocked,
+	updatePage
 } from './page.service.js';
 import { searchPages } from './search.service.js';
 import {
@@ -203,12 +204,25 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch A: service hardening', () => {
 		await closeTestDatabase();
 	});
 
-	it('L-05: fails fast in production when DATABASE_URL is absent but allows development fallback', () => {
+	it('L-05: fails fast in production when DATABASE_URL is absent, enforces pool min 2, allows development fallback', async () => {
 		expect(() => resolveDatabaseUrl('', '', 'production')).toThrow(/DATABASE_URL is required in production/);
 		expect(resolveDatabaseUrl('', '', 'development')).toContain('postgres://');
 		expect(resolveDatabaseUrl('postgres://user:pass@db:5432/prod_app', '', 'production')).toBe(
 			'postgres://user:pass@db:5432/prod_app'
 		);
+		const envSource = await (
+			await import('node:fs/promises')
+		).readFile(path.resolve('src/env.ts'), 'utf8');
+		expect(envSource).toMatch(/DATABASE_URL:\s*\{[\s\S]*?optionalString\(''\)/);
+
+		const previousPoolMax = process.env.PG_POOL_MAX;
+		process.env.PG_POOL_MAX = '1';
+		try {
+			expect(() => getServerConfig()).toThrow(/PG_POOL_MAX must be at least 2/);
+		} finally {
+			if (previousPoolMax === undefined) delete process.env.PG_POOL_MAX;
+			else process.env.PG_POOL_MAX = previousPoolMax;
+		}
 	});
 
 	it('M-10: renders only UUID embeds, strips legacy prefixes, and removes legacy ID examples', () => {
@@ -494,6 +508,54 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch A: service hardening', () => {
 		expect(new Set(rows.rows.map((row) => row.position)).size).toBe(4);
 	});
 
+	it('M-01: concurrent createTask calls allocate unique positions via board lock', async () => {
+		const board = await createBoard(
+			{
+				title: 'Concurrent Create Board',
+				description: '',
+				icon: '??',
+				columns: [
+					{ id: 'todo', title: 'Todo', color: 'sky', wipLimit: 0, position: 0 },
+					{ id: 'doing', title: 'Doing', color: 'amber', wipLimit: 0, position: 1 }
+				]
+			},
+			'Tester',
+			'default'
+		);
+		const tasks = await Promise.all(
+			Array.from({ length: 5 }, (_, index) =>
+				createTask(
+					{
+						boardId: board.id,
+						columnId: 'todo',
+						title: `Concurrent Task ${index + 1}`,
+						description: '',
+						priority: 'medium',
+						dueDate: '',
+						tags: [],
+						assigneeId: '',
+						assigneeName: '',
+						checklist: [],
+						linkedPagePath: '',
+						linkedNoteId: ''
+					},
+					'Tester',
+					'default'
+				)
+			)
+		);
+		expect(new Set(tasks.map((task) => task.id)).size).toBe(5);
+		expect(new Set(tasks.map((task) => task.position)).size).toBe(5);
+		const rows = await getPool().query<{ position: string }>(
+			`SELECT t.position::text AS position
+			 FROM kanban_tasks t JOIN kanban_columns c ON c.id = t.column_id
+			 WHERE t.board_id = $1 AND c.key = 'todo'`,
+			[board.id]
+		);
+		expect(rows.rows).toHaveLength(5);
+		expect(new Set(rows.rows.map((row) => row.position)).size).toBe(5);
+	});
+
 	it('M-02: rename reconnect logic is covered by page repo spec and L-04 rejects cross-workspace versions', async () => {
 		const defaultHome = await getPageDetailByPath('home', 'default');
 		expect(defaultHome).not.toBeNull();
@@ -734,6 +796,53 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch A: service hardening', () => {
 		} finally {
 			await togglePageLocked('home', false, 'default');
 		}
+	});
+
+	it('M-08: rejects stale approval proposals whose baseVersionNumber no longer matches the page', async () => {
+		const homeBefore = await getPageDetailByPath('home', 'default');
+		expect(homeBefore).not.toBeNull();
+		const actor = { id: 'user:proposer', name: 'Proposer', role: 'editor' };
+		const reviewer = { id: 'user:reviewer', name: 'Reviewer', role: 'admin' };
+		const staleProposal = await submitEditProposal(
+			{
+				pagePath: 'home',
+				title: homeBefore!.title,
+				description: homeBefore!.description,
+				icon: homeBefore!.icon,
+				content: `${homeBefore!.content}\n\nSTALE_PROPOSAL_MARKER`,
+				tags: homeBefore!.tags,
+				publishState: 'published',
+				reason: 'Stale test'
+			},
+			actor,
+			'default'
+		);
+		// Edit the page after submission so the proposal base version is outdated.
+		await updatePage(
+			{
+				currentPath: 'home',
+				path: 'home',
+				title: homeBefore!.title,
+				description: homeBefore!.description,
+				icon: homeBefore!.icon,
+				content: `${homeBefore!.content}\n\nNEWER_PAGE_CONTENT`,
+				tags: homeBefore!.tags,
+				publishState: 'published',
+				reason: 'Concurrent edit'
+			},
+			'default'
+		);
+		await expect(
+			reviewEditProposal(
+				{ proposalId: staleProposal.id, decision: 'approve', reviewNote: 'Should conflict' },
+				reviewer,
+				'default'
+			)
+		).rejects.toThrow(/stale|version/i);
+		expect((await findProposalById(staleProposal.id, 'default'))?.status).toBe('pending');
+		const homeAfter = await getPageDetailByPath('home', 'default');
+		expect(homeAfter?.content).toContain('NEWER_PAGE_CONTENT');
+		expect(homeAfter?.content).not.toContain('STALE_PROPOSAL_MARKER');
 	});
 
 	it('M-09: holds a PostgreSQL advisory lock around cross-process bootstrap migrate/seed', async () => {

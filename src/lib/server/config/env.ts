@@ -77,13 +77,24 @@ export function getServerConfig(): ServerConfig {
 	const rawPassphrase = process.env.WIKI_ADMIN_PASSPHRASE?.trim() || WIKI_ADMIN_PASSPHRASE;
 	const rawKrokiUrl = process.env.WIKI_KROKI_URL?.trim() || WIKI_KROKI_URL;
 
+	const configuredPoolMax = resolvePositiveInt(
+		process.env.PG_POOL_MAX,
+		PG_POOL_MAX ?? DEFAULT_PG_POOL_MAX
+	);
+	if (configuredPoolMax < 2) {
+		throw new Error(
+			'PG_POOL_MAX must be at least 2: bootstrap holds a dedicated advisory-lock ' +
+				'connection while running migrations/seed on another pooled connection.'
+		);
+	}
+
 	return {
 		assetsDir: path.resolve(process.cwd(), rawAssetsDir),
 		sessionSecret: rawSessionSecret || getOrCreateFallbackSecret(),
 		adminPassphrase: rawPassphrase,
 		krokiUrl: rawKrokiUrl.replace(/\/+$/, ''),
 		databaseUrl: resolveDatabaseUrl(process.env.DATABASE_URL?.trim() || DATABASE_URL),
-		pgPoolMax: resolvePositiveInt(process.env.PG_POOL_MAX, PG_POOL_MAX ?? DEFAULT_PG_POOL_MAX),
+		pgPoolMax: configuredPoolMax,
 		pgSslMode: resolvePgSslMode(process.env.PG_SSL_MODE, PG_SSL_MODE ?? 'disable'),
 		pgvectorEnabled: resolveBoolean(
 			process.env.PGVECTOR_ENABLED,

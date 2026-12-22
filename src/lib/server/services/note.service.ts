@@ -29,6 +29,13 @@ import { createTask } from './kanban.service.js';
 import { renderMarkdownDocument } from './markdown.service.js';
 import { createPage } from './page.service.js';
 
+function isUniqueViolation(error: unknown): boolean {
+	if (!error || typeof error !== 'object') return false;
+	const candidate = error as { code?: string; cause?: unknown };
+	if (candidate.code === '23505') return true;
+	return candidate.cause ? isUniqueViolation(candidate.cause) : false;
+}
+
 function toNoteDetail(row: NoteRow): NoteDetail {
 	const summary = toNoteSummary(row);
 	const checklist = parseMarkdownChecklists(row.content);
@@ -115,23 +122,31 @@ export async function openOrCreateDailyNote(
 		return { note: toNoteDetail(existing), created: false };
 	}
 
-	const created = await insertNote({
-		workspaceId,
-		title: buildDailyNoteTitle(dailyDate),
-		content: buildDailyNoteTemplate(dailyDate),
-		tags: ['daily'],
-		color: 'sky',
-		isPinned: false,
-		isArchived: false,
-		isDaily: true,
-		dailyDate,
-		linkedPagePath: '',
-		authorId: actor.id,
-		authorName: actor.name,
-		now: new Date().toISOString()
-	});
+	try {
+		const created = await insertNote({
+			workspaceId,
+			title: buildDailyNoteTitle(dailyDate),
+			content: buildDailyNoteTemplate(dailyDate),
+			tags: ['daily'],
+			color: 'sky',
+			isPinned: false,
+			isArchived: false,
+			isDaily: true,
+			dailyDate,
+			linkedPagePath: '',
+			authorId: actor.id,
+			authorName: actor.name,
+			now: new Date().toISOString()
+		});
 
-	return { note: toNoteDetail(created), created: true };
+		return { note: toNoteDetail(created), created: true };
+	} catch (error) {
+		if (isUniqueViolation(error)) {
+			const raced = await findDailyNoteByDate(dailyDate, workspaceId);
+			if (raced) return { note: toNoteDetail(raced), created: false };
+		}
+		throw error;
+	}
 }
 
 export async function updateNote(

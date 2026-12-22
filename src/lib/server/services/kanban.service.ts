@@ -14,6 +14,7 @@ import type {
 	KanbanTask
 } from '../../domain/kanban/kanban.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
+import { withTx } from '../db/client.js';
 import {
 	deleteBoardById,
 	deleteTaskById,
@@ -193,38 +194,42 @@ export async function createTask(
 	creatorName: string,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<KanbanTask> {
-	const board = await findBoardById(input.boardId, workspaceId);
-	if (!board || board.workspaceId !== workspaceId) {
-		throw new Error('Kanban board not found in active workspace');
-	}
+	// Wrapped in a transaction; insertTask takes the board row lock on the same
+	// context and reallocates the position if a concurrent create won the slot.
+	return await withTx(async () => {
+		const board = await findBoardById(input.boardId, workspaceId);
+		if (!board || board.workspaceId !== workspaceId) {
+			throw new Error('Kanban board not found in active workspace');
+		}
 
-	const columnExists = board.columns.some((col) => col.id === input.columnId);
-	const targetColumnId = columnExists ? input.columnId : board.columns[0].id;
+		const columnExists = board.columns.some((col) => col.id === input.columnId);
+		const targetColumnId = columnExists ? input.columnId : board.columns[0].id;
 
-	const existingTasks = await listTasksByBoard(board.id, workspaceId);
-	const columnTasks = existingTasks.filter((task) => task.columnId === targetColumnId);
-	const nextPosition =
-		columnTasks.length === 0
-			? POSITION_STEP
-			: Math.max(...columnTasks.map((task) => task.position)) + POSITION_STEP;
+		const existingTasks = await listTasksByBoard(board.id, workspaceId);
+		const columnTasks = existingTasks.filter((task) => task.columnId === targetColumnId);
+		const nextPosition =
+			columnTasks.length === 0
+				? POSITION_STEP
+				: Math.max(...columnTasks.map((task) => task.position)) + POSITION_STEP;
 
-	return insertTask({
-		workspaceId,
-		boardId: board.id,
-		columnId: targetColumnId,
-		position: nextPosition,
-		title: input.title,
-		description: input.description,
-		priority: input.priority,
-		dueDate: input.dueDate,
-		tags: input.tags,
-		assigneeId: input.assigneeId,
-		assigneeName: input.assigneeName,
-		checklist: input.checklist,
-		linkedPagePath: input.linkedPagePath,
-		linkedNoteId: input.linkedNoteId,
-		createdBy: creatorName,
-		now: new Date().toISOString()
+		return insertTask({
+			workspaceId,
+			boardId: board.id,
+			columnId: targetColumnId,
+			position: nextPosition,
+			title: input.title,
+			description: input.description,
+			priority: input.priority,
+			dueDate: input.dueDate,
+			tags: input.tags,
+			assigneeId: input.assigneeId,
+			assigneeName: input.assigneeName,
+			checklist: input.checklist,
+			linkedPagePath: input.linkedPagePath,
+			linkedNoteId: input.linkedNoteId,
+			createdBy: creatorName,
+			now: new Date().toISOString()
+		});
 	});
 }
 

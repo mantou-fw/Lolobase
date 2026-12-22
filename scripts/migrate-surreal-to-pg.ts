@@ -56,6 +56,11 @@ export interface MigrateOptions {
 	reportPath?: string;
 	/** Validate and produce the report inside a transaction, then roll it back. */
 	dryRun?: boolean;
+	/**
+	 * Programmatic callers must explicitly opt in to targeting a database whose
+	 * name does not contain "test" (CLI requires --allow-non-test-db + --yes).
+	 */
+	allowNonTestDb?: boolean;
 }
 
 const scryptAsync = promisify(scryptCallback) as (
@@ -285,6 +290,16 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 	let databaseUrl = options.databaseUrl?.trim() ?? process.env.DATABASE_URL?.trim();
 	if (!databaseUrl && !options.pool) {
 		throw new Error('DATABASE_URL is required (pass --database-url or set DATABASE_URL)');
+	}
+
+	if (databaseUrl && !options.allowNonTestDb) {
+		const targetName = databaseNameFromUrl(databaseUrl);
+		if (!/test/i.test(targetName)) {
+			throw new Error(
+				`Refusing to migrate into non-test database "${targetName || '(unknown)'}" via programmatic API; ` +
+					`use a database whose name contains "test" or explicitly set allowNonTestDb: true.`
+			);
+		}
 	}
 
 	const ownsPool = !options.pool;
@@ -766,6 +781,18 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 	};
 
 	try {
+		if (!databaseUrl && !options.allowNonTestDb) {
+			const currentDb = await client.query<{ name: string }>(
+				'SELECT current_database() AS name'
+			);
+			const targetName = currentDb.rows[0]?.name ?? '';
+			if (!/test/i.test(targetName)) {
+				throw new Error(
+					`Refusing to migrate into non-test database "${targetName || '(unknown)'}" via programmatic API; ` +
+						`explicitly set allowNonTestDb: true to override.`
+				);
+			}
+		}
 		await client.query('BEGIN');
 
 		// 1. Workspaces (and legacy settings payload).
@@ -2249,7 +2276,8 @@ async function main(): Promise<void> {
 		reportPath: options.reportPath,
 		databaseUrl,
 		sampleSize: options.sampleSize,
-		dryRun: options.dryRun
+		dryRun: options.dryRun,
+		allowNonTestDb: options.allowNonTestDb
 	});
 	console.log(JSON.stringify(report, null, 2));
 }

@@ -16,6 +16,13 @@ import { insertPage } from '../repositories/page.repo.js';
 import { insertWorkspace } from '../repositories/workspace.repo.js';
 import { loginUser, registerUser } from './auth.service.js';
 import { removeAsset, saveUploadedAsset } from './asset.service.js';
+import { openOrCreateDailyNote } from './note.service.js';
+import {
+	createCustomRole,
+	deleteCustomRole,
+	listRolesWithUsage,
+	updateRole
+} from './rbac.service.js';
 
 loadTestEnv();
 
@@ -242,5 +249,111 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch B: low-risk hardening', () => {
 			now
 		});
 		expect(reply.parentId).toBe(root.id);
+	});
+
+	it('L-09: scopes custom role CRUD/list to the active workspace', async () => {
+		const now = new Date().toISOString();
+		await insertWorkspace({
+			slug: 'rbac-ws-a',
+			name: 'RBAC WS A',
+			description: '',
+			icon: '',
+			homePath: 'home',
+			showDraftsInSidebar: true,
+			isDefault: false,
+			now
+		});
+		await insertWorkspace({
+			slug: 'rbac-ws-b',
+			name: 'RBAC WS B',
+			description: '',
+			icon: '',
+			homePath: 'home',
+			showDraftsInSidebar: true,
+			isDefault: false,
+			now
+		});
+		const roleA = await createCustomRole(
+			{
+				slug: 'shared-custom',
+				name: 'Shared A',
+				description: '',
+				permissions: ['pages:read'],
+				pageRules: []
+			},
+			'rbac-ws-a'
+		);
+		const roleB = await createCustomRole(
+			{
+				slug: 'shared-custom',
+				name: 'Shared B',
+				description: '',
+				permissions: ['pages:read', 'comments:read'],
+				pageRules: []
+			},
+			'rbac-ws-b'
+		);
+		expect(roleA.id).not.toBe(roleB.id);
+		expect(roleA.name).toBe('Shared A');
+		expect(roleB.name).toBe('Shared B');
+
+		const listA = await listRolesWithUsage('rbac-ws-a');
+		const listB = await listRolesWithUsage('rbac-ws-b');
+		expect(listA.find((role) => role.slug === 'shared-custom')?.id).toBe(roleA.id);
+		expect(listB.find((role) => role.slug === 'shared-custom')?.id).toBe(roleB.id);
+		const defaultList = await listRolesWithUsage('default');
+		expect(defaultList.some((role) => role.slug === 'shared-custom')).toBe(false);
+
+		const updatedA = await updateRole(
+			{
+				slug: 'shared-custom',
+				name: 'Shared A Updated',
+				description: 'Only A',
+				permissions: ['pages:read', 'comments:read'],
+				pageRules: []
+			},
+			'rbac-ws-a'
+		);
+		expect(updatedA.name).toBe('Shared A Updated');
+		const listBAfterUpdate = await listRolesWithUsage('rbac-ws-b');
+		expect(listBAfterUpdate.find((role) => role.slug === 'shared-custom')?.name).toBe('Shared B');
+
+		await deleteCustomRole('shared-custom', 'rbac-ws-a');
+		expect((await listRolesWithUsage('rbac-ws-a')).some((role) => role.slug === 'shared-custom')).toBe(
+			false
+		);
+		expect((await listRolesWithUsage('rbac-ws-b')).some((role) => role.slug === 'shared-custom')).toBe(
+			true
+		);
+	});
+
+	it('L-08: concurrent createDailyNote catches unique violation and returns the existing daily note', async () => {
+		const actor = { id: 'legacy-local', name: 'Tester' };
+		const [first, second] = await Promise.all([
+			openOrCreateDailyNote('2030-01-02', actor, 'default'),
+			openOrCreateDailyNote('2030-01-02', actor, 'default')
+		]);
+		expect(first.note.id).toBe(second.note.id);
+		expect([first.created, second.created].sort()).toEqual([false, true]);
+	});
+
+	it('L-02: trigram candidate predicates are index-usable (GIN trigram plan)', async () => {
+		const client = await getPool().connect();
+		try {
+			await client.query('SET enable_seqscan = off');
+			const titlePlan = await client.query<{ 'QUERY PLAN': string }>(
+				`EXPLAIN SELECT id FROM pages WHERE title % 'postgresql'`
+			);
+			const titleText = titlePlan.rows.map((row) => row['QUERY PLAN']).join('\n');
+			expect(titleText).toContain('pages_title_trgm_gin_idx');
+			const slugPlan = await client.query<{ 'QUERY PLAN': string }>(
+				`EXPLAIN SELECT id FROM pages WHERE slug % 'home'`
+			);
+			const slugText = slugPlan.rows.map((row) => row['QUERY PLAN']).join('\n');
+			expect(slugText).toContain('pages_slug_trgm_gin_idx');
+		} finally {
+			await client.query('SET enable_seqscan = on');
+			client.release();
+		}
 	});
 });

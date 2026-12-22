@@ -63,9 +63,17 @@ describe('QA batch B infrastructure and deploy hardening invariants', () => {
 		expect(postgresTf).toContain('depends_on = [');
 		expect(postgresTf).toContain('terraform_data.app_bootstrap');
 		expect(postgresTf).not.toContain("PG_DB_PASSWORD='${var.postgres_db_password}'");
-		expect(postgresTf).toContain("PG_DB_PASSWORD_FILE='/tmp/wiki-kb-pg-password'");
+		expect(postgresTf).toContain("PG_DB_PASSWORD_FILE='/root/wiki-kb-provision/pg-password'");
 		expect(postgresTf).toContain('content     = var.postgres_db_password');
+		expect(postgresTf).toContain('install -d -o root -g root -m 0700 /root/wiki-kb-provision');
+		expect(postgresTf).toContain('chmod 600 /root/wiki-kb-provision/pg-password');
+		expect(postgresTf).not.toContain('/tmp/wiki-kb');
 		expect(postgresTf).toContain('PG_SSL_MODE=');
+		expect(appTf).toContain('/root/wiki-kb-provision/provision-app-host.sh');
+		expect(appTf).not.toContain('/tmp/wiki-kb-provision-app-host.sh');
+		expect(variablesTf).toMatch(/variable "postgres_db_name"[\s\S]*?can\(regex\("\^\[A-Za-z_\]\[A-Za-z0-9_\]\*\$/);
+		expect(variablesTf).toMatch(/variable "postgres_db_user"[\s\S]*?can\(regex\("\^\[A-Za-z_\]\[A-Za-z0-9_\]\*\$/);
+		expect(variablesTf).toContain('var.postgres_backup_retention_days >= 1');
 
 		expect(firewallTf).toContain('proxmox_virtual_environment_firewall_options');
 		expect(firewallTf).toContain('proxmox_virtual_environment_firewall_rules');

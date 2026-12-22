@@ -73,6 +73,15 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch A: migration safety and reconci
 		await closeTestDatabase();
 	});
 
+	it('M-10 programmatic migration API refuses non-test database targets by default', async () => {
+		await expect(
+			migrateSurrealToPg({
+				input: minimalBackup('guard-test'),
+				databaseUrl: 'postgresql://lolobase:secret@127.0.0.1:5432/lolobase_prod'
+			})
+		).rejects.toThrow(/Refusing to migrate into non-test database/);
+	});
+
 	it('validates deterministic v4 UUIDs and the documented CLI syntax', () => {
 		const id = stableUuid('qa-stable-key');
 		expect(id).toBe(stableUuid('qa-stable-key'));

@@ -199,13 +199,16 @@ export async function listPublicUsers(
 ): Promise<PublicUser[]> {
 	const db = await getDb();
 	const rows = await db
-		.select({ user: users })
+		.select({ user: users, roleSlug: roles.slug })
 		.from(workspaceMembers)
 		.innerJoin(users, eq(workspaceMembers.userId, users.id))
 		.innerJoin(workspaces, eq(workspaceMembers.workspaceId, workspaces.id))
+		.leftJoin(roles, eq(workspaceMembers.roleId, roles.id))
 		.where(eq(workspaces.slug, workspaceSlug))
 		.orderBy(asc(users.createdAt));
-	return rows.map((row) => toPublicUser(row.user));
+	return rows.map((row) =>
+		toPublicUser({ ...row.user, role: row.roleSlug ?? row.user.role })
+	);
 }
 
 export async function findPublicUserByEmail(email: string): Promise<PublicUser | null> {
@@ -418,16 +421,16 @@ export async function updateUserRoleRecord(
 	await getDb();
 	return withTx(async (tx) => {
 		const now = new Date();
-		const [updated] = await tx
-			.update(users)
-			.set({ role, updatedAt: now })
+		const [existing] = await tx
+			.select()
+			.from(users)
 			.where(eq(users.id, userId))
-			.returning();
-
-		if (!updated) throw new Error('User not found');
+			.limit(1);
+		if (!existing) throw new Error('User not found');
 
 		const workspaceId = await requireWorkspaceIdBySlug(tx, workspaceSlug);
 		const roleId = await resolveRoleIdBySlug(tx, role, workspaceId);
+		if (!roleId) throw new Error(`Role "${role}" not found`);
 		const [membership] = await tx
 			.update(workspaceMembers)
 			.set({ roleId, updatedAt: now })
@@ -456,7 +459,9 @@ export async function updateUserRoleRecord(
 				});
 		}
 
-		return toPublicUser(updated);
+		// users.role is only a legacy global shorthand; workspace_members.role_id is
+		// authoritative and changing one workspace must not mutate other tenants.
+		return toPublicUser({ ...existing, role });
 	});
 }
 
@@ -494,47 +499,19 @@ export async function reassignUsersFromRole(
 		const workspaceId = await requireWorkspaceIdBySlug(tx, workspaceSlug);
 		const fromRoleId = await resolveRoleIdBySlug(tx, fromRole, workspaceId);
 		const toRoleId = await resolveRoleIdBySlug(tx, toRole, workspaceId);
+		if (!fromRoleId) return;
+		if (!toRoleId) throw new Error(`Role "${toRole}" not found`);
 
-		const memberIds = new Set<string>();
-		const byGlobalRole = await tx
-			.select({ userId: workspaceMembers.userId })
-			.from(workspaceMembers)
-			.innerJoin(users, eq(workspaceMembers.userId, users.id))
-			.where(and(eq(workspaceMembers.workspaceId, workspaceId), eq(users.role, fromRole)));
-		for (const row of byGlobalRole) memberIds.add(row.userId);
-
-		if (fromRoleId) {
-			const byMembershipRole = await tx
-				.select({ userId: workspaceMembers.userId })
-				.from(workspaceMembers)
-				.where(
-					and(
-						eq(workspaceMembers.workspaceId, workspaceId),
-						eq(workspaceMembers.roleId, fromRoleId)
-					)
-				);
-			for (const row of byMembershipRole) memberIds.add(row.userId);
-		}
-
-		if (memberIds.size > 0) {
-			await tx
-				.update(users)
-				.set({ role: toRole, updatedAt: now })
-				.where(
-					and(eq(users.role, fromRole), inArray(users.id, [...memberIds]))
-				);
-		}
-
-		if (fromRoleId) {
-			await tx
-				.update(workspaceMembers)
-				.set({ roleId: toRoleId, updatedAt: now })
-				.where(
-					and(
-						eq(workspaceMembers.workspaceId, workspaceId),
-						eq(workspaceMembers.roleId, fromRoleId)
-					)
-				);
-		}
+		// Only mutate workspace_members for this workspace; never touch global
+		// users.role or memberships in other workspaces.
+		await tx
+			.update(workspaceMembers)
+			.set({ roleId: toRoleId, updatedAt: now })
+			.where(
+				and(
+					eq(workspaceMembers.workspaceId, workspaceId),
+					eq(workspaceMembers.roleId, fromRoleId)
+				)
+			);
 	});
 }

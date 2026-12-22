@@ -146,7 +146,8 @@ describe.skipIf(!hasTestDatabaseUrl())('user.repo (PostgreSQL)', () => {
 			`SELECT role FROM users WHERE id = $1`,
 			[bob.id]
 		);
-		expect(dbRole.rows[0]?.role).toBe('viewer');
+		// users.role is legacy global shorthand and must not be overwritten by a workspace membership change.
+		expect(dbRole.rows[0]?.role).toBe('editor');
 		const membershipRole = await getPool().query<{ slug: string }>(
 			`SELECT r.slug FROM workspace_members wm
 			 JOIN roles r ON r.id = wm.role_id
@@ -178,7 +179,7 @@ describe.skipIf(!hasTestDatabaseUrl())('user.repo (PostgreSQL)', () => {
 		await updateUserRoleRecord(bob.id, 'editor');
 		await reassignUsersFromRole('editor', 'viewer', 'default');
 		const bobAfter = await findPublicUserById(bob.id);
-		expect(bobAfter?.role).toBe('viewer');
+		expect(bobAfter?.role).toBe('editor');
 		const membershipAfter = await getPool().query<{ slug: string }>(
 			`SELECT r.slug FROM workspace_members wm
 			 JOIN roles r ON r.id = wm.role_id
@@ -186,6 +187,29 @@ describe.skipIf(!hasTestDatabaseUrl())('user.repo (PostgreSQL)', () => {
 			[bob.id, defaultWorkspaceId]
 		);
 		expect(membershipAfter.rows[0]?.slug).toBe('viewer');
+
+		// Role assignment in another workspace must not affect default membership or global users.role.
+		const engineering = await findWorkspaceBySlug('engineering');
+		await updateUserRoleRecord(bob.id, 'admin', 'engineering');
+		const engMembership = await getPool().query<{ slug: string }>(
+			`SELECT r.slug FROM workspace_members wm
+			 JOIN roles r ON r.id = wm.role_id
+			 WHERE wm.user_id = $1 AND wm.workspace_id = $2`,
+			[bob.id, engineering!.id]
+		);
+		expect(engMembership.rows[0]?.slug).toBe('admin');
+		const defaultMembershipStill = await getPool().query<{ slug: string }>(
+			`SELECT r.slug FROM workspace_members wm
+			 JOIN roles r ON r.id = wm.role_id
+			 WHERE wm.user_id = $1 AND wm.workspace_id = $2`,
+			[bob.id, defaultWorkspaceId]
+		);
+		expect(defaultMembershipStill.rows[0]?.slug).toBe('viewer');
+		const globalRoleStill = await getPool().query<{ role: string }>(
+			`SELECT role FROM users WHERE id = $1`,
+			[bob.id]
+		);
+		expect(globalRoleStill.rows[0]?.role).toBe('editor');
 
 		await expect(updateUserRoleRecord('not-a-uuid', 'viewer')).rejects.toThrow(/User not found/);
 		await expect(

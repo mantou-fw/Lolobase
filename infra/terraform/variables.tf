@@ -134,16 +134,6 @@ variable "wiki_node_major" {
   }
 }
 
-variable "wiki_port" {
-  type        = number
-  description = "HTTP/MCP application port exposed by the LXC firewall"
-  default     = 3000
-  validation {
-    condition     = var.wiki_port >= 1 && var.wiki_port <= 65535
-    error_message = "wiki_port must be a valid TCP port."
-  }
-}
-
 variable "postgres_ssl_mode" {
   type        = string
   description = "Default PG_SSL_MODE written only when /etc/wiki-kb/env has no PG_SSL_MODE yet; set require/verify-full for remote databases"
@@ -152,12 +142,6 @@ variable "postgres_ssl_mode" {
     condition     = contains(["disable", "prefer", "require", "verify-full"], var.postgres_ssl_mode)
     error_message = "postgres_ssl_mode must be one of disable, prefer, require, verify-full."
   }
-}
-
-variable "postgres_backup_offhost_dir" {
-  type        = string
-  description = "Optional mounted off-host directory for an additional backup copy (e.g. NFS/SMB mount inside the LXC). Empty = local LXC backups only."
-  default     = ""
 }
 
 variable "ssh_allowed_source" {
@@ -190,16 +174,54 @@ variable "enforce_encrypted_storage" {
   default     = false
 }
 
+variable "postgres_backup_retention_days" {
+  type        = number
+  description = "Number of days to keep custom-format pg_dump backups"
+  default     = 14
+  validation {
+    condition     = var.postgres_backup_retention_days >= 1 && floor(var.postgres_backup_retention_days) == var.postgres_backup_retention_days
+    error_message = "postgres_backup_retention_days must be a positive integer."
+  }
+}
+
+variable "postgres_backup_offhost_dir" {
+  type        = string
+  description = "Optional mounted off-host directory for an additional backup copy (absolute path, or empty for local-only)"
+  default     = ""
+  validation {
+    condition     = var.postgres_backup_offhost_dir == "" || can(regex("^/[A-Za-z0-9._/-]+$", var.postgres_backup_offhost_dir))
+    error_message = "postgres_backup_offhost_dir must be empty or an absolute path containing safe characters."
+  }
+}
+
+variable "wiki_port" {
+  type        = number
+  description = "HTTP/MCP application port exposed by the LXC firewall"
+  default     = 3000
+  validation {
+    condition     = var.wiki_port >= 1 && var.wiki_port <= 65535 && floor(var.wiki_port) == var.wiki_port
+    error_message = "wiki_port must be a valid TCP port."
+  }
+}
+
 variable "postgres_db_name" {
   type        = string
   description = "PostgreSQL database name created for Lolobase"
   default     = "lolobase"
+  validation {
+    condition     = can(regex("^[A-Za-z_][A-Za-z0-9_]*$", var.postgres_db_name))
+    error_message = "postgres_db_name must match ^[A-Za-z_][A-Za-z0-9_]*$ (aligns with provision-postgres.sh)."
+  }
 }
 
 variable "postgres_db_user" {
   type        = string
   description = "PostgreSQL role name created for Lolobase"
   default     = "lolobase"
+  validation {
+    condition     = can(regex("^[A-Za-z_][A-Za-z0-9_]*$", var.postgres_db_user))
+    error_message = "postgres_db_user must match ^[A-Za-z_][A-Za-z0-9_]*$ (aligns with provision-postgres.sh)."
+  }
 }
 
 variable "postgres_db_password" {
@@ -214,10 +236,4 @@ variable "postgres_db_password" {
     )
     error_message = "When provision_postgres is true, postgres_db_password must be at least 12 URL-safe characters (A-Z a-z 0-9 . _ ~ -)."
   }
-}
-
-variable "postgres_backup_retention_days" {
-  type        = number
-  description = "Number of days to keep compressed nightly pg_dump backups"
-  default     = 14
 }

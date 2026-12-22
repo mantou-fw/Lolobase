@@ -87,7 +87,7 @@ ssh -t root@<ct-ip> '
 
 ## 4. PostgreSQL + pgvector Provisioning
 
-`postgres.tf` uploads `scripts/provision-postgres.sh` and a root-only password file, then runs the script by file path (`PG_DB_PASSWORD_FILE`), so the password never appears in remote-exec argv or process lists.
+- `postgres.tf` uploads `scripts/provision-postgres.sh` and a password file into a root-only `/root/wiki-kb-provision` directory created by a setup remote-exec (`0700 root:root`, never predictable `/tmp`), chmods them `700`/`600`, runs by password file path (`PG_DB_PASSWORD_FILE`), and removes both files on exit via trap, so the password never appears in remote-exec argv or process lists. `app.tf` similarly stages `provision-app-host.sh` under `/root/wiki-kb-provision` and removes it after bootstrap.
 
 The script:
 

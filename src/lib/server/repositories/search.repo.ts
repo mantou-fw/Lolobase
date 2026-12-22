@@ -109,8 +109,8 @@ export async function searchPageCandidates(
 		OR ${pages.searchVector} @@ ${plainTsQuery}
 		OR ${pages.title} ILIKE ${likePattern}
 		OR ${pages.slug} ILIKE ${likePattern}
-		OR similarity(${pages.title}, ${cleaned}) > 0.12
-		OR similarity(${pages.slug}, ${cleaned}) > 0.2
+		OR ${pages.title} % ${cleaned}
+		OR ${pages.slug} % ${cleaned}
 	)`;
 
 	const candidateLimit = Math.min(Math.max((input.limit ?? 30) * 10, 200), 500);

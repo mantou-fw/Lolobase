@@ -1,5 +1,6 @@
 import type { SignInInput, SignUpInput } from '../../domain/auth/auth.schema.js';
 import type { PublicUser, UserRole } from '../../domain/auth/auth.types.js';
+import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { findRoleBySlug } from '../repositories/rbac.repo.js';
 import {
 	authenticateNativeToken,
@@ -57,10 +58,14 @@ export async function listAllUsers(): Promise<PublicUser[]> {
 	return listPublicUsers();
 }
 
-export async function changeUserRole(userId: string, role: UserRole): Promise<PublicUser> {
-	const targetRole = await findRoleBySlug(role);
+export async function changeUserRole(
+	userId: string,
+	role: UserRole,
+	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG
+): Promise<PublicUser> {
+	const targetRole = await findRoleBySlug(role, workspaceSlug);
 	if (!targetRole) {
 		throw new Error(`Role "${role}" does not exist`);
 	}
-	return updateUserRoleRecord(userId, targetRole.slug);
+	return updateUserRoleRecord(userId, targetRole.slug, workspaceSlug);
 }

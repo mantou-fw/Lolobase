@@ -605,7 +605,8 @@ export async function searchPagesFullTextBm25(
 						${pages.searchVector} @@ websearch_to_tsquery('simple', ${cleaned})
 						OR ${pages.title} ILIKE ${likePattern}
 						OR ${pages.slug} ILIKE ${likePattern}
-						OR similarity(${pages.title}, ${cleaned}) > 0.15
+						OR ${pages.title} % ${cleaned}
+						OR ${pages.slug} % ${cleaned}
 					)`
 				)
 			);

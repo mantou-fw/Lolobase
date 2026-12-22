@@ -285,7 +285,7 @@ export async function searchNotesFullTextBm25(
 						OR ${searchVector} @@ ${plainTsQuery}
 						OR ${notes.title} ILIKE ${likePattern}
 						OR ${notes.content} ILIKE ${likePattern}
-						OR similarity(${notes.title}, ${cleaned}) > 0.12
+						OR ${notes.title} % ${cleaned}
 					)`
 				)
 			);

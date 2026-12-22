@@ -6,8 +6,8 @@ import type { ApprovalStatus, EditProposal } from '../../domain/approval/approva
 import { extractInternalLinks } from '../../domain/page/page-links.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { withTx, type DbTransaction } from '../db/client.js';
-import { and, eq } from 'drizzle-orm';
-import { pages } from '../db/schema.js';
+import { and, eq, sql } from 'drizzle-orm';
+import { pages, pageVersions } from '../db/schema.js';
 import {
 	countPendingProposals,
 	findProposalById,
@@ -104,6 +104,39 @@ export async function reviewEditProposal(
 	const now = new Date().toISOString();
 	const updated = await withTx(async (tx) => {
 		const txTyped = tx as DbTransaction;
+		const wsUuid = await resolveWorkspaceIdBySlug(txTyped, workspaceId);
+		if (!wsUuid) throw new Error('Workspace not found');
+		const pageConditions = proposal.pageId
+			? and(eq(pages.workspaceId, wsUuid), eq(pages.id, proposal.pageId))
+			: and(eq(pages.workspaceId, wsUuid), eq(pages.slug, proposal.pagePath));
+		const [page] = await txTyped
+			.select()
+			.from(pages)
+			.where(pageConditions)
+			.limit(1)
+			.for('update');
+		if (!page) {
+			throw new Error(`Page not found at "${proposal.pagePath}"`);
+		}
+		const [latestVersion] = await txTyped
+			.select({
+				maxVersion: sql<number>`coalesce(max(${pageVersions.versionNumber}), 0)::int`
+			})
+			.from(pageVersions)
+			.where(
+				and(
+					eq(pageVersions.workspaceId, wsUuid),
+					eq(pageVersions.pageId, page.id)
+				)
+			);
+		const currentVersion = Number(latestVersion?.maxVersion ?? 0);
+		if (currentVersion !== proposal.baseVersionNumber) {
+			throw new Error(
+				`Edit proposal is stale: it was based on version ${proposal.baseVersionNumber}, ` +
+					`but the page is now at version ${currentVersion}. Re-submit the proposal against the latest content.`
+			);
+		}
+
 		const reviewed = await updateProposalReviewStatusTx(
 			txTyped,
 			{
@@ -118,20 +151,6 @@ export async function reviewEditProposal(
 		);
 
 		if (input.decision === 'approve') {
-			const wsUuid = await resolveWorkspaceIdBySlug(txTyped, workspaceId);
-			if (!wsUuid) throw new Error('Workspace not found');
-			const pageConditions = proposal.pageId
-				? and(eq(pages.workspaceId, wsUuid), eq(pages.id, proposal.pageId))
-				: and(eq(pages.workspaceId, wsUuid), eq(pages.slug, proposal.pagePath));
-			const [page] = await txTyped
-				.select()
-				.from(pages)
-				.where(pageConditions)
-				.limit(1)
-				.for('update');
-			if (!page) {
-				throw new Error(`Page not found at "${proposal.pagePath}"`);
-			}
 			if (page.isLocked) {
 				throw new Error('This page is locked for editing');
 			}
