@@ -1,6 +1,6 @@
 import { redirect } from '@sveltejs/kit';
 import type { Handle } from '@sveltejs/kit/hooks';
-import { SURREAL_AUTH_COOKIE_NAME } from '#lib/server/security/auth-guard.js';
+import { AUTH_COOKIE_NAME, LEGACY_SURREAL_AUTH_COOKIE_NAME } from '#lib/server/security/auth-guard.js';
 import { verifyNativeAccessToken } from '#lib/server/services/auth.service.js';
 import { resolveRoleBySlug } from '#lib/server/services/rbac.service.js';
 
@@ -19,7 +19,9 @@ function buildSafeRedirectTarget(pathname: string, search: string): string {
 }
 
 export const handle: Handle = async ({ event, resolve }) => {
-	const token = event.cookies.get(SURREAL_AUTH_COOKIE_NAME);
+	const token =
+		event.cookies.get(AUTH_COOKIE_NAME) ??
+		event.cookies.get(LEGACY_SURREAL_AUTH_COOKIE_NAME);
 	const user = await verifyNativeAccessToken(token);
 
 	event.locals.user = user;

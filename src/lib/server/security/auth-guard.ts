@@ -14,7 +14,19 @@ import {
 	verifySessionToken
 } from './session.js';
 
-export const SURREAL_AUTH_COOKIE_NAME = 'wiki_kb_surreal_token';
+/**
+ * Opaque native session token cookie. The legacy Surreal cookie name is still
+ * accepted on read/delete so existing browser sessions migrate without leaking
+ * any SurrealDB record-id assumptions into the PostgreSQL layer.
+ */
+export const AUTH_COOKIE_NAME = 'wiki_kb_auth_token';
+export const LEGACY_SURREAL_AUTH_COOKIE_NAME = 'wiki_kb_surreal_token';
+
+function readAuthCookieToken(cookies: {
+	get(name: string): string | undefined;
+}): string | undefined {
+	return cookies.get(AUTH_COOKIE_NAME) ?? cookies.get(LEGACY_SURREAL_AUTH_COOKIE_NAME);
+}
 
 export interface RequestActor {
 	id: string;
@@ -25,7 +37,7 @@ export interface RequestActor {
 
 export function setNativeAuthCookie(accessToken: string): void {
 	const event = getRequestEvent();
-	event.cookies.set(SURREAL_AUTH_COOKIE_NAME, accessToken, {
+	event.cookies.set(AUTH_COOKIE_NAME, accessToken, {
 		path: '/',
 		httpOnly: true,
 		sameSite: 'lax',
@@ -36,13 +48,14 @@ export function setNativeAuthCookie(accessToken: string): void {
 
 export function clearNativeAuthCookie(): void {
 	const event = getRequestEvent();
-	event.cookies.delete(SURREAL_AUTH_COOKIE_NAME, { path: '/' });
+	event.cookies.delete(AUTH_COOKIE_NAME, { path: '/' });
+	event.cookies.delete(LEGACY_SURREAL_AUTH_COOKIE_NAME, { path: '/' });
 }
 
 export async function getAuthenticatedUser(): Promise<PublicUser | null> {
 	const event = getRequestEvent();
 	if (event.locals.user) return event.locals.user;
-	const token = event.cookies.get(SURREAL_AUTH_COOKIE_NAME);
+	const token = readAuthCookieToken(event.cookies);
 	return verifyNativeAccessToken(token);
 }
 

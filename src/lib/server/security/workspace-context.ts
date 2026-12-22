@@ -5,6 +5,9 @@ import { findWorkspaceBySlug } from '../repositories/workspace.repo.js';
 
 export const WORKSPACE_COOKIE_NAME = 'wiki_kb_workspace';
 
+// Workspace cookies carry the normalized slug (not a database record id);
+// repository lookups by slug resolve the PostgreSQL UUID internally.
+
 export async function resolveActiveWorkspaceSlug(): Promise<string> {
 	const event = getRequestEvent();
 	const rawCookie = event.cookies.get(WORKSPACE_COOKIE_NAME);

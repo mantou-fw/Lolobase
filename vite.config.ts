@@ -24,6 +24,8 @@ export default defineConfig({
 	],
 	test: {
 		expect: { requireAssertions: true },
+		// PostgreSQL-backed repository specs share one test database and reset it between files.
+		fileParallelism: false,
 		projects: [
 			{
 				extends: './vite.config.ts',

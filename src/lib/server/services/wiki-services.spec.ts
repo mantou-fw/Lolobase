@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { renderExcalidrawSceneToSvg } from '../../domain/drawing/excalidraw-svg.js';
 import { closeDb } from '../db/surreal/client.js';
+import { closeTestDatabase, resetTestDatabase } from '../db/test-helpers.js';
 import {
 	getPendingProposalCount,
 	listWorkspaceProposals,
@@ -88,11 +89,13 @@ describe('embedded SurrealDB wiki services integration', () => {
 	beforeAll(async () => {
 		process.env.WIKI_DB_URL = 'mem://';
 		await closeDb();
+		await resetTestDatabase();
 	});
 
 	afterAll(async () => {
 		await closeDb();
 		delete process.env.WIKI_DB_URL;
+		await closeTestDatabase();
 	});
 
 	it('boots with seeded starter KB pages, tree, and graph relations', async () => {
@@ -307,7 +310,7 @@ describe('embedded SurrealDB wiki services integration', () => {
 		expect(projectsFinal?.children.some((c) => c.path === 'projects/beta') ?? false).toBe(false);
 	});
 
-	it('authenticates users via SurrealDB native DEFINE ACCESS with Argon2 and roles', async () => {
+	it('authenticates users via PostgreSQL scrypt sessions and roles', async () => {
 		const first = await registerUser({
 			name: 'Alice Admin',
 			email: 'alice@local.kb',

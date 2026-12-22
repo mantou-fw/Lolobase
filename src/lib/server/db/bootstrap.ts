@@ -67,10 +67,37 @@ function assertMigrationsFolderExists(folder: string): void {
 
 async function ensureExtensions(): Promise<string[]> {
 	const pool = getPool();
+	// Avoid requiring superuser/CREATE EXTENSION privileges when a DBA has
+	// already installed the extensions: only attempt creation for missing ones.
+	const existingResult = await pool.query<{ extname: string }>(
+		'SELECT extname FROM pg_extension WHERE extname = ANY($1::text[])',
+		[REQUIRED_EXTENSIONS]
+	);
+	const existing = new Set(existingResult.rows.map((row) => row.extname));
+
 	for (const extension of REQUIRED_EXTENSIONS) {
-		// Extension names come from a fixed allowlist, not user input.
-		await pool.query(`CREATE EXTENSION IF NOT EXISTS "${extension}"`);
+		if (existing.has(extension)) continue;
+		try {
+			// Extension names come from a fixed allowlist, not user input.
+			await pool.query(`CREATE EXTENSION IF NOT EXISTS "${extension}"`);
+		} catch (error) {
+			// Handle a concurrent install between the check and CREATE.
+			const recheck = await pool.query<{ extname: string }>(
+				'SELECT extname FROM pg_extension WHERE extname = $1',
+				[extension]
+			);
+			if (recheck.rows.length > 0) continue;
+
+			const detail = error instanceof Error ? error.message : String(error);
+			throw new Error(
+				`Failed to ensure required PostgreSQL extension "${extension}": ${detail}. ` +
+					`Ask a superuser to run CREATE EXTENSION IF NOT EXISTS "${extension}" ` +
+					`or grant the database role extension creation privileges.`,
+				{ cause: error }
+			);
+		}
 	}
+
 	return [...REQUIRED_EXTENSIONS];
 }
 
