@@ -9,7 +9,7 @@ import {
 	normalizeKrokiType,
 	renderKatexHtml
 } from './diagram.service.js';
-import { processMdxComponents } from './markdown-components.js';
+import { createMdxBudget, processMdxComponents, type MdxBudget } from './markdown-components.js';
 
 export interface RenderedMarkdown {
 	html: string;
@@ -29,6 +29,7 @@ interface RenderState {
 	slugCounts: Map<string, number>;
 	depth: number;
 	stack: string[];
+	budget: MdxBudget;
 }
 
 const CODE_FENCE_OR_INLINE_RE = /(```[\s\S]*?```|`[^`\n]+`)/g;
@@ -185,11 +186,12 @@ function renderMarkdownHtml(
 		snippets: options.snippets ?? {},
 		depth: state.depth,
 		stack: state.stack,
-		renderInner: (innerMarkdown, snippets, stack, depth) =>
+		budget: state.budget,
+		renderInner: (innerMarkdown, snippets, stack, depth, budget) =>
 			renderMarkdownHtml(
 				innerMarkdown,
 				{ ...options, snippets },
-				{ ...state, depth, stack }
+				{ ...state, depth, stack, budget }
 			)
 	});
 	const rawHtml = marked.parse(processed.markdown) as string;
@@ -209,7 +211,8 @@ export function renderMarkdownDocument(
 		toc,
 		slugCounts: new Map<string, number>(),
 		depth: 0,
-		stack: []
+		stack: [],
+		budget: createMdxBudget()
 	});
 	return { html, toc };
 }

@@ -21,7 +21,9 @@ function isSafeManifestUrl(value: string): boolean {
 		if (!/^https?:\/\//i.test(trimmed)) return false;
 		try {
 			const parsed = new URL(trimmed);
-			return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+			return (
+				(parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname)
+			);
 		} catch {
 			return false;
 		}
@@ -50,6 +52,7 @@ export function isSafeRelativeManifestPath(raw: string): boolean {
 	if (/[?#]/.test(trimmed)) return false;
 	const rawSegments = trimmed.replace(/^\/+|\/+$/g, '').split('/');
 	if (rawSegments.some((segment) => !segment || segment.trim().startsWith('_'))) return false;
+	if (rawSegments.some((segment) => segment.trim() === '.' || segment.trim() === '..')) return false;
 	const normalized = normalizePagePath(trimmed);
 	if (!normalized || !isValidPagePath(normalized) || isReservedPath(normalized)) return false;
 	return true;
@@ -85,18 +88,22 @@ export const manifestExcludePatternSchema = z
 
 const manifestExcludeRuleSchema = z.union([
 	manifestExcludePatternSchema,
-	z.object({
-		path: manifestExcludePatternSchema,
-		match: z.enum(['exact', 'prefix', 'subtree']).optional()
-	})
+	z
+		.object({
+			path: manifestExcludePatternSchema,
+			match: z.enum(['exact', 'prefix', 'subtree']).optional()
+		})
+		.strict()
 ]);
 
 const manifestExcludeSchema = z.union([
-	z.array(manifestExcludeRuleSchema),
-	z.object({
-		paths: z.array(manifestExcludeRuleSchema).optional().default([]),
-		rules: z.array(manifestExcludeRuleSchema).optional().default([])
-	})
+	z.array(manifestExcludeRuleSchema).max(200),
+	z
+		.object({
+			paths: z.array(manifestExcludeRuleSchema).max(200).optional().default([]),
+			rules: z.array(manifestExcludeRuleSchema).max(200).optional().default([])
+		})
+		.strict()
 ]);
 
 const manifestNavPageObjectSchema = z
@@ -107,76 +114,85 @@ const manifestNavPageObjectSchema = z
 		label: z.string().trim().min(1).max(160).optional(),
 		icon: z.string().trim().max(16).optional()
 	})
+	.strict()
 	.refine((item) => Boolean(item.path || item.page), 'Navigation page item requires path');
 
 export const manifestNavPageSchema = z.union([manifestPagePathSchema, manifestNavPageObjectSchema]);
 
-const manifestNavGroupSchema = z.object({
-	group: z.string().trim().min(1).max(120).optional(),
-	title: z.string().trim().min(1).max(120).optional(),
-	label: z.string().trim().min(1).max(120).optional(),
-	icon: z.string().trim().max(16).optional(),
-	pages: z.array(manifestNavPageSchema).optional().default([]),
-	items: z.array(manifestNavPageSchema).optional().default([])
-});
+const manifestNavGroupSchema = z
+	.object({
+		group: z.string().trim().min(1).max(120).optional(),
+		title: z.string().trim().min(1).max(120).optional(),
+		label: z.string().trim().min(1).max(120).optional(),
+		icon: z.string().trim().max(16).optional(),
+		pages: z.array(manifestNavPageSchema).max(200).optional().default([]),
+		items: z.array(manifestNavPageSchema).max(200).optional().default([])
+	})
+	.strict();
 
 const manifestNavTabSchema = z
 	.object({
 		tab: z.string().trim().min(1).max(120).optional(),
 		title: z.string().trim().min(1).max(120).optional(),
 		label: z.string().trim().min(1).max(120).optional(),
-		groups: z.array(manifestNavGroupSchema).optional().default([]),
-		pages: z.array(manifestNavPageSchema).optional().default([])
+		groups: z.array(manifestNavGroupSchema).max(100).optional().default([]),
+		pages: z.array(manifestNavPageSchema).max(200).optional().default([])
 	})
+	.strict()
 	.refine((tab) => Boolean(tab.tab || tab.title || tab.label), 'Navigation tab requires a title');
 
 const manifestNavigationSchema = z
 	.union([
 		z
 			.array(manifestNavGroupSchema)
+			.max(100)
 			.transform((groups) => ({
 				groups,
 				tabs: [] as z.infer<typeof manifestNavTabSchema>[]
 			})),
-		z.object({
-			groups: z.array(manifestNavGroupSchema).optional().default([]),
-			tabs: z.array(manifestNavTabSchema).optional().default([])
-		})
+		z
+			.object({
+				groups: z.array(manifestNavGroupSchema).max(100).optional().default([]),
+				tabs: z.array(manifestNavTabSchema).max(50).optional().default([])
+			})
+			.strict()
 	])
 	.transform((nav) => ({ groups: nav.groups, tabs: nav.tabs ?? [] }));
 
-const manifestVersionObjectSchema = z.object({
-	id: z
-		.string()
-		.trim()
-		.min(1)
-		.max(64)
-		.refine((value) => isValidSegment(normalizeSegment(value)), 'Version id must be a slug')
-		.transform((value) => normalizeSegment(value))
-		.optional(),
-	slug: z
-		.string()
-		.trim()
-		.min(1)
-		.max(64)
-		.refine((value) => isValidSegment(normalizeSegment(value)), 'Version slug must be a slug')
-		.transform((value) => normalizeSegment(value))
-		.optional(),
-	label: z.string().trim().min(1).max(64).optional(),
-	name: z.string().trim().min(1).max(64).optional(),
-	version: z.string().trim().min(1).max(64).optional(),
-	default: z.boolean().optional(),
-	pathPrefix: z
-		.string()
-		.trim()
-		.max(255)
-		.refine(
-			(value) => value === '' || isSafeRelativeManifestPath(value),
-			'Version pathPrefix must be a safe page path'
-		)
-		.transform((value) => (value ? normalizePagePath(value) : ''))
-		.optional()
-});
+const manifestVersionObjectSchema = z
+	.object({
+		id: z
+			.string()
+			.trim()
+			.min(1)
+			.max(64)
+			.refine((value) => isValidSegment(normalizeSegment(value)), 'Version id must be a slug')
+			.transform((value) => normalizeSegment(value))
+			.optional(),
+		slug: z
+			.string()
+			.trim()
+			.min(1)
+			.max(64)
+			.refine((value) => isValidSegment(normalizeSegment(value)), 'Version slug must be a slug')
+			.transform((value) => normalizeSegment(value))
+			.optional(),
+		label: z.string().trim().min(1).max(64).optional(),
+		name: z.string().trim().min(1).max(64).optional(),
+		version: z.string().trim().min(1).max(64).optional(),
+		default: z.boolean().optional(),
+		pathPrefix: z
+			.string()
+			.trim()
+			.max(255)
+			.refine(
+				(value) => value === '' || isSafeRelativeManifestPath(value),
+				'Version pathPrefix must be a safe page path'
+			)
+			.transform((value) => (value ? normalizePagePath(value) : ''))
+			.optional()
+	})
+	.strict();
 
 const manifestVersionStringSchema = z.string().trim().min(1).max(64);
 
@@ -190,7 +206,7 @@ const manifestVersionsSchema = z.preprocess((value) => {
 		});
 	}
 	return value;
-}, z.array(z.union([manifestVersionStringSchema, manifestVersionObjectSchema])));
+}, z.array(z.union([manifestVersionStringSchema, manifestVersionObjectSchema])).max(50));
 
 const manifestRedirectEntrySchema = z
 	.object({
@@ -199,6 +215,7 @@ const manifestRedirectEntrySchema = z
 		source: manifestPagePathSchema.optional(),
 		destination: manifestPagePathSchema.optional()
 	})
+	.strict()
 	.refine(
 		(entry) => Boolean((entry.from || entry.source) && (entry.to || entry.destination)),
 		'Redirect requires from/to paths'
@@ -213,40 +230,52 @@ const manifestRedirectsSchema = z.preprocess((value) => {
 		return Object.entries(value as Record<string, unknown>).map(([from, to]) => ({ from, to }));
 	}
 	return value;
-}, z.array(manifestRedirectEntrySchema));
+}, z.array(manifestRedirectEntrySchema).max(200));
 
-const manifestColorsSchema = z.object({
-	primary: docsHexColorSchema.optional(),
-	accent: docsHexColorSchema.optional(),
-	secondary: docsHexColorSchema.optional(),
-	background: docsHexColorSchema.optional(),
-	text: docsHexColorSchema.optional(),
-	muted: docsHexColorSchema.optional()
-});
+const manifestColorsSchema = z
+	.object({
+		primary: docsHexColorSchema.optional(),
+		accent: docsHexColorSchema.optional(),
+		secondary: docsHexColorSchema.optional(),
+		background: docsHexColorSchema.optional(),
+		text: docsHexColorSchema.optional(),
+		muted: docsHexColorSchema.optional()
+	})
+	.strict();
 
-const manifestBrandingSchema = z.object({
-	name: z.string().trim().min(1).max(120).optional(),
-	logo: docsAssetUrlSchema.optional(),
-	favicon: docsAssetUrlSchema.optional(),
-	colors: manifestColorsSchema.optional(),
-	theme: z.enum(['light', 'dark', 'system']).optional()
-});
+const manifestBrandingSchema = z
+	.object({
+		name: z.string().trim().min(1).max(120).optional(),
+		logo: docsAssetUrlSchema.optional(),
+		favicon: docsAssetUrlSchema.optional(),
+		colors: manifestColorsSchema.optional(),
+		theme: z.enum(['light', 'dark', 'system']).optional()
+	})
+	.strict();
 
-const manifestThemeSchema = z.object({
-	name: z.string().trim().min(1).max(120).optional(),
-	logo: docsAssetUrlSchema.optional(),
-	primary: docsHexColorSchema.optional(),
-	accent: docsHexColorSchema.optional(),
-	secondary: docsHexColorSchema.optional(),
-	background: docsHexColorSchema.optional(),
-	text: docsHexColorSchema.optional(),
-	muted: docsHexColorSchema.optional(),
-	mode: z.enum(['light', 'dark', 'system']).optional()
-});
+const manifestThemeSchema = z
+	.object({
+		name: z.string().trim().min(1).max(120).optional(),
+		logo: docsAssetUrlSchema.optional(),
+		primary: docsHexColorSchema.optional(),
+		accent: docsHexColorSchema.optional(),
+		secondary: docsHexColorSchema.optional(),
+		background: docsHexColorSchema.optional(),
+		text: docsHexColorSchema.optional(),
+		muted: docsHexColorSchema.optional(),
+		mode: z.enum(['light', 'dark', 'system']).optional()
+	})
+	.strict();
 
 const openApiContentSchema = z.union([
 	z.string().max(1_000_000),
-	z.record(z.string(), z.unknown())
+	z.record(z.string(), z.unknown()).refine((value) => {
+		try {
+			return JSON.stringify(value).length <= 1_000_000;
+		} catch {
+			return false;
+		}
+	}, 'OpenAPI inline document is too large')
 ]);
 
 const openApiSourceSchema = z
@@ -255,6 +284,7 @@ const openApiSourceSchema = z
 		content: openApiContentSchema.optional(),
 		spec: openApiContentSchema.optional()
 	})
+	.strict()
 	.refine(
 		(source) => source.content !== undefined || source.spec !== undefined,
 		'OpenAPI source requires content'
@@ -277,27 +307,131 @@ const openApiBaseUrlSchema = z
 		}
 	}, 'OpenAPI base URL must be an http(s) URL without credentials');
 
-const openApiConfigSchema = z.object({
-	sources: z.record(z.string().trim().min(1).max(80), openApiSourceSchema).optional(),
-	source: z.string().trim().min(1).max(160).optional(),
-	content: openApiContentSchema.optional(),
-	spec: openApiContentSchema.optional(),
-	page: manifestPagePathSchema.optional(),
-	tryItOut: z.boolean().optional(),
-	allowedBaseUrls: z.array(openApiBaseUrlSchema).max(20).optional()
-});
+const openApiConfigSchema = z
+	.object({
+		sources: z
+			.record(z.string().trim().min(1).max(80), openApiSourceSchema)
+			.refine((sources) => Object.keys(sources).length <= 50, 'Too many OpenAPI sources')
+			.optional(),
+		source: z.string().trim().min(1).max(160).optional(),
+		content: openApiContentSchema.optional(),
+		spec: openApiContentSchema.optional(),
+		page: manifestPagePathSchema.optional(),
+		tryItOut: z.boolean().optional(),
+		allowedBaseUrls: z.array(openApiBaseUrlSchema).max(20).optional()
+	})
+	.strict();
 
-export const docsManifestSchema = z.object({
-	name: z.string().trim().min(1).max(120).optional(),
-	description: z.string().trim().max(500).optional(),
-	branding: manifestBrandingSchema.optional(),
-	theme: manifestThemeSchema.optional(),
-	navigation: manifestNavigationSchema.optional(),
-	versions: manifestVersionsSchema.optional(),
-	redirects: manifestRedirectsSchema.optional(),
-	exclude: manifestExcludeSchema.optional(),
-	openapi: openApiConfigSchema.optional()
-});
+export const docsManifestSchema = z
+	.object({
+		name: z.string().trim().min(1).max(120).optional(),
+		description: z.string().trim().max(500).optional(),
+		branding: manifestBrandingSchema.optional(),
+		theme: manifestThemeSchema.optional(),
+		navigation: manifestNavigationSchema.optional(),
+		versions: manifestVersionsSchema.optional(),
+		redirects: manifestRedirectsSchema.optional(),
+		exclude: manifestExcludeSchema.optional(),
+		openapi: openApiConfigSchema.optional()
+	})
+	.strict()
+	.superRefine((manifest, ctx) => {
+		const addIssue = (path: Array<string | number>, message: string) => {
+			ctx.addIssue({ code: 'custom', path, message });
+		};
+		const groupTitles = new Set<string>();
+		const checkGroup = (
+			group: {
+				group?: string;
+				title?: string;
+				label?: string;
+				pages?: Array<string | { path?: string; page?: string }>;
+				items?: Array<string | { path?: string; page?: string }>;
+			},
+			path: Array<string | number>
+		) => {
+			const title = (group.title ?? group.group ?? group.label ?? 'Documentation')
+				.trim()
+				.toLowerCase();
+			if (groupTitles.has(title)) addIssue(path, `Duplicate navigation group title: ${title}`);
+			groupTitles.add(title);
+			const seenPaths = new Set<string>();
+			for (const ref of [...(group.pages ?? []), ...(group.items ?? [])]) {
+				const refPath = typeof ref === 'string' ? ref : (ref.path ?? ref.page ?? '');
+				if (!refPath) continue;
+				if (seenPaths.has(refPath)) {
+					addIssue(path, `Duplicate page path in navigation group: ${refPath}`);
+				}
+				seenPaths.add(refPath);
+			}
+		};
+		const tabTitles = new Set<string>();
+		const nav = manifest.navigation;
+		if (nav) {
+			nav.groups.forEach((group, index) => checkGroup(group, ['navigation', 'groups', index]));
+			nav.tabs.forEach((tab, tabIndex) => {
+				const tabTitle = (tab.tab ?? tab.title ?? tab.label ?? 'Documentation')
+					.trim()
+					.toLowerCase();
+				if (tabTitles.has(tabTitle)) {
+					addIssue(['navigation', 'tabs', tabIndex], `Duplicate navigation tab title: ${tabTitle}`);
+				}
+				tabTitles.add(tabTitle);
+				tab.groups.forEach((group, groupIndex) =>
+					checkGroup(group, ['navigation', 'tabs', tabIndex, 'groups', groupIndex])
+				);
+				const seenTabPaths = new Set<string>();
+				for (const ref of tab.pages ?? []) {
+					const refPath = typeof ref === 'string' ? ref : (ref.path ?? ref.page ?? '');
+					if (!refPath) continue;
+					if (seenTabPaths.has(refPath)) {
+						addIssue(
+							['navigation', 'tabs', tabIndex, 'pages'],
+							`Duplicate page path in navigation tab: ${refPath}`
+						);
+					}
+					seenTabPaths.add(refPath);
+				}
+			});
+		}
+		const versionIds = new Set<string>();
+		for (const [index, version] of (manifest.versions ?? []).entries()) {
+			const id =
+				typeof version === 'string'
+					? normalizeSegment(version)
+					: (version.id ??
+						version.slug ??
+						normalizeSegment(version.label ?? version.name ?? version.version ?? ''));
+			if (versionIds.has(id)) addIssue(['versions', index], `Duplicate version id: ${id}`);
+			versionIds.add(id);
+		}
+		const redirectMap = new Map<string, string>();
+		for (const [index, redirect] of (manifest.redirects ?? []).entries()) {
+			if (redirect.from === redirect.to) {
+				addIssue(['redirects', index], 'Redirect from and to paths must differ');
+			}
+			if (redirectMap.has(redirect.from)) {
+				addIssue(['redirects', index], `Duplicate redirect source: ${redirect.from}`);
+			}
+			redirectMap.set(redirect.from, redirect.to);
+		}
+		for (const [index, redirect] of (manifest.redirects ?? []).entries()) {
+			const seen = new Set<string>([redirect.from]);
+			let current = redirect.to;
+			let hops = 0;
+			while (current && hops <= redirectMap.size) {
+				if (seen.has(current)) {
+					addIssue(['redirects', index], `Redirect loop detected at ${current}`);
+					break;
+				}
+				seen.add(current);
+				const next = redirectMap.get(current);
+				if (!next) break;
+				current = next;
+				hops += 1;
+			}
+		}
+	});
 
 export type DocsManifest = z.infer<typeof docsManifestSchema>;
 export type DocsManifestBranding = {
@@ -365,9 +499,13 @@ export function requireDocsManifest(input: unknown): DocsManifest {
 	return parsed.data;
 }
 
-export function normalizeStoredDocsManifest(input: unknown): DocsManifest {
+export function normalizeStoredDocsManifest(input: unknown): DocsManifest | null {
 	const parsed = parseDocsManifest(input);
-	return parsed.success ? parsed.data : {};
+	if (parsed.success) return parsed.data;
+	console.warn(
+		`[docs-manifest] Invalid stored docs manifest (fail-closed): ${parsed.issues.slice(0, 5).join('; ')}`
+	);
+	return null;
 }
 
 export function resolveManifestBranding(

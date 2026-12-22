@@ -27,13 +27,14 @@ import { getWorkspaceDocsSnippetMap } from './docs-snippet.service.js';
 import { renderMarkdownDocument } from './markdown.service.js';
 
 async function hydratePageDetail(row: PageRow, role?: RbacRole | null): Promise<PageDetail> {
-	const rendered = renderMarkdownDocument(row.content);
 	const reading = estimateReadingTime(row.content);
-	const [versions, rawOutboundLinks, rawBacklinks] = await Promise.all([
+	const [versions, rawOutboundLinks, rawBacklinks, snippets] = await Promise.all([
 		listVersionsByPageId(row.id, row.workspaceId),
 		findOutboundLinks(row.id, row.workspaceId),
-		findBacklinks(row.id, row.workspaceId)
+		findBacklinks(row.id, row.workspaceId),
+		getWorkspaceDocsSnippetMap(row.workspaceId)
 	]);
+	const rendered = renderMarkdownDocument(row.content, { snippets });
 
 	let outboundLinks = rawOutboundLinks;
 	let backlinks = rawBacklinks;

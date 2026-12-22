@@ -1,8 +1,4 @@
-import type {
-	DocsManifest,
-	DocsManifestBranding,
-	DocsManifestVersion
-} from './docs-manifest.js';
+import type { DocsManifestBranding, DocsManifestVersion } from './docs-manifest.js';
 
 export interface PublicDocsNavPage {
 	path: string;
@@ -17,14 +13,10 @@ export interface PublicDocsNavGroup {
 
 export interface PublicDocsShell {
 	workspaceSlug: string;
-	workspaceName: string;
-	description: string;
-	homePath: string;
 	branding: DocsManifestBranding;
 	groups: PublicDocsNavGroup[];
 	tabs: Array<{ title: string; groups: PublicDocsNavGroup[]; pages: PublicDocsNavPage[] }>;
 	versions: DocsManifestVersion[];
-	manifest: DocsManifest;
 }
 
 export interface PublicDocsSeoMeta {
@@ -52,7 +44,7 @@ export interface PublicDocsPageData {
 	branding: DocsManifestBranding;
 	shell: PublicDocsShell;
 	meta: PublicDocsSeoMeta;
-	openapi?: { summary: unknown; html: string };
+	openapi?: { html: string };
 	versions: DocsManifestVersion[];
 	currentVersionId: string;
 }

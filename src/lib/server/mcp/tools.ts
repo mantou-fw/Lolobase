@@ -34,7 +34,8 @@ import {
 	listPageSummaries,
 	updatePage
 } from '../services/page.service.js';
-import { getWorkspaceDocsManifest } from '../services/docs-manifest.service.js';
+import { getPublicWorkspaceDocsManifest } from '../services/docs-manifest.service.js';
+import { getPublicPages } from '../services/public-docs.service.js';
 import { parseOpenApiDocument } from '../services/openapi.service.js';
 import { searchPages } from '../services/search.service.js';
 import { listTagsWithCounts } from '../services/tag.service.js';
@@ -269,11 +270,19 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		requiredPermissions: ['pages:read'],
 		inputSchema: { type: 'object', properties: {} },
 		execute: async (ctx) => {
-			const sanitize = (nodes: TreeNode[]): Omit<TreeNode, 'pageId'>[] =>
-				nodes.map((node) => {
+			const sanitize = (nodes: TreeNode[]): Omit<TreeNode, 'pageId'>[] => {
+				const result: Omit<TreeNode, 'pageId'>[] = [];
+				for (const node of nodes) {
+					const children = sanitize(node.children ?? []);
+					if (node.kind === 'folder') {
+						if (children.length === 0) continue;
+						if (!canAccessPage(ctx.role, 'pages:read', node.path)) continue;
+					}
 					const { pageId: _pageId, ...safeNode } = node;
-					return { ...safeNode, children: sanitize(node.children) };
-				});
+					result.push({ ...safeNode, children });
+				}
+				return result;
+			};
 			return sanitize(await getSidebarTree(ctx.workspaceId, ctx.role));
 		}
 	},
@@ -282,36 +291,63 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		description:
 			'List agent-ready public documentation endpoints and MCP connection endpoints.',
 		readOnly: true,
-		requiredScopes: ['mcp:read'],
-		requiredPermissions: ['mcp:use'],
+		requiredScopes: ['mcp:read', 'pages:read'],
+		requiredPermissions: ['pages:read', 'mcp:use'],
 		inputSchema: { type: 'object', properties: {} },
 		execute: async (ctx) => {
 			const endpoints: AgentApiEndpoint[] = [...AGENT_API_ENDPOINTS];
 			try {
-				const manifest = await getWorkspaceDocsManifest(ctx.workspaceId);
-				const openapi = manifest.openapi;
-				if (openapi) {
-					const inputs: Array<string | Record<string, unknown>> = [];
-					const direct = openapi.content ?? openapi.spec;
-					if (direct !== undefined) inputs.push(direct);
-					for (const source of Object.values(openapi.sources ?? {})) {
-						const content = source.content ?? source.spec;
-						if (content !== undefined) inputs.push(content);
+				const publicPages = await getPublicPages(ctx.workspaceId);
+				if (publicPages.length === 0) return endpoints;
+				const manifest = await getPublicWorkspaceDocsManifest(ctx.workspaceId);
+				const openapi = manifest?.openapi;
+				if (!openapi) return endpoints;
+				const publicPaths = new Set(publicPages.map((page) => page.path));
+				const direct = openapi.content ?? openapi.spec;
+				const directIsPublic = !openapi.page || publicPaths.has(openapi.page);
+				const inputs: Array<string | Record<string, unknown>> = [];
+				const addedInputs = new Set<string>();
+				const addInput = (input: string | Record<string, unknown>) => {
+					const key = typeof input === 'string' ? input : JSON.stringify(input);
+					if (addedInputs.has(key)) return;
+					addedInputs.add(key);
+					inputs.push(input);
+				};
+				let directAdded = false;
+				const addDirect = () => {
+					if (!directIsPublic || direct === undefined || directAdded) return;
+					directAdded = true;
+					addInput(direct);
+				};
+				for (const page of publicPages) {
+					const ref = page.openapi?.trim();
+					if (!ref) {
+						addDirect();
+						continue;
 					}
-					const seen = new Set(endpoints.map((item) => `${item.method} ${item.path}`));
-					for (const input of inputs) {
-						const summary = parseOpenApiDocument(input);
-						for (const operation of summary.operations) {
-							const key = `${operation.method} ${operation.path}`;
-							if (seen.has(key)) continue;
-							seen.add(key);
-							endpoints.push({
-								method: operation.method,
-								path: operation.path,
-								description: operation.summary || operation.description || 'OpenAPI operation',
-								auth: 'none'
-							});
-						}
+					if (openapi.sources && Object.hasOwn(openapi.sources, ref)) {
+						const source = openapi.sources[ref];
+						const content = source?.content ?? source?.spec;
+						if (content !== undefined) addInput(content);
+					} else if (openapi.source === ref || !openapi.source) {
+						addDirect();
+					} else if (ref.startsWith('{') || ref.includes('\n') || ref.startsWith('openapi:')) {
+						addInput(ref);
+					}
+				}
+				const seen = new Set(endpoints.map((item) => `${item.method} ${item.path}`));
+				for (const input of inputs) {
+					const summary = parseOpenApiDocument(input);
+					for (const operation of summary.operations) {
+						const key = `${operation.method} ${operation.path}`;
+						if (seen.has(key)) continue;
+						seen.add(key);
+						endpoints.push({
+							method: operation.method,
+							path: operation.path,
+							description: operation.summary || operation.description || 'OpenAPI operation',
+							auth: operation.auth ?? 'none'
+						});
 					}
 				}
 			} catch {

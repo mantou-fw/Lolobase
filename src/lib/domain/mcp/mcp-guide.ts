@@ -4,7 +4,7 @@ export interface AgentApiEndpoint {
 	method: string;
 	path: string;
 	description: string;
-	auth: 'none' | 'bearer';
+	auth: string;
 }
 
 /** Public, agent-ready HTTP endpoints exposed by Lolobase. */

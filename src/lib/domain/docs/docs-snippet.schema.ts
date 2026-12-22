@@ -7,6 +7,10 @@ export const docsSnippetInputSchema = z.object({
 		.trim()
 		.min(1, 'Snippet name is required')
 		.max(80)
+		.refine(
+			(value) => !['__proto__', 'constructor', 'prototype'].includes(value.toLowerCase()),
+			'Reserved snippet name'
+		)
 		.transform((value) => normalizeSegment(value))
 		.refine(
 			(value) => /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value),

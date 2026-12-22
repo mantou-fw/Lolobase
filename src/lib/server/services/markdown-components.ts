@@ -1,16 +1,42 @@
 ﻿import { randomUUID } from 'node:crypto';
 
+export interface MdxBudget {
+	snippetRefs: number;
+	snippetBytes: number;
+	maxSnippetRefs: number;
+	maxSnippetBytes: number;
+	maxSnippetDepth: number;
+	scannedTags: number;
+	maxScannedTags: number;
+}
+
+export function createMdxBudget(): MdxBudget {
+	return {
+		snippetRefs: 0,
+		snippetBytes: 0,
+		maxSnippetRefs: 100,
+		maxSnippetBytes: 1_000_000,
+		maxSnippetDepth: 16,
+		scannedTags: 0,
+		maxScannedTags: 2000
+	};
+}
+
 export interface MdxRenderContext {
 	snippets: Record<string, string>;
 	depth: number;
 	stack: string[];
+	budget: MdxBudget;
 	renderInner: (
 		markdown: string,
 		snippets: Record<string, string>,
 		stack: string[],
-		depth: number
+		depth: number,
+		budget: MdxBudget
 	) => string;
 }
+
+const RESERVED_SNIPPET_NAMES = new Set(['constructor', 'prototype', '__proto__']);
 
 export interface MdxProcessResult {
 	markdown: string;
@@ -183,18 +209,48 @@ export function processMdxComponents(rawMarkdown: string, initial: MdxRenderCont
 
 	const renderSnippet = (nameRaw: string): string => {
 		const name = nameRaw.trim();
-		if (!name || !/^[A-Za-z0-9_\-/]+$/.test(name)) {
-			return makePlaceholder(`<p class="mdx-snippet-missing">Missing snippet</p>`);
+		if (
+			!name ||
+			!/^[A-Za-z0-9_\-/]+$/.test(name) ||
+			RESERVED_SNIPPET_NAMES.has(name.toLowerCase())
+		) {
+			return makePlaceholder(`<div class="mdx-snippet-missing">Missing snippet</div>`);
 		}
-		if (context.depth >= 3 || context.stack.includes(name)) {
-			return makePlaceholder(`<p class="mdx-snippet-missing">Snippet cycle: ${escapeText(name)}</p>`);
+		if (context.depth >= context.budget.maxSnippetDepth || context.stack.includes(name)) {
+			return makePlaceholder(
+				`<div class="mdx-snippet-missing">Snippet cycle: ${escapeText(name)}</div>`
+			);
+		}
+		if (!Object.hasOwn(context.snippets, name)) {
+			return makePlaceholder(
+				`<div class="mdx-snippet-missing">Missing snippet: ${escapeText(name)}</div>`
+			);
 		}
 		const content = context.snippets[name];
-		if (content === undefined) {
-			return makePlaceholder(`<p class="mdx-snippet-missing">Missing snippet: ${escapeText(name)}</p>`);
+		if (typeof content !== 'string') {
+			return makePlaceholder(
+				`<div class="mdx-snippet-missing">Missing snippet: ${escapeText(name)}</div>`
+			);
 		}
+		const bytes = Buffer.byteLength(content, 'utf8');
+		if (
+			context.budget.snippetRefs >= context.budget.maxSnippetRefs ||
+			context.budget.snippetBytes + bytes > context.budget.maxSnippetBytes
+		) {
+			return makePlaceholder(
+				'<div class="mdx-snippet-missing">Snippet expansion limit reached</div>'
+			);
+		}
+		context.budget.snippetRefs += 1;
+		context.budget.snippetBytes += bytes;
 		const stack = [...context.stack, name];
-		const html = context.renderInner(content, context.snippets, stack, context.depth + 1);
+		const html = context.renderInner(
+			content,
+			context.snippets,
+			stack,
+			context.depth + 1,
+			context.budget
+		);
 		return makePlaceholder(html);
 	};
 
@@ -206,13 +262,19 @@ export function processMdxComponents(rawMarkdown: string, initial: MdxRenderCont
 		const innerHtml =
 			innerMarkdown === null
 				? ''
-				: context.renderInner(innerMarkdown, context.snippets, context.stack, context.depth);
+				: context.renderInner(
+						innerMarkdown,
+						context.snippets,
+						context.stack,
+						context.depth,
+						context.budget
+					);
 		const title = attrs.title ?? attrs.label ?? '';
 		const icon = attrs.icon ?? '';
 
 		if (tag.name === 'Snippet') {
 			const name = attrs.name ?? attrs.snippet ?? attrs.src ?? '';
-			if (!name) return makePlaceholder('<p class="mdx-snippet-missing">Missing snippet</p>');
+			if (!name) return makePlaceholder('<div class="mdx-snippet-missing">Missing snippet</div>');
 			return renderSnippet(name);
 		}
 
@@ -305,6 +367,11 @@ export function processMdxComponents(rawMarkdown: string, initial: MdxRenderCont
 				break;
 			}
 			output += prepared.slice(cursor, next);
+			context.budget.scannedTags += 1;
+			if (context.budget.scannedTags > context.budget.maxScannedTags) {
+				output += escapeText(prepared.slice(next));
+				break;
+			}
 			const tag = scanTag(prepared, next);
 			if (!tag) {
 				output += '<';

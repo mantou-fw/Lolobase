@@ -82,6 +82,59 @@ const ALLOWED_ATTRIBUTES: sanitizeHtml.IOptions['allowedAttributes'] = {
 	g: ['fill', 'stroke', 'transform']
 };
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const KROKI_URL_RE = /^\/_api\/diagrams\/kroki\/[a-z0-9-]+\/[A-Za-z0-9_\-=]+$/;
+const SAFE_TOKEN_RE = /^[a-z0-9-]{1,32}$/;
+
+function sanitizeDataAttributes(attribs: Record<string, string>): Record<string, string> {
+	const next = { ...attribs };
+	const uuidAttrs = ['data-drawing-id', 'data-kanban-board-id', 'data-note-id'];
+	for (const key of uuidAttrs) {
+		if (next[key] !== undefined && !UUID_RE.test(next[key]!.trim())) delete next[key];
+	}
+	for (const key of ['data-excalidraw-source', 'data-diagram-source']) {
+		if (next[key] !== undefined) {
+			const value = next[key]!.trim();
+			if (!value || value.length > 100_000 || !BASE64_RE.test(value)) delete next[key];
+		}
+	}
+	if (next['data-diagram-url'] !== undefined && !KROKI_URL_RE.test(next['data-diagram-url']!.trim())) {
+		delete next['data-diagram-url'];
+	}
+	if (next['data-diagram-type'] !== undefined && !SAFE_TOKEN_RE.test(next['data-diagram-type']!.trim())) {
+		delete next['data-diagram-type'];
+	}
+	if (next['data-embed-type'] !== undefined && !SAFE_TOKEN_RE.test(next['data-embed-type']!.trim())) {
+		delete next['data-embed-type'];
+	}
+	return next;
+}
+
+/**
+ * Resolve root-relative/relative URLs before checking reserved internal routes,
+ * so tricks like /docs/../_edit/x or /%5Fedit/x cannot pass as public links.
+ */
+export function isBlockedInternalPublicPath(raw: string): boolean {
+	const trimmed = raw.trim();
+	if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('\\')) return false;
+	if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return false;
+	try {
+		const url = new URL(trimmed, 'https://public.invalid');
+		let path = url.pathname;
+		try {
+			path = decodeURIComponent(path);
+		} catch {
+			// Keep undecoded path; URL normalization already handled dot segments.
+		}
+		path = path.replace(/\\/g, '/');
+		const normalized = new URL(path, 'https://public.invalid').pathname;
+		return normalized === '/_' || normalized.startsWith('/_');
+	} catch {
+		return false;
+	}
+}
+
 export interface SanitizeRenderedHtmlOptions {
 	publicDocs?: boolean;
 }
@@ -114,9 +167,13 @@ export function sanitizeRenderedHtml(
 			}
 		},
 		transformTags: {
+			div: (tagName, attribs) => ({
+				tagName,
+				attribs: sanitizeDataAttributes(attribs)
+			}),
 			a: (tagName, attribs) => {
 				const href = (attribs.href ?? '').trim();
-				if (options.publicDocs && /^\/(?:_|%5F)/i.test(href)) {
+				if (options.publicDocs && isBlockedInternalPublicPath(href)) {
 					return { tagName: 'span', attribs: {} };
 				}
 				const isExternal = /^https?:\/\//i.test(href);
@@ -129,6 +186,16 @@ export function sanitizeRenderedHtml(
 						rel: 'noopener noreferrer'
 					}
 				};
+			},
+			img: (tagName, attribs) => {
+				const src = (attribs.src ?? '').trim();
+				if (options.publicDocs && isBlockedInternalPublicPath(src)) {
+					return {
+						tagName,
+						attribs: attribs.alt ? { alt: attribs.alt } : {}
+					};
+				}
+				return { tagName, attribs };
 			},
 			input: (tagName, attribs) => {
 				if (attribs.type !== 'checkbox') {

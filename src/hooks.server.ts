@@ -3,6 +3,7 @@ import type { Handle } from '@sveltejs/kit/hooks';
 import { AUTH_COOKIE_NAME } from '#lib/server/security/auth-guard.js';
 import { WORKSPACE_COOKIE_NAME } from '#lib/server/security/workspace-context.js';
 import { verifyNativeAccessToken } from '#lib/server/services/auth.service.js';
+import { PUBLIC_DOCS_HTML_CACHE_CONTROL } from '#lib/server/services/public-docs.service.js';
 import { resolveActiveWorkspaceMembership } from '#lib/server/repositories/membership.repo.js';
 
 const PUBLIC_EXACT_PATHS = new Set([
@@ -54,5 +55,26 @@ export const handle: Handle = async ({ event, resolve }) => {
 		redirect(303, `/_auth?${query}`);
 	}
 
-	return resolve(event);
+	const response = await resolve(event);
+	const pathname = event.url.pathname;
+	const isDocsHtmlRoute =
+		(pathname === '/w' || pathname.startsWith('/w/')) && !pathname.endsWith('.md');
+	if (isDocsHtmlRoute) {
+		const headers = new Headers(response.headers);
+		if (event.locals.user) {
+			headers.set('Cache-Control', 'private, no-store');
+			headers.set('Vary', 'Cookie');
+		} else if (response.status >= 300) {
+			headers.set('Cache-Control', 'no-store');
+			headers.set('Vary', 'Cookie');
+		} else if (response.status === 200) {
+			headers.set('Cache-Control', PUBLIC_DOCS_HTML_CACHE_CONTROL);
+		}
+		return new Response(response.body, {
+			status: response.status,
+			statusText: response.statusText,
+			headers
+		});
+	}
+	return response;
 };

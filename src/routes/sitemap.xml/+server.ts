@@ -5,8 +5,8 @@ import {
 	buildSitemapXml
 } from '#lib/server/services/public-docs.service.js';
 
-export const GET: RequestHandler = async () => {
-	const xml = await buildSitemapXml();
+export const GET: RequestHandler = async ({ url }) => {
+	const xml = await buildSitemapXml(url.origin);
 	return new Response(xml, {
 		status: 200,
 		headers: {

@@ -10,7 +10,6 @@ export interface WorkspaceSummary {
 	showDraftsInSidebar: boolean;
 	requireApprovalForEdits: boolean;
 	isDefault: boolean;
-	docsManifest: Record<string, unknown>;
 	createdAt: string;
 	updatedAt: string;
 }

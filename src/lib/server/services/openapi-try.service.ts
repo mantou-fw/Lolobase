@@ -1,3 +1,6 @@
+import http from 'node:http';
+import https from 'node:https';
+import { isIP } from 'node:net';
 import { getServerConfig } from '../config/env.js';
 import { assertSafeOpenApiTarget } from './openapi.service.js';
 
@@ -14,6 +17,7 @@ export interface OpenApiTryItOutOptions {
 	resolveHost?: (hostname: string) => Promise<string[]>;
 	timeoutMs?: number;
 	maxResponseBytes?: number;
+	rateLimitKey?: string;
 }
 
 export interface OpenApiTryItOutResult {
@@ -36,10 +40,85 @@ const BLOCKED_HEADERS = new Set([
 ]);
 const MAX_REQUEST_BODY_BYTES = 256 * 1024;
 const MAX_RESPONSE_BYTES = 512 * 1024;
+const RATE_WINDOW_MS = 60_000;
+const MAX_REQUESTS_PER_WINDOW = 20;
+const MAX_CONCURRENT_PER_KEY = 2;
+const MAX_CONCURRENT_GLOBAL = 8;
 
+interface RateBucket {
+	hits: number[];
+	active: number;
+}
+
+const rateBuckets = new Map<string, RateBucket>();
+let globalActive = 0;
+
+export function resetOpenApiTryRateLimits(): void {
+	rateBuckets.clear();
+	globalActive = 0;
+}
+
+function acquireRateSlot(key: string): () => void {
+	const now = Date.now();
+	let bucket = rateBuckets.get(key);
+	if (!bucket) {
+		bucket = { hits: [], active: 0 };
+		rateBuckets.set(key, bucket);
+	}
+	bucket.hits = bucket.hits.filter((timestamp) => now - timestamp < RATE_WINDOW_MS);
+	if (bucket.hits.length >= MAX_REQUESTS_PER_WINDOW) {
+		throw new Error('Try-it-out rate limit exceeded');
+	}
+	if (bucket.active >= MAX_CONCURRENT_PER_KEY || globalActive >= MAX_CONCURRENT_GLOBAL) {
+		throw new Error('Try-it-out concurrency limit exceeded');
+	}
+	bucket.hits.push(now);
+	bucket.active += 1;
+	globalActive += 1;
+	let released = false;
+	return () => {
+		if (released) return;
+		released = true;
+		const current = rateBuckets.get(key);
+		if (current) current.active = Math.max(0, current.active - 1);
+		globalActive = Math.max(0, globalActive - 1);
+	};
+}
+
+function isBaseUrlWithin(candidate: URL, allowedBaseUrl: string): boolean {
+	let allowed: URL;
+	try {
+		allowed = new URL(allowedBaseUrl);
+	} catch {
+		return false;
+	}
+	if (allowed.protocol !== 'http:' && allowed.protocol !== 'https:') return false;
+	if (allowed.username || allowed.password) return false;
+	if (candidate.protocol !== 'http:' && candidate.protocol !== 'https:') return false;
+	if (candidate.username || candidate.password) return false;
+	if (candidate.origin !== allowed.origin) return false;
+	const allowedPath = allowed.pathname.replace(/\/+$/, '');
+	if (!allowedPath) return true;
+	const candidatePath = candidate.pathname.replace(/\/+$/, '');
+	return candidatePath === allowedPath || candidatePath.startsWith(`${allowedPath}/`);
+}
+
+/**
+ * Operator env allowlist is authoritative. Workspace manifest URLs may only
+ * narrow an operator allowlisted base URL; they can never expand it.
+ */
 export function getConfiguredOpenApiAllowedBaseUrls(manifestAllowed: string[] = []): string[] {
-	const configured = getServerConfig().openApiAllowedBaseUrls;
-	return [...new Set([...manifestAllowed, ...configured].filter(Boolean))];
+	const operatorAllowed = getServerConfig().openApiAllowedBaseUrls;
+	if (operatorAllowed.length === 0) return [];
+	if (manifestAllowed.length === 0) return operatorAllowed;
+	return manifestAllowed.filter((entry) => {
+		try {
+			const candidate = new URL(entry);
+			return operatorAllowed.some((base) => isBaseUrlWithin(candidate, base));
+		} catch {
+			return false;
+		}
+	});
 }
 
 function sanitizeHeaders(raw: Record<string, string> | undefined): Record<string, string> {
@@ -59,6 +138,165 @@ function sanitizeHeaders(raw: Record<string, string> | undefined): Record<string
 	return headers;
 }
 
+type PinnedLookupCallback = (
+	error: NodeJS.ErrnoException | null,
+	address: string | Array<{ address: string; family: number }>,
+	family?: number
+) => void;
+
+export function createPinnedLookup(addresses: string[]) {
+	return (_hostname: string, options: unknown, callback: PinnedLookupCallback): void => {
+		const wantsAll =
+			typeof options === 'object' &&
+			options !== null &&
+			'options' in options &&
+			typeof (options as { all?: unknown }).all === 'boolean'
+				? Boolean((options as { all?: boolean }).all)
+				: false;
+		if (wantsAll) {
+			callback(
+				null,
+				addresses.map((address) => ({ address, family: isIP(address) || 4 }))
+			);
+			return;
+		}
+		callback(null, addresses[0]!, isIP(addresses[0]!) || 4);
+	};
+}
+
+function performPinnedHttpRequest(
+	url: URL,
+	addresses: string[],
+	options: {
+		method: string;
+		headers: Record<string, string>;
+		body: string;
+		timeoutMs: number;
+		maxBytes: number;
+	}
+): Promise<OpenApiTryItOutResult> {
+	return new Promise((resolve, reject) => {
+		let settled = false;
+		let overallTimer: ReturnType<typeof setTimeout> | undefined;
+		const finish = (callback: () => void) => {
+			if (settled) return;
+			settled = true;
+			if (overallTimer) clearTimeout(overallTimer);
+			callback();
+		};
+		const fail = (error: Error) => finish(() => reject(error));
+		const succeed = (result: OpenApiTryItOutResult) => finish(() => resolve(result));
+		const transport = url.protocol === 'https:' ? https : http;
+		const request = transport.request(
+			url,
+			{
+				method: options.method,
+				headers: options.headers,
+				lookup: createPinnedLookup(addresses) as never
+			},
+			(response) => {
+				const status = response.statusCode ?? 0;
+				if (status >= 300 && status < 400) {
+					response.resume();
+					fail(new Error('Try-it-out blocked redirect response'));
+					return;
+				}
+				const contentType = String(response.headers['content-type'] ?? 'text/plain');
+				const chunks: Buffer[] = [];
+				let total = 0;
+				let truncated = false;
+				response.on('data', (chunk: Buffer | string) => {
+					if (settled) return;
+					const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+					total += buffer.length;
+					if (total > options.maxBytes) {
+						const remaining = options.maxBytes - (total - buffer.length);
+						if (remaining > 0) chunks.push(buffer.subarray(0, remaining));
+						truncated = true;
+						succeed({
+							status,
+							contentType,
+							body: Buffer.concat(chunks).toString('utf8'),
+							truncated
+						});
+						response.destroy();
+						return;
+					}
+					chunks.push(buffer);
+				});
+				response.on('end', () => {
+					succeed({
+						status,
+						contentType,
+						body: Buffer.concat(chunks).toString('utf8'),
+						truncated
+					});
+				});
+				response.on('error', (error) =>
+					fail(new Error(`Try-it-out request failed: ${error.message}`))
+				);
+			}
+		);
+		overallTimer = setTimeout(
+			() => request.destroy(new Error('Try-it-out request timed out')),
+			options.timeoutMs
+		);
+		request.setTimeout(options.timeoutMs, () =>
+			request.destroy(new Error('Try-it-out request timed out'))
+		);
+		request.on('error', (error) => {
+			fail(
+				/timed out/i.test(error.message)
+					? new Error('Try-it-out request timed out')
+					: new Error(`Try-it-out request failed: ${error.message}`)
+			);
+		});
+		if (options.method !== 'GET' && options.method !== 'HEAD' && options.body) {
+			request.write(options.body);
+		}
+		request.end();
+	});
+}
+
+async function readFetchResponse(
+	response: Response,
+	maxBytes: number
+): Promise<OpenApiTryItOutResult> {
+	if (response.status >= 300 && response.status < 400) {
+		throw new Error('Try-it-out blocked redirect response');
+	}
+	const contentType = response.headers.get('content-type') ?? 'text/plain';
+	let text = '';
+	let truncated = false;
+	if (response.body) {
+		const reader = response.body.getReader();
+		const chunks: Uint8Array[] = [];
+		let total = 0;
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value) continue;
+			total += value.byteLength;
+			if (total > maxBytes) {
+				const remaining = maxBytes - (total - value.byteLength);
+				if (remaining > 0) chunks.push(value.slice(0, remaining));
+				truncated = true;
+				await reader.cancel().catch(() => undefined);
+				break;
+			}
+			chunks.push(value);
+		}
+		text = new TextDecoder().decode(Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))));
+	} else {
+		text = await response.text();
+		if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+			text = Buffer.from(text, 'utf8').subarray(0, maxBytes).toString('utf8');
+			truncated = true;
+		}
+	}
+	return { status: response.status, contentType, body: text, truncated };
+}
+
 export async function tryOpenApiRequest(
 	input: OpenApiTryItOutInput,
 	options: OpenApiTryItOutOptions = {}
@@ -75,64 +313,54 @@ export async function tryOpenApiRequest(
 	if (Buffer.byteLength(body, 'utf8') > MAX_REQUEST_BODY_BYTES) {
 		throw new Error('Try-it-out request body is too large');
 	}
-	const safe = await assertSafeOpenApiTarget(input.targetUrl, allowedBaseUrls, options.resolveHost);
-	if (!safe.ok) {
-		throw new Error(`Blocked Try-it-out target: ${safe.reason}`);
-	}
-	const fetchImpl = options.fetchImpl ?? fetch;
-	const timeoutMs = Math.min(Math.max(options.timeoutMs ?? 5000, 100), 10_000);
-	const maxBytes = Math.min(Math.max(options.maxResponseBytes ?? MAX_RESPONSE_BYTES, 128), MAX_RESPONSE_BYTES);
-	const controller = new AbortController();
-	const timer = setTimeout(() => controller.abort(), timeoutMs);
+	const releaseSlot = acquireRateSlot(options.rateLimitKey || 'default');
 	try {
-		const response = await fetchImpl(safe.url, {
-			method,
-			headers: sanitizeHeaders(input.headers),
-			body: method === 'GET' || method === 'HEAD' ? undefined : body || undefined,
-			redirect: 'manual',
-			signal: controller.signal
-		});
-		if (response.status >= 300 && response.status < 400) {
-			throw new Error('Try-it-out blocked redirect response');
-		}
-		const contentType = response.headers.get('content-type') ?? 'text/plain';
-		let text = '';
-		let truncated = false;
-		if (response.body) {
-			const reader = response.body.getReader();
-			const chunks: Uint8Array[] = [];
-			let total = 0;
-			for (;;) {
-				const { done, value } = await reader.read();
-				if (done) break;
-				if (!value) continue;
-				total += value.byteLength;
-				if (total > maxBytes) {
-					const remaining = maxBytes - (total - value.byteLength);
-					if (remaining > 0) chunks.push(value.slice(0, remaining));
-					truncated = true;
-					await reader.cancel().catch(() => undefined);
-					break;
-				}
-				chunks.push(value);
-			}
-			text = new TextDecoder().decode(Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))));
-		} else {
-			text = await response.text();
-			if (Buffer.byteLength(text, 'utf8') > maxBytes) {
-				text = Buffer.from(text, 'utf8').subarray(0, maxBytes).toString('utf8');
-				truncated = true;
-			}
-		}
-		return { status: response.status, contentType, body: text, truncated };
-	} catch (error) {
-		if (error instanceof Error && /redirect/i.test(error.message)) throw error;
-		throw new Error(
-			error instanceof Error && error.name === 'AbortError'
-				? 'Try-it-out request timed out'
-				: `Try-it-out request failed: ${error instanceof Error ? error.message : 'unknown error'}`
+		const timeoutMs = Math.min(Math.max(options.timeoutMs ?? 5000, 100), 10_000);
+		const safe = await assertSafeOpenApiTarget(
+			input.targetUrl,
+			allowedBaseUrls,
+			options.resolveHost,
+			Math.min(timeoutMs, 2000)
 		);
+		if (!safe.ok) {
+			throw new Error(`Blocked Try-it-out target: ${safe.reason}`);
+		}
+		const maxBytes = Math.min(
+			Math.max(options.maxResponseBytes ?? MAX_RESPONSE_BYTES, 128),
+			MAX_RESPONSE_BYTES
+		);
+		const headers = sanitizeHeaders(input.headers);
+		if (options.fetchImpl) {
+			const controller = new AbortController();
+			const timer = setTimeout(() => controller.abort(), timeoutMs);
+			try {
+				const response = await options.fetchImpl(safe.url, {
+					method,
+					headers,
+					body: method === 'GET' || method === 'HEAD' ? undefined : body || undefined,
+					redirect: 'manual',
+					signal: controller.signal
+				});
+				return await readFetchResponse(response, maxBytes);
+			} catch (error) {
+				if (error instanceof Error && /redirect/i.test(error.message)) throw error;
+				throw new Error(
+					error instanceof Error && error.name === 'AbortError'
+						? 'Try-it-out request timed out'
+						: `Try-it-out request failed: ${error instanceof Error ? error.message : 'unknown error'}`
+				);
+			} finally {
+				clearTimeout(timer);
+			}
+		}
+		return await performPinnedHttpRequest(safe.url, safe.addresses, {
+			method,
+			headers,
+			body,
+			timeoutMs,
+			maxBytes
+		});
 	} finally {
-		clearTimeout(timer);
+		releaseSlot();
 	}
 }

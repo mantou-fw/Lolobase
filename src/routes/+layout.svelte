@@ -1,5 +1,6 @@
 <script lang="ts">
 	import './layout.css';
+	import { page } from '$app/state';
 	import { BookOpen } from '@lucide/svelte';
 	import { ModeWatcher } from 'mode-watcher';
 	import favicon from '#lib/assets/favicon.svg';
@@ -9,6 +10,7 @@
 	import type { LayoutProps } from './$types';
 
 	let { data, children }: LayoutProps = $props();
+	let isDocsRoute = $derived(page.url.pathname === '/w' || page.url.pathname.startsWith('/w/'));
 </script>
 
 <svelte:head>
@@ -18,7 +20,9 @@
 
 <ModeWatcher />
 
-{#if data.isAuthenticated}
+{#if isDocsRoute}
+	{@render children()}
+{:else if data.isAuthenticated}
 	<AppShell>
 		{@render children()}
 	</AppShell>

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { isReservedPath, normalizePagePath, normalizeSegment } from './page-path.js';
+import { isReservedPath, isValidPagePath, normalizePagePath, normalizeSegment } from './page-path.js';
 
 export const publishStateSchema = z.enum(['published', 'draft']);
 
@@ -10,7 +10,8 @@ export const pagePathSchema = z
 	.max(255, 'Path is too long')
 	.transform((value) => normalizePagePath(value))
 	.refine((value) => value.length > 0, 'Path must contain letters or numbers')
-	.refine((value) => !isReservedPath(value), 'Paths starting with "_" are reserved');
+	.refine((value) => !isReservedPath(value), 'Paths starting with "_" are reserved')
+	.refine((value) => isValidPagePath(value), 'Path must be a canonical wiki page path');
 
 export const tagListSchema = z
 	.union([z.array(z.string()), z.string()])

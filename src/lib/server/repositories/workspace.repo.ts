@@ -42,10 +42,6 @@ function mapRowToWorkspace(row: WorkspaceRow): WorkspaceSummary {
 		showDraftsInSidebar: row.showDraftsInSidebar,
 		requireApprovalForEdits: row.requireApprovalForEdits,
 		isDefault: row.isDefault,
-		docsManifest:
-			row.docsManifest && typeof row.docsManifest === 'object' && !Array.isArray(row.docsManifest)
-				? (row.docsManifest as Record<string, unknown>)
-				: {},
 		createdAt: row.createdAt.toISOString(),
 		updatedAt: row.updatedAt.toISOString()
 	};
@@ -132,6 +128,25 @@ export async function updateWorkspaceRecord(
 
 	if (!updated) throw new Error('Workspace not found');
 	return mapRowToWorkspace(updated);
+}
+
+/** Internal docs manifest read; never expose it through WorkspaceSummary. */
+export async function findWorkspaceDocsManifestBySlug(
+	slug: string
+): Promise<{ docsManifest: Record<string, unknown> } | null> {
+	const db = await getDb();
+	const [row] = await db
+		.select({ docsManifest: workspaces.docsManifest })
+		.from(workspaces)
+		.where(eq(workspaces.slug, slug))
+		.limit(1);
+	if (!row) return null;
+	return {
+		docsManifest:
+			row.docsManifest && typeof row.docsManifest === 'object' && !Array.isArray(row.docsManifest)
+				? (row.docsManifest as Record<string, unknown>)
+				: {}
+	};
 }
 
 export async function updateWorkspaceDocsManifest(

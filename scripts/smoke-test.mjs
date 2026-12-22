@@ -568,6 +568,16 @@ async function main() {
       publishState: 'published',
       reason: 'Phase 5 smoke exclude fixture'
     });
+    await callRemote('pages', 'createPageCommand', {
+      path: 'smoke/old',
+      title: 'Smoke Old Guide',
+      description: 'Legacy public page for manifest redirect',
+      icon: '',
+      content: '# Old Guide\n\nOLD_GUIDE_SMOKE',
+      tags: [],
+      publishState: 'published',
+      reason: 'Phase 5 smoke redirect fixture'
+    });
 
     const smokePool = new Pool({ connectionString: databaseUrl });
     try {
@@ -575,7 +585,7 @@ async function main() {
         `UPDATE pages SET visibility = 'public'
          WHERE slug = ANY($1::text[])
            AND workspace_id = (SELECT id FROM workspaces WHERE slug = 'default')`,
-        [['smoke/mdx-page', 'smoke/api', 'smoke/excluded']]
+        [['smoke/mdx-page', 'smoke/api', 'smoke/excluded', 'smoke/old']]
       );
     } finally {
       await smokePool.end();
@@ -651,9 +661,19 @@ async function main() {
     }
     const docsAuthResponse = await get('/w/default/smoke/postgresql');
     assert(docsAuthResponse.status === 200, 'authenticated public docs page expected 200');
+    assert(
+      /private/i.test(docsAuthResponse.headers.get('cache-control') || '') &&
+        /no-store/i.test(docsAuthResponse.headers.get('cache-control') || ''),
+      `authenticated public docs page must be private no-store, got ${docsAuthResponse.headers.get('cache-control')}`
+    );
+    assert(
+      /cookie/i.test(docsAuthResponse.headers.get('vary') || ''),
+      'authenticated public docs page missing Vary: Cookie'
+    );
     const docsAuthHtml = await docsAuthResponse.text();
     assert(!docsAuthHtml.includes('/_edit'), 'authenticated public docs page rendered internal admin action');
     assert(!docsAuthHtml.includes('/_tokens'), 'authenticated public docs page rendered token admin action');
+    assert(!docsAuthHtml.includes('Smoke Admin'), 'authenticated public docs page leaked user name');
 
     const mdxResponse = await fetch(`${base}/w/default/smoke/mdx-page`);
     assert(mdxResponse.status === 200, `MDX docs page expected 200, got ${mdxResponse.status}`);
@@ -690,6 +710,10 @@ async function main() {
       redirectPage.headers.get('location') === '/w/default/smoke/postgresql',
       `manifest redirect location mismatch: ${redirectPage.headers.get('location')}`
     );
+    assert(
+      (redirectPage.headers.get('cache-control') || '').includes('no-store'),
+      `manifest redirect must be no-store, got ${redirectPage.headers.get('cache-control')}`
+    );
     const redirectMd = await fetch(`${base}/w/default/smoke/old.md`, { redirect: 'manual' });
     assert(redirectMd.status === 308, `manifest .md redirect expected 308, got ${redirectMd.status}`);
     assert(
@@ -712,8 +736,9 @@ async function main() {
     const robots = await fetch(`${base}/robots.txt`);
     assert(robots.status === 200, `robots.txt expected 200, got ${robots.status}`);
     const robotsText = await robots.text();
-    assert(robotsText.includes('Sitemap: /sitemap.xml'), 'robots.txt missing sitemap reference');
+    assert(robotsText.includes(`Sitemap: ${base}/sitemap.xml`), 'robots.txt missing absolute sitemap reference');
     assert(robotsText.includes('Disallow: /_edit'), 'robots.txt missing /_edit disallow');
+    assert(!/^Disallow: \/_api$/m.test(robotsText), 'robots.txt must not block all /_api paths');
 
     const searchIncluded = await fetch(`${base}/w/default/search?q=Smoke%20PostgreSQL`);
     assert(searchIncluded.status === 200, `public docs search expected 200, got ${searchIncluded.status}`);

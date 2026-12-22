@@ -75,16 +75,24 @@ function resolvePgSslMode(rawValue: string | undefined, fallback: PgSslMode): Pg
 	return normalized && PG_SSL_MODES.includes(normalized) ? normalized : fallback;
 }
 
-function resolvePublicSiteUrl(): string {
-	const raw = process.env.PUBLIC_SITE_URL?.trim() || PUBLIC_SITE_URL?.trim() || process.env.ORIGIN?.trim() || '';
-	if (!raw) return 'http://localhost:3000';
+function sanitizeConfiguredOrigin(raw: string): string {
+	const trimmed = raw.trim();
+	if (!trimmed) return '';
 	try {
-		const parsed = new URL(raw);
-		if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return 'http://localhost:3000';
+		const parsed = new URL(trimmed);
+		if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+		if (!parsed.hostname || parsed.username || parsed.password) return '';
 		return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
 	} catch {
-		return 'http://localhost:3000';
+		return '';
 	}
+}
+
+function resolvePublicSiteUrl(): string {
+	const explicit = process.env.PUBLIC_SITE_URL?.trim() || PUBLIC_SITE_URL?.trim() || '';
+	const configured = sanitizeConfiguredOrigin(explicit);
+	if (configured) return configured;
+	return sanitizeConfiguredOrigin(process.env.ORIGIN?.trim() ?? '');
 }
 
 function resolveOpenApiAllowedBaseUrls(): string[] {

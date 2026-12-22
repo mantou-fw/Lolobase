@@ -6,6 +6,7 @@
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import {
 	findWorkspaceBySlug,
+	findWorkspaceDocsManifestBySlug,
 	updateWorkspaceDocsManifest
 } from '../repositories/workspace.repo.js';
 
@@ -15,16 +16,20 @@ export async function getWorkspaceDocsManifest(
 ): Promise<DocsManifest> {
 	const workspace = await findWorkspaceBySlug(workspaceSlug);
 	if (!workspace) throw new Error(`Workspace "${workspaceSlug}" not found`);
-	return normalizeStoredDocsManifest(workspace.docsManifest);
+	const row = await findWorkspaceDocsManifestBySlug(workspaceSlug);
+	const manifest = normalizeStoredDocsManifest(row?.docsManifest ?? {});
+	if (!manifest) throw new Error(`Workspace "${workspaceSlug}" has an invalid docs manifest`);
+	return manifest;
 }
 
-/** Public docs shell read; returns null for unknown workspaces without leaking internals. */
+/** Internal/public read used where invalid stored manifests must fail closed (null). */
 export async function getPublicWorkspaceDocsManifest(
 	workspaceSlug: string
 ): Promise<DocsManifest | null> {
 	const workspace = await findWorkspaceBySlug(workspaceSlug);
 	if (!workspace) return null;
-	return normalizeStoredDocsManifest(workspace.docsManifest);
+	const row = await findWorkspaceDocsManifestBySlug(workspaceSlug);
+	return normalizeStoredDocsManifest(row?.docsManifest ?? {});
 }
 
 /** Validate and persist an imported docs.json manifest. Invalid input is rejected. */

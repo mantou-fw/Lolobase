@@ -1,12 +1,30 @@
 import { json, type RequestHandler } from '@sveltejs/kit';
 import { normalizeSegment } from '#lib/domain/page/page-path.js';
-import { getConfiguredOpenApiAllowedBaseUrls, tryOpenApiRequest } from '#lib/server/services/openapi-try.service.js';
+import {
+	getConfiguredOpenApiAllowedBaseUrls,
+	tryOpenApiRequest
+} from '#lib/server/services/openapi-try.service.js';
 import { getPublicWorkspaceDocsManifest } from '#lib/server/services/docs-manifest.service.js';
 
-export const POST: RequestHandler = async ({ request }) => {
+const MAX_REQUEST_JSON_BYTES = 300 * 1024;
+
+export const POST: RequestHandler = async ({ request, getClientAddress }) => {
+	const contentLength = Number.parseInt(request.headers.get('content-length') ?? '', 10);
+	if (Number.isFinite(contentLength) && contentLength > MAX_REQUEST_JSON_BYTES) {
+		return json({ error: 'Request payload too large' }, { status: 413 });
+	}
+	let rawBody = '';
+	try {
+		rawBody = await request.text();
+	} catch {
+		return json({ error: 'Invalid JSON body' }, { status: 400 });
+	}
+	if (Buffer.byteLength(rawBody, 'utf8') > MAX_REQUEST_JSON_BYTES) {
+		return json({ error: 'Request payload too large' }, { status: 413 });
+	}
 	let payload: unknown;
 	try {
-		payload = await request.json();
+		payload = JSON.parse(rawBody);
 	} catch {
 		return json({ error: 'Invalid JSON body' }, { status: 400 });
 	}
@@ -27,6 +45,12 @@ export const POST: RequestHandler = async ({ request }) => {
 	}
 	const targetUrl = typeof body.targetUrl === 'string' ? body.targetUrl : '';
 	if (!targetUrl) return json({ error: 'targetUrl is required' }, { status: 400 });
+	let clientIp = 'unknown';
+	try {
+		clientIp = getClientAddress() || 'unknown';
+	} catch {
+		clientIp = 'unknown';
+	}
 	try {
 		const result = await tryOpenApiRequest(
 			{
@@ -38,15 +62,23 @@ export const POST: RequestHandler = async ({ request }) => {
 						: {},
 				body: typeof body.body === 'string' ? body.body : ''
 			},
-			{ allowedBaseUrls: allowed }
+			{ allowedBaseUrls: allowed, rateLimitKey: `${workspaceSlug}:${clientIp}` }
 		);
 		return json(result, {
 			headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }
 		});
 	} catch (error) {
+		const message = error instanceof Error ? error.message : 'Try-it-out request failed';
+		const limited = /rate limit|concurrency limit/i.test(message);
 		return json(
-			{ error: error instanceof Error ? error.message : 'Try-it-out request failed' },
-			{ status: 400, headers: { 'Cache-Control': 'no-store' } }
+			{ error: message },
+			{
+				status: limited ? 429 : 400,
+				headers: {
+					'Cache-Control': 'no-store',
+					...(limited ? { 'Retry-After': '60' } : {})
+				}
+			}
 		);
 	}
 };

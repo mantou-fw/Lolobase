@@ -13,7 +13,15 @@ import {
 } from '../../domain/docs/docs-manifest.js';
 import { closeTestDatabase, hasTestDatabaseUrl, loadTestEnv, resetTestDatabase } from '../db/test-helpers.js';
 import { insertPage } from '../repositories/page.repo.js';
-import { insertWorkspace } from '../repositories/workspace.repo.js';
+import { insertFolder } from '../repositories/folder.repo.js';
+import {
+	findWorkspaceBySlug,
+	insertWorkspace,
+	updateWorkspaceDocsManifest
+} from '../repositories/workspace.repo.js';
+import { insertRole } from '../repositories/rbac.repo.js';
+import { getPool } from '../db/client.js';
+import { pagePathSchema } from '../../domain/page/page.schema.js';
 import {
 	authenticateMcpBearerToken,
 	createMcpToken
@@ -35,6 +43,7 @@ import {
 import { renderMarkdownDocument, renderPublicMarkdownDocument } from './markdown.service.js';
 import {
 	assertSafeOpenApiTarget,
+	buildOpenApiCodeExamples,
 	isPrivateOrReservedAddress,
 	isUrlAllowedByBase,
 	parseAndRenderOpenApiDocument,
@@ -42,22 +51,38 @@ import {
 	renderOpenApiDocumentHtml,
 	validateOpenApiTryItOutTarget
 } from './openapi.service.js';
-import { tryOpenApiRequest } from './openapi-try.service.js';
+import { sanitizeRenderedHtml } from '../security/sanitizer.js';
+import { getPageDetailByPath } from './page.service.js';
+import {
+	getConfiguredOpenApiAllowedBaseUrls,
+	createPinnedLookup,
+	resetOpenApiTryRateLimits,
+	tryOpenApiRequest
+} from './openapi-try.service.js';
 import {
 	PUBLIC_DOCS_CACHE_CONTROL,
+	PUBLIC_DOCS_HTML_CACHE_CONTROL,
 	buildLlmsFullTxt,
 	buildLlmsTxt,
 	buildSitemapXml,
 	findPublicDocsRedirect,
+	getPublicDocsHomePath,
 	getPublicDocsShell,
 	getPublicPageMarkdown,
 	getPublicPages,
+	getPublicSiteOrigin,
 	loadPublicDocsPage,
 	searchPublicDocs
 } from './public-docs.service.js';
 import { GET as getSitemapXml } from '../../../routes/sitemap.xml/+server.js';
+import { GET as getRobots } from '../../../routes/robots.txt/+server.js';
+import { GET as getLlmsTxt } from '../../../routes/llms.txt/+server.js';
+import { GET as getLlmsFullTxt } from '../../../routes/llms-full.txt/+server.js';
+import { GET as getSkillMd } from '../../../routes/skill.md/+server.js';
+import { POST as postTryOpenApi } from '../../../routes/_api/openapi/try/+server.js';
 import { GET as getRawMarkdown } from '../../../routes/w/[workspace]/[...path].md/+server.js';
 import { load as loadDocsPage } from '../../../routes/w/[workspace]/[...path]/+page.server.js';
+import { load as loadHomeDocsPage } from '../../../routes/w/[workspace]/+page.server.js';
 
 loadTestEnv();
 
@@ -68,6 +93,8 @@ info:
   description: Sample API for docs rendering
 servers:
   - url: https://api.example.com/v1
+security:
+  - bearerAuth: []
 tags:
   - name: Pets
     description: Pet operations
@@ -106,6 +133,10 @@ paths:
         '201':
           description: Updated
 components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
   schemas:
     Pet:
       type: object
@@ -146,11 +177,9 @@ describe('Phase 5 domain: manifest validation + MDX component whitelist + OpenAP
 				sources: { petstore: { content: SAMPLE_YAML } },
 				tryItOut: true,
 				allowedBaseUrls: ['https://api.example.com/v1']
-			},
-			unknownFieldShouldBeStripped: true
+			}
 		});
 		expect(parsed.name).toBe('Docs Site');
-		expect((parsed as Record<string, unknown>).unknownFieldShouldBeStripped).toBeUndefined();
 		expect(parsed.navigation?.groups[0]?.title).toBe('Reference');
 		expect(parsed.navigation?.tabs[0]?.tab).toBe('Guides');
 		expect(parsed.redirects).toEqual([{ from: 'old/guide', to: 'new/guide' }]);
@@ -180,12 +209,48 @@ describe('Phase 5 domain: manifest validation + MDX component whitelist + OpenAP
 			{ navigation: { groups: [{ title: 'Bad', pages: ['https://evil.example'] }] } },
 			{ openapi: { allowedBaseUrls: ['ftp://example.com'] } },
 			{ openapi: { allowedBaseUrls: ['https://user:pass@example.com'] } },
-			{ openapi: { sources: { bad: { title: 'Missing content' } } } }
+			{ openapi: { sources: { bad: { title: 'Missing content' } } } },
+			{ unknownTopLevelField: true },
+			{ branding: { unknownBrandingField: true } },
+			{ redirects: [{ from: 'same/page', to: 'same/page' }] },
+			{ redirects: [{ from: 'loop/a', to: 'loop/b' }, { from: 'loop/b', to: 'loop/a' }] },
+			{ redirects: [{ from: 'dup/page', to: 'x' }, { from: 'dup/page', to: 'y' }] },
+			{
+				navigation: {
+					groups: [
+						{ group: 'Duplicate', pages: ['one'] },
+						{ group: 'Duplicate', pages: ['two'] }
+					]
+				}
+			},
+			{
+				navigation: {
+					groups: [{ group: 'Same Group', pages: ['one', 'one'] }]
+				}
+			},
+			{
+				navigation: {
+					tabs: [
+						{ tab: 'Same Tab', groups: [] },
+						{ tab: 'Same Tab', groups: [] }
+					]
+				}
+			},
+			{
+				versions: [
+					{ id: 'v1', label: 'one' },
+					{ id: 'v1', label: 'duplicate' }
+				]
+			}
 		];
 		for (const invalid of invalidCases) {
 			expect(parseDocsManifest(invalid).success).toBe(false);
 		}
-		expect(normalizeStoredDocsManifest({ branding: { colors: { primary: 'bad' } } })).toEqual({});
+		expect(normalizeStoredDocsManifest({ branding: { colors: { primary: 'bad' } } })).toBeNull();
+		for (const badPath of ['../evil', './evil', '..', 'foo/../../_edit']) {
+			expect(pagePathSchema.safeParse(badPath).success, badPath).toBe(false);
+		}
+		expect(pagePathSchema.safeParse('guides/good-path').success).toBe(true);
 	});
 
 	it('renders whitelisted MDX components + snippets and blocks XSS/injection vectors', () => {
@@ -290,6 +355,80 @@ describe('Phase 5 domain: manifest validation + MDX component whitelist + OpenAP
 		expect(publicRendered.html).not.toContain('/_kanban');
 		expect(publicRendered.html).not.toContain('/_notes');
 		expect(publicRendered.html).not.toContain('/_edit');
+	});
+
+	it('C-1: sanitizer restricts raw embed data attrs, normalizes public internal links, and MarkdownContent has no innerHTML sink', async () => {
+		const validId = '11111111-1111-4111-8111-111111111111';
+		const sanitized = sanitizeRenderedHtml(
+			[
+				`<div class="wiki-excalidraw" data-drawing-id="${validId}" data-kanban-board-id="${validId}" data-note-id="${validId}" data-excalidraw-source="QUJD">ok</div>`,
+				`<div data-drawing-id="&lt;img src=x onerror=alert(1)&gt;" data-kanban-board-id="not-a-uuid" data-note-id="constructor" data-excalidraw-source="&lt;script&gt;alert(1)&lt;/script&gt;" data-diagram-source="bad base64!" data-diagram-url="javascript:alert(1)">bad</div>`
+			].join('')
+		);
+		expect(sanitized).toContain(`data-drawing-id="${validId}"`);
+		expect((sanitized.match(/data-drawing-id=/g) ?? []).length).toBe(1);
+		expect((sanitized.match(/data-kanban-board-id=/g) ?? []).length).toBe(1);
+		expect((sanitized.match(/data-note-id=/g) ?? []).length).toBe(1);
+		expect((sanitized.match(/data-excalidraw-source=/g) ?? []).length).toBe(1);
+		expect(sanitized).not.toContain('onerror=');
+		expect(sanitized).not.toContain('<script');
+		expect(sanitized).not.toContain('javascript:');
+
+		const publicLinks = sanitizeRenderedHtml(
+			[
+				'<a href="/docs/../_edit/x">nested traversal</a>',
+				'<a href="/%5Fedit/x">encoded</a>',
+				'<a href="/_tokens">tokens</a>',
+				'<a href="https://example.com/safe">safe</a>',
+				'<img src="/docs/../_api/backup">',
+				'<img src="/%5Ftokens/x.png" alt="bad">',
+				'<img src="https://example.com/a.png" alt="good">'
+			].join(''),
+			{ publicDocs: true }
+		);
+		expect(publicLinks).not.toContain('/_edit');
+		expect(publicLinks).not.toContain('/_tokens');
+		expect(publicLinks).not.toContain('/_api/backup');
+		expect(publicLinks).not.toContain('/%5F');
+		expect(publicLinks).toContain('href="https://example.com/safe"');
+		expect(publicLinks).toContain('src="https://example.com/a.png"');
+
+		const source = await readFile(path.resolve('src/lib/components/wiki/MarkdownContent.svelte'), 'utf8');
+		expect(source).not.toContain('innerHTML');
+		expect(source).toContain('textContent');
+		expect(source).toContain('replaceChildren');
+		expect(source).toContain('appendSafeSvg');
+		expect(source).toContain("detail.title");
+		expect(source).toContain('Excalidraw drawing');
+		expect(source).toContain('Mermaid render error');
+		expect(source).toContain('hardenSvgElement');
+	});
+
+	it('M-2: rejects prototype snippet names and bounds recursive/expansion snippet DoS', () => {
+		const protoOutput = renderMarkdownDocument(
+			'{{snippet:constructor}} {{snippet:__proto__}} {{snippet:prototype}} <Snippet name="constructor" />',
+			{ snippets: { constructor: 'PROTO_SECRET', prototype: 'PROTO_SECRET_2' } }
+		);
+		expect(protoOutput.html).not.toContain('PROTO_SECRET');
+		expect(protoOutput.html).toContain('Missing snippet');
+
+		const cycle = renderMarkdownDocument('{{snippet:a}}', {
+			snippets: { a: 'A {{snippet:b}}', b: 'B {{snippet:a}}' }
+		});
+		expect(cycle.html).toContain('Snippet cycle');
+
+		const chain: Record<string, string> = {};
+		for (let i = 0; i < 25; i++) {
+			chain[`level-${i}`] = `LEVEL${i} {{snippet:level-${i + 1}}}`;
+		}
+		const deep = renderMarkdownDocument('{{snippet:level-0}}', { snippets: chain });
+		expect(deep.html).toContain('LEVEL0');
+		expect(deep.html).not.toContain('LEVEL20');
+
+		const manyRefs = Array.from({ length: 150 }, () => '{{snippet:base}}').join(' ');
+		const expanded = renderMarkdownDocument(manyRefs, { snippets: { base: 'BASE_CONTENT' } });
+		expect(expanded.html).toContain('Snippet expansion limit reached');
+		expect((expanded.html.match(/BASE_CONTENT/g) ?? []).length).toBeLessThanOrEqual(100);
 	});
 
 	it('parses JSON/YAML OpenAPI 3.x with $ref resolution, circular guards, schemas and code examples', () => {
@@ -469,6 +608,287 @@ describe('Phase 5 domain: manifest validation + MDX component whitelist + OpenAP
 		expect(truncated.truncated).toBe(true);
 		expect(truncated.body.length).toBe(128);
 	});
+
+	it('M-5: derives OpenAPI auth, escapes generated cURL/Python examples, caps large specs and blocks prototype traversal', () => {
+		const authDoc = {
+			openapi: '3.0.3',
+			info: { title: 'Auth API', version: '1.0.0' },
+			security: [{ bearerAuth: [] }],
+			components: {
+				securitySchemes: {
+					bearerAuth: { type: 'http', scheme: 'bearer' },
+					apiKeyAuth: { type: 'apiKey', in: 'header', name: 'X-API-Key' }
+				}
+			},
+			paths: {
+				'/bearer': { get: { responses: { '200': { description: 'ok' } } } },
+				'/key': {
+					post: {
+						security: [{ apiKeyAuth: [] }],
+						responses: { '200': { description: 'ok' } }
+					}
+				},
+				'/none': {
+					delete: {
+						security: [],
+						responses: { '200': { description: 'ok' } }
+					}
+				}
+			}
+		};
+		const authSummary = parseOpenApiDocument(authDoc);
+		expect(authSummary.operations.map((operation) => operation.auth)).toEqual([
+			'bearer',
+			'api-key',
+			'none'
+		]);
+
+		const escapingDoc = {
+			openapi: '3.0.3',
+			info: { title: 'Escaping API', version: '1.0.0' },
+			servers: [{ url: 'https://api.example.com/v1' }],
+			paths: {
+				"/o'reilly": {
+					get: {
+						parameters: [
+							{ name: "X-'Injected", in: 'header', schema: { type: 'string' } },
+							{ name: "q'name", in: 'query', schema: { type: 'string' } }
+						],
+						responses: { '200': { description: 'ok' } }
+					}
+				}
+			}
+		};
+		const escapingSummary = parseOpenApiDocument(escapingDoc);
+		const examples = buildOpenApiCodeExamples(
+			escapingDoc as Record<string, unknown>,
+			escapingSummary.operations[0]!,
+			escapingSummary
+		);
+		expect(examples.curl).toContain("o'\\''reilly");
+		expect(examples.curl).toContain("X-'\\''Injected");
+		expect(examples.python).toContain("https://api.example.com/v1/o'reilly?q'name=sample");
+		expect(examples.python).toContain('"X-\'Injected": "sample"');
+		expect(examples.javascript).toContain("o'reilly");
+
+		const manyPaths: Record<string, unknown> = {};
+		for (let i = 0; i < 201; i++) {
+			manyPaths[`/path-${i}`] = { get: { responses: { '200': { description: 'ok' } } } };
+		}
+		expect(() =>
+			parseOpenApiDocument({
+				openapi: '3.0.3',
+				info: { title: 'Too many', version: '1.0.0' },
+				paths: manyPaths
+			})
+		).toThrow(/maximum operation count/);
+
+		const manyProps: Record<string, unknown> = {};
+		for (let i = 0; i < 101; i++) manyProps[`prop${i}`] = { type: 'string' };
+		expect(() =>
+			parseOpenApiDocument({
+				openapi: '3.0.3',
+				info: { title: 'Too many props', version: '1.0.0' },
+				paths: {
+					'/x': {
+						get: {
+							responses: {
+								'200': {
+									description: 'ok',
+									content: {
+										'application/json': {
+											schema: { type: 'object', properties: manyProps }
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			})
+		).toThrow(/maximum property count/);
+		expect(() => parseOpenApiDocument('x'.repeat(1_000_001))).toThrow(/size limit/);
+		const protoSummary = parseOpenApiDocument({
+			openapi: '3.0.3',
+			info: { title: 'Proto', version: '1.0.0' },
+			paths: {
+				'/x': {
+					get: {
+						responses: {
+							'200': {
+								description: 'ok',
+								content: {
+									'application/json': {
+										schema: { $ref: '#/__proto__/polluted' }
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		});
+		expect(JSON.stringify(protoSummary)).not.toContain('[object');
+		expect(JSON.stringify(protoSummary)).toContain('Unresolved reference');
+	});
+
+	it('H-1: blocks IPv4-mapped/compatible/NAT64/6to4/Teredo SSRF targets, pins DNS, trusts only env allowlist and rate limits', async () => {
+		for (const blocked of [
+			'::ffff:127.0.0.1',
+			'::ffff:169.254.169.254',
+			'::ffff:7f00:1',
+			'::ffff:a9fe:a9fe',
+			'[::ffff:7f00:1]',
+			'::127.0.0.1',
+			'64:ff9b::7f00:1',
+			'64:ff9b::a9fe:a9fe',
+			'2002:7f00:1::',
+			'2001:0:4136:e378:8000:63bf:80ff:ffff',
+			'fc00::1',
+			'fd12:3456::1',
+			'fe80::1',
+			'ff02::1',
+			'100::1',
+			'2001:db8::1'
+		]) {
+			expect(isPrivateOrReservedAddress(blocked), blocked).toBe(true);
+		}
+		expect(isPrivateOrReservedAddress('2606:4700:4700::1111')).toBe(false);
+		expect(isPrivateOrReservedAddress('::ffff:8.8.8.8')).toBe(false);
+		expect(
+			validateOpenApiTryItOutTarget('http://[::ffff:127.0.0.1]/latest/meta-data', [
+				'http://[::ffff:127.0.0.1]'
+			]).ok
+		).toBe(false);
+		expect(
+			validateOpenApiTryItOutTarget('http://[::ffff:a9fe:a9fe]/latest/meta-data', [
+				'http://[::ffff:a9fe:a9fe]'
+			]).ok
+		).toBe(false);
+
+		let resolveCalls = 0;
+		const pinned = await assertSafeOpenApiTarget(
+			'https://rebind.example/v1/pets',
+			['https://rebind.example'],
+			async () => {
+				resolveCalls += 1;
+				return ['93.184.216.34'];
+			}
+		);
+		expect(resolveCalls).toBe(1);
+		expect(pinned.ok).toBe(true);
+		if (pinned.ok) expect(pinned.addresses).toEqual(['93.184.216.34']);
+		const pinnedLookup = createPinnedLookup(['93.184.216.34']);
+		const lookupResult = await new Promise<{ address: unknown; error: unknown }>((resolve) => {
+			pinnedLookup('rebind.example', {}, (error, address) => resolve({ error, address }));
+		});
+		expect(lookupResult.error).toBeNull();
+		expect(lookupResult.address).toBe('93.184.216.34');
+
+		const timingOut = await assertSafeOpenApiTarget(
+			'https://slow.example/v1/pets',
+			['https://slow.example'],
+			() => new Promise<string[]>(() => {}),
+			20
+		);
+		expect(timingOut.ok).toBe(false);
+		if (!timingOut.ok) expect(timingOut.reason).toMatch(/timed out/i);
+
+		const previousOperatorAllowlist = process.env.OPENAPI_ALLOWED_BASE_URLS;
+		try {
+			delete process.env.OPENAPI_ALLOWED_BASE_URLS;
+			expect(getConfiguredOpenApiAllowedBaseUrls(['https://api.example.com/v1'])).toEqual([]);
+			process.env.OPENAPI_ALLOWED_BASE_URLS = 'https://api.example.com/v1,https://other.example';
+			expect(
+				getConfiguredOpenApiAllowedBaseUrls([
+					'https://evil.example',
+					'https://api.example.com/v1/pets',
+					'https://api.example.com'
+				])
+			).toEqual(['https://api.example.com/v1/pets']);
+		} finally {
+			if (previousOperatorAllowlist === undefined) delete process.env.OPENAPI_ALLOWED_BASE_URLS;
+			else process.env.OPENAPI_ALLOWED_BASE_URLS = previousOperatorAllowlist;
+		}
+
+		resetOpenApiTryRateLimits();
+		const okFetch = (async () =>
+			new Response('ok', { status: 200 })) as unknown as typeof fetch;
+		for (let index = 0; index < 20; index++) {
+			await tryOpenApiRequest(
+				{ targetUrl: 'https://api.example.com/v1/pets' },
+				{
+					allowedBaseUrls: ['https://api.example.com/v1'],
+					resolveHost: async () => ['93.184.216.34'],
+					fetchImpl: okFetch,
+					rateLimitKey: 'rate-limit-test'
+				}
+			);
+		}
+		await expect(
+			tryOpenApiRequest(
+				{ targetUrl: 'https://api.example.com/v1/pets' },
+				{
+					allowedBaseUrls: ['https://api.example.com/v1'],
+					resolveHost: async () => ['93.184.216.34'],
+					fetchImpl: okFetch,
+					rateLimitKey: 'rate-limit-test'
+				}
+			)
+		).rejects.toThrow(/rate limit/i);
+		resetOpenApiTryRateLimits();
+
+		const slowFetch = (async () =>
+			new Promise<Response>((resolve) => {
+				setTimeout(() => resolve(new Response('ok', { status: 200 })), 25);
+			})) as unknown as typeof fetch;
+		const first = tryOpenApiRequest(
+			{ targetUrl: 'https://api.example.com/v1/pets' },
+			{
+				allowedBaseUrls: ['https://api.example.com/v1'],
+				resolveHost: async () => ['93.184.216.34'],
+				fetchImpl: slowFetch,
+				rateLimitKey: 'concurrency-test'
+			}
+		);
+		const second = tryOpenApiRequest(
+			{ targetUrl: 'https://api.example.com/v1/pets' },
+			{
+				allowedBaseUrls: ['https://api.example.com/v1'],
+				resolveHost: async () => ['93.184.216.34'],
+				fetchImpl: slowFetch,
+				rateLimitKey: 'concurrency-test'
+			}
+		);
+		await expect(
+			tryOpenApiRequest(
+				{ targetUrl: 'https://api.example.com/v1/pets' },
+				{
+					allowedBaseUrls: ['https://api.example.com/v1'],
+					resolveHost: async () => ['93.184.216.34'],
+					fetchImpl: slowFetch,
+					rateLimitKey: 'concurrency-test'
+				}
+			)
+		).rejects.toThrow(/concurrency limit/i);
+		await Promise.all([first, second]);
+		resetOpenApiTryRateLimits();
+
+		await expect(
+			tryOpenApiRequest(
+				{
+					targetUrl: 'https://api.example.com/v1/pets',
+					method: 'POST',
+					body: 'x'.repeat(300 * 1024)
+				},
+				{
+					allowedBaseUrls: ['https://api.example.com/v1'],
+					resolveHost: async () => ['93.184.216.34'],
+					fetchImpl: okFetch
+				}
+			)
+		).rejects.toThrow(/too large/i);
+	});
 });
 
 describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (PostgreSQL)', () => {
@@ -487,7 +907,24 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 			isDefault: false,
 			now: new Date().toISOString()
 		});
+		await insertWorkspace({
+			slug: 'docs-empty',
+			name: 'Empty Docs Workspace',
+			description: 'No public pages here',
+			icon: '',
+			homePath: 'home',
+			showDraftsInSidebar: true,
+			isDefault: false,
+			now: new Date().toISOString()
+		});
 		const now = new Date().toISOString();
+		await insertFolder({
+			workspaceId: 'default',
+			path: 'secret',
+			label: 'Secret Folder',
+			icon: 'secret-icon',
+			now
+		});
 		await insertPage({
 			workspaceId: 'default',
 			path: 'docs/public-guide',
@@ -608,6 +1045,32 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 			visibility: 'public'
 		});
 		await insertPage({
+			workspaceId: 'default',
+			path: 'docs/old-guide',
+			title: 'Old Guide',
+			description: 'Legacy public page that redirects',
+			icon: '',
+			content: 'OLD_GUIDE_CONTENT',
+			tags: [],
+			publishState: 'published',
+			outboundTargets: [],
+			now,
+			visibility: 'public'
+		});
+		await insertPage({
+			workspaceId: 'default',
+			path: 'secret/hidden',
+			title: 'Secret Hidden',
+			description: 'RBAC denied page',
+			icon: '',
+			content: 'SECRET_HIDDEN_CONTENT',
+			tags: [],
+			publishState: 'published',
+			outboundTargets: [],
+			now,
+			visibility: 'workspace'
+		});
+		await insertPage({
 			workspaceId: otherWorkspace,
 			path: 'docs/public-other',
 			title: 'Other Workspace Public',
@@ -648,10 +1111,21 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 				{ id: 'v1', label: 'v1', default: true },
 				{ id: 'v2', label: 'v2' }
 			],
-			redirects: { 'docs/old-guide': 'docs/public-guide' },
+			redirects: {
+				'docs/old-guide': 'docs/public-guide',
+				'docs/private-only': 'docs/public-guide',
+				'docs/excluded': 'docs/public-guide',
+				'docs/missing-old': 'docs/public-guide'
+			},
 			exclude: ['docs/excluded', 'internal/*'],
 			openapi: {
-				sources: { petstore: { content: SAMPLE_YAML } },
+				sources: {
+					petstore: { content: SAMPLE_YAML },
+					'private-spec': {
+						content:
+							'openapi: 3.0.3\ninfo:\n  title: Private Spec\n  version: 1.0.0\npaths:\n  /private-secret:\n    get:\n      responses:\n        "200":\n          description: hidden\n'
+					}
+				},
 				tryItOut: true,
 				allowedBaseUrls: ['https://api.example.com/v1']
 			}
@@ -689,11 +1163,17 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 	});
 
 	it('applies manifest navigation, versions, redirects, excludes, theming, snippets, OpenAPI, and SEO', async () => {
-		const shell = await getPublicDocsShell('default', 'https://docs.example');
+		const shell = await getPublicDocsShell('default');
 		expect(shell).not.toBeNull();
 		expect(shell!.branding.name).toBe('Acme Docs');
 		expect(shell!.branding.colors.primary).toBe('#0ea5e9');
 		expect(shell!.branding.logo).toBe('/logo.svg');
+		expect('manifest' in shell!).toBe(false);
+		expect(JSON.stringify(shell)).not.toContain('allowedBaseUrls');
+		expect(JSON.stringify(shell)).not.toContain('docs/excluded');
+		expect(JSON.stringify(shell)).not.toContain('redirects');
+		expect(JSON.stringify(shell)).not.toContain('private-spec');
+		expect(JSON.stringify(shell)).not.toContain('Other Docs Workspace');
 		expect(shell!.tabs[0]?.title).toBe('Guides');
 		expect(shell!.groups.map((group) => group.title)).toContain('Getting Started');
 		expect(shell!.groups.find((group) => group.title === 'Getting Started')?.pages[0]?.path).toBe(
@@ -709,6 +1189,15 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 		expect(allNavPaths).not.toContain('docs/draft-only');
 		expect(shell!.versions.map((version) => version.label)).toEqual(['v1', 'v2']);
 		expect(await getPublicDocsShell('no-such-workspace')).toBeNull();
+		expect(await getPublicDocsShell('docs-empty')).toBeNull();
+		expect(await getPublicDocsHomePath('docs-empty')).toBeNull();
+		expect(await getPublicDocsHomePath('default')).toBe('home');
+		expect(
+			'workspaceName' in shell! || 'description' in shell! || 'homePath' in shell!
+		).toBe(false);
+		const workspaceSummary = await findWorkspaceBySlug('default');
+		expect(workspaceSummary).not.toBeNull();
+		expect('docsManifest' in workspaceSummary!).toBe(false);
 
 		const publicPages = await getPublicPages('default');
 		const paths = publicPages.map((page) => page.path);
@@ -722,6 +1211,9 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 		expect(await getPublicPageMarkdown('docs/excluded', 'default')).toBeNull();
 		expect(await findPublicDocsRedirect('docs/old-guide', 'default')).toBe('docs/public-guide');
 		expect(await findPublicDocsRedirect('docs/public-guide', 'default')).toBeNull();
+		expect(await findPublicDocsRedirect('docs/private-only', 'default')).toBeNull();
+		expect(await findPublicDocsRedirect('docs/excluded', 'default')).toBeNull();
+		expect(await findPublicDocsRedirect('docs/missing-old', 'default')).toBeNull();
 
 		const pageResult = await loadPublicDocsPage('default', 'docs/public-guide', {
 			origin: 'https://docs.example'
@@ -742,11 +1234,19 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 		expect(page.meta.title).toContain('Public Guide');
 		expect(page.meta.description).toContain('Guide for agents');
 		expect(page.meta.canonicalUrl).not.toContain('PRIVATE');
+		expect(JSON.stringify(page)).not.toContain('allowedBaseUrls');
+		expect(JSON.stringify(page)).not.toContain('tryItOut');
+		expect(JSON.stringify(page)).not.toContain('redirects');
+		expect(JSON.stringify(page)).not.toContain('"manifest"');
+		expect('manifest' in page.shell).toBe(false);
 
 		const snippetPage = await loadPublicDocsPage('default', 'docs/snippet-page');
 		expect(snippetPage?.page?.html).toContain('SNIPPET_INSTALL');
 		expect(snippetPage?.page?.html).toContain('<strong>content</strong>');
 		expect(snippetPage?.page?.html).toContain('Missing snippet');
+		const regularPage = await getPageDetailByPath('docs/snippet-page', 'default');
+		expect(regularPage?.renderedHtml).toContain('SNIPPET_INSTALL');
+		expect(regularPage?.renderedHtml).toContain('<strong>content</strong>');
 
 		const versioned = await loadPublicDocsPage('default', 'docs/public-guide', { version: 'v2' });
 		expect(versioned?.page?.currentVersionId).toBe('v2');
@@ -762,7 +1262,8 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 			'docs/private-only',
 			'docs/workspace-only',
 			'docs/draft-only',
-			'docs/missing'
+			'docs/missing',
+			'docs/missing-old'
 		]) {
 			expect(await loadPublicDocsPage('default', blockedPath)).toBeNull();
 		}
@@ -778,27 +1279,57 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 		expect(apiPage?.page?.openapi?.html).toContain('JavaScript');
 		expect(apiPage?.page?.openapi?.html).toContain('Python');
 		expect(apiPage?.page?.openapi?.html).toContain('Pet name');
+		expect(apiPage?.page?.openapi).not.toHaveProperty('summary');
 
 		// Route loader applies cache headers and redirects / returns page data.
 		const headers: Record<string, string> = {};
 		const loaded = await loadDocsPage({
 			params: { workspace: 'default', path: 'docs/public-guide' },
 			url: new URL('https://docs.example/w/default/docs/public-guide'),
+			locals: { user: null },
 			setHeaders: (value: Record<string, string>) => Object.assign(headers, value)
 		} as never);
-		expect((loaded as { pageData?: { title?: string } }).pageData?.title).toBe('Public Guide');
+		expect((loaded as { pageData?: { title?: string } }).pageData?.title).toBe(
+			'Public Guide'
+		);
+		expect(headers['Cache-Control']).toBe(PUBLIC_DOCS_HTML_CACHE_CONTROL);
 		expect(headers['Cache-Control']).toMatch(/public/);
+
+		const authHeaders: Record<string, string> = {};
+		const authLoaded = await loadDocsPage({
+			params: { workspace: 'default', path: 'docs/public-guide' },
+			url: new URL('https://docs.example/w/default/docs/public-guide'),
+			locals: { user: { id: 'user-1', name: 'Alice Admin', email: 'alice@example.com', role: 'admin' } },
+			setHeaders: (value: Record<string, string>) => Object.assign(authHeaders, value)
+		} as never);
+		expect(authHeaders['Cache-Control']).toBe('private, no-store');
+		expect(authHeaders['Vary']).toBe('Cookie');
+		expect(JSON.stringify(authLoaded)).not.toContain('alice@example.com');
+		expect(JSON.stringify(authLoaded)).not.toContain('Alice Admin');
+
+		const redirectHeaders: Record<string, string> = {};
 		await expect(
 			loadDocsPage({
 				params: { workspace: 'default', path: 'docs/old-guide' },
 				url: new URL('https://docs.example/w/default/docs/old-guide'),
-				setHeaders: () => undefined
+				locals: { user: null },
+				setHeaders: (value: Record<string, string>) => Object.assign(redirectHeaders, value)
 			} as never)
 		).rejects.toMatchObject({ status: 308, location: '/w/default/docs/public-guide' });
+		expect(redirectHeaders['Cache-Control']).toBe('no-store');
 		await expect(
 			loadDocsPage({
 				params: { workspace: 'default', path: 'docs/private-only' },
 				url: new URL('https://docs.example/w/default/docs/private-only'),
+				locals: { user: null },
+				setHeaders: () => undefined
+			} as never)
+		).rejects.toMatchObject({ status: 404 });
+		await expect(
+			loadDocsPage({
+				params: { workspace: 'default', path: 'docs/excluded' },
+				url: new URL('https://docs.example/w/default/docs/excluded'),
+				locals: { user: null },
 				setHeaders: () => undefined
 			} as never)
 		).rejects.toMatchObject({ status: 404 });
@@ -849,10 +1380,25 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 			else process.env.PUBLIC_SITE_URL = previousSiteUrl;
 		}
 
-		const robots = await readFile(path.resolve('static/robots.txt'), 'utf8');
-		expect(robots).toContain('Sitemap: /sitemap.xml');
-		for (const blocked of ['/_edit', '/_reviews', '/_kanban', '/_notes', '/_rbac', '/_tokens', '/_api', '/_mcp']) {
-			expect(robots).toContain(`Disallow: ${blocked}`);
+		const previousRobotsUrl = process.env.PUBLIC_SITE_URL;
+		process.env.PUBLIC_SITE_URL = 'https://docs.example';
+		try {
+			const robotsResponse = await (getRobots as unknown as (event: { url: URL }) => Promise<Response>)({
+				url: new URL('https://evil-host.example/robots.txt')
+			});
+			expect(robotsResponse.status).toBe(200);
+			const robots = await robotsResponse.text();
+			expect(robots).toContain('Sitemap: https://docs.example/sitemap.xml');
+			expect(robots).not.toMatch(/^Disallow: \/_api$/m);
+			expect(robots).toContain('Allow: /_api/assets/');
+			expect(robots).toContain('Allow: /_api/diagrams/');
+			for (const blocked of ['/_edit', '/_reviews', '/_kanban', '/_notes', '/_rbac', '/_tokens', '/_mcp', '/_api/backup']) {
+				expect(robots).toContain(`Disallow: ${blocked}`);
+			}
+			expect(robots).not.toContain('evil-host.example');
+		} finally {
+			if (previousRobotsUrl === undefined) delete process.env.PUBLIC_SITE_URL;
+			else process.env.PUBLIC_SITE_URL = previousRobotsUrl;
 		}
 
 		const rawHandler = getRawMarkdown as unknown as (event: {
@@ -868,7 +1414,8 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 			'docs/private-only',
 			'docs/workspace-only',
 			'docs/draft-only',
-			'docs/missing'
+			'docs/missing',
+			'docs/missing-old'
 		]) {
 			const response = await rawHandler({ params: { workspace: 'default', path: blocked } });
 			expect(response.status).toBe(404);
@@ -931,11 +1478,237 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 		});
 		const endpoints = JSON.parse(
 			(response?.result as { content: { text: string }[] }).content[0].text
-		) as Array<{ method: string; path: string }>;
+		) as Array<{ method: string; path: string; auth: string }>;
 		expect(endpoints.some((endpoint) => endpoint.path === '/sitemap.xml')).toBe(true);
 		expect(endpoints.some((endpoint) => endpoint.method === 'GET' && endpoint.path === '/pets/{petId}')).toBe(true);
 		expect(endpoints.some((endpoint) => endpoint.method === 'POST' && endpoint.path === '/pets/{petId}')).toBe(true);
+		const petEndpoint = endpoints.find(
+			(endpoint) => endpoint.method === 'GET' && endpoint.path === '/pets/{petId}'
+		);
+		expect(petEndpoint?.auth).toBe('bearer');
+		expect(endpoints.some((endpoint) => endpoint.path === '/private-secret')).toBe(false);
 		expect(await getPublicWorkspaceDocsManifest('default')).not.toBeNull();
 		expect(await getPublicWorkspaceDocsManifest('missing-ws')).toBeNull();
+
+		const restrictedRole = await insertRole({
+			slug: 'docs-secret-denied',
+			name: 'Docs Secret Denied',
+			description: 'Denied secret subtree',
+			permissions: ['pages:read', 'mcp:use'],
+			pageRules: [
+				{
+					match: 'subtree',
+					path: 'secret',
+					effect: 'deny',
+					permissions: ['pages:read']
+				}
+			],
+			isSystem: false,
+			workspaceSlug: 'default',
+			now: new Date().toISOString()
+		});
+		const restrictedUser = await signupNativeUser({
+			email: 'phase5-restricted@local.kb',
+			name: 'Phase 5 Restricted',
+			password: 'password123',
+			role: 'viewer',
+			avatarColor: '#10b981'
+		});
+		await getPool().query(
+			`UPDATE workspace_members SET role_id = $1
+			 WHERE user_id = $2 AND workspace_id = (SELECT id FROM workspaces WHERE slug = 'default')`,
+			[restrictedRole.id, restrictedUser.user.id]
+		);
+		const restrictedToken = await createMcpToken(
+			{
+				name: 'Phase 5 Restricted MCP',
+				workspaceId: 'default',
+				scopes: ['mcp:read', 'pages:read'],
+				expirationPreset: '1h',
+				customExpiresAt: ''
+			},
+			{ id: restrictedUser.user.id, name: restrictedUser.user.name, role: 'viewer' }
+		);
+		const restrictedAuth = await authenticateMcpBearerToken(
+			`Bearer ${restrictedToken.plaintextToken}`
+		);
+		expect(restrictedAuth.ok).toBe(true);
+		if (!restrictedAuth.ok) return;
+		const treeResponse = await handleMcpRpcMessage(restrictedAuth.context, {
+			jsonrpc: '2.0',
+			id: 2,
+			method: 'tools/call',
+			params: { name: 'list_nav_tree', arguments: {} }
+		});
+		const treeText = (treeResponse?.result as { content: { text: string }[] }).content[0].text;
+		expect(treeText).not.toContain('Secret Folder');
+		expect(treeText).not.toContain('secret-icon');
+		expect(treeText).not.toContain('"path":"secret');
+		expect(treeText).toContain('docs/public-guide');
+
+		const readOnlyMcpToken = await createMcpToken(
+			{
+				name: 'MCP read only without pages',
+				workspaceId: 'default',
+				scopes: ['mcp:read'],
+				expirationPreset: '1h',
+				customExpiresAt: ''
+			},
+			{ id: user.user.id, name: user.user.name, role: 'admin' }
+		);
+		const readOnlyAuth = await authenticateMcpBearerToken(
+			`Bearer ${readOnlyMcpToken.plaintextToken}`
+		);
+		expect(readOnlyAuth.ok).toBe(true);
+		if (readOnlyAuth.ok) {
+			const list = await handleMcpRpcMessage(readOnlyAuth.context, {
+				jsonrpc: '2.0',
+				id: 3,
+				method: 'tools/list'
+			});
+			const names = ((list?.result as { tools: { name: string }[] })?.tools ?? []).map(
+				(tool) => tool.name
+			);
+			expect(names).not.toContain('list_api_endpoints');
+		}
+	});
+
+	it('H-2/M-1: fails closed on invalid stored manifest and never serializes raw manifest/workspace metadata', async () => {
+		expect(await getPublicDocsShell('docs-empty')).toBeNull();
+		await expect(
+			loadHomeDocsPage({
+				params: { workspace: 'docs-empty' },
+				url: new URL('https://docs.example/w/docs-empty'),
+				locals: { user: null },
+				setHeaders: () => undefined
+			} as never)
+		).rejects.toMatchObject({ status: 404 });
+
+		await updateWorkspaceDocsManifest('default', {
+			branding: { colors: { primary: 'not-a-color' } }
+		});
+		expect(await getPublicDocsShell('default')).toBeNull();
+		expect(await getPublicPages('default')).toEqual([]);
+		expect(await getPublicPageMarkdown('docs/public-guide', 'default')).toBeNull();
+		expect(await loadPublicDocsPage('default', 'docs/public-guide')).toBeNull();
+		expect(await findPublicDocsRedirect('docs/old-guide', 'default')).toBeNull();
+		expect(await buildLlmsTxt('default', 'https://docs.example')).not.toContain('Public Guide');
+		expect(await buildLlmsFullTxt('default', 'https://docs.example')).not.toContain(
+			'PUBLIC_GUIDE_CONTENT'
+		);
+		expect(await buildSitemapXml('https://docs.example')).not.toContain('/w/default/');
+		await updateWorkspaceDocsManifest(
+			'default',
+			importedManifest as unknown as Record<string, unknown>
+		);
+		expect(await getPublicDocsShell('default')).not.toBeNull();
+	});
+
+	it('M-4: prefers configured PUBLIC_SITE_URL over spoofed Host/request origin in callers and metadata', async () => {
+		const previous = process.env.PUBLIC_SITE_URL;
+		process.env.PUBLIC_SITE_URL = 'https://docs.example';
+		try {
+			const evil = 'https://evil-host.example';
+			expect(getPublicSiteOrigin(evil)).toBe('https://docs.example');
+			const llmsResponse = await (getLlmsTxt as unknown as (event: { url: URL }) => Promise<Response>)({
+				url: new URL(`${evil}/llms.txt`)
+			});
+			const llmsBody = await llmsResponse.text();
+			expect(llmsBody).toContain('https://docs.example/w/default/docs/public-guide.md');
+			expect(llmsBody).not.toContain('evil-host.example');
+			const fullResponse = await (getLlmsFullTxt as unknown as (event: { url: URL }) => Promise<Response>)({
+				url: new URL(`${evil}/llms-full.txt?workspace=default`)
+			});
+			expect(await fullResponse.text()).not.toContain('evil-host.example');
+			const skillResponse = await (getSkillMd as unknown as (event: { url: URL }) => Promise<Response>)({
+				url: new URL(`${evil}/skill.md`)
+			});
+			const skillBody = await skillResponse.text();
+			expect(skillBody).toContain('https://docs.example/llms.txt');
+			expect(skillBody).not.toContain('evil-host.example');
+			const sitemapResponse = await (getSitemapXml as unknown as (event: { url: URL }) => Promise<Response>)({
+				url: new URL(`${evil}/sitemap.xml`)
+			});
+			const sitemapBody = await sitemapResponse.text();
+			expect(sitemapBody).toContain('https://docs.example/w/default/docs/public-guide');
+			expect(sitemapBody).not.toContain('evil-host.example');
+			const page = await loadPublicDocsPage('default', 'docs/public-guide', {
+				origin: evil
+			});
+			expect(page?.page?.meta.canonicalUrl).toBe(
+				'https://docs.example/w/default/docs/public-guide'
+			);
+			expect(page?.page?.meta.ogUrl).toBe('https://docs.example/w/default/docs/public-guide');
+		} finally {
+			if (previous === undefined) delete process.env.PUBLIC_SITE_URL;
+			else process.env.PUBLIC_SITE_URL = previous;
+		}
+	});
+
+	it('H-1 endpoint: env-only allowlist, payload size limit, and per-workspace/IP rate limit', async () => {
+		const previousAllowlist = process.env.OPENAPI_ALLOWED_BASE_URLS;
+		resetOpenApiTryRateLimits();
+		try {
+			delete process.env.OPENAPI_ALLOWED_BASE_URLS;
+			const handler = postTryOpenApi as unknown as (event: {
+				request: Request;
+				getClientAddress: () => string;
+			}) => Promise<Response>;
+			const blocked = await handler({
+				request: new Request('https://docs.example/_api/openapi/try', {
+					method: 'POST',
+					headers: { 'content-type': 'application/json' },
+					body: JSON.stringify({
+						workspace: 'default',
+						targetUrl: 'https://api.example.com/v1/pets'
+					})
+				}),
+				getClientAddress: () => '9.9.9.1'
+			});
+			expect(blocked.status).toBe(403);
+
+			process.env.OPENAPI_ALLOWED_BASE_URLS = 'https://api.example.com/v1';
+			const oversized = await handler({
+				request: new Request('https://docs.example/_api/openapi/try', {
+					method: 'POST',
+					headers: { 'content-type': 'application/json' },
+					body: JSON.stringify({ padding: 'x'.repeat(310 * 1024) })
+				}),
+				getClientAddress: () => '9.9.9.2'
+			});
+			expect(oversized.status).toBe(413);
+
+			for (let index = 0; index < 20; index++) {
+				const response = await handler({
+					request: new Request('https://docs.example/_api/openapi/try', {
+						method: 'POST',
+						headers: { 'content-type': 'application/json' },
+						body: JSON.stringify({
+							workspace: 'default',
+							targetUrl: 'https://evil.example/v1/pets'
+						})
+					}),
+					getClientAddress: () => '9.9.9.3'
+				});
+				expect(response.status).toBe(400);
+			}
+			const limited = await handler({
+				request: new Request('https://docs.example/_api/openapi/try', {
+					method: 'POST',
+					headers: { 'content-type': 'application/json' },
+					body: JSON.stringify({
+						workspace: 'default',
+						targetUrl: 'https://evil.example/v1/pets'
+					})
+				}),
+				getClientAddress: () => '9.9.9.3'
+			});
+			expect(limited.status).toBe(429);
+			expect(limited.headers.get('retry-after')).toBe('60');
+		} finally {
+			resetOpenApiTryRateLimits();
+			if (previousAllowlist === undefined) delete process.env.OPENAPI_ALLOWED_BASE_URLS;
+			else process.env.OPENAPI_ALLOWED_BASE_URLS = previousAllowlist;
+		}
 	});
 });

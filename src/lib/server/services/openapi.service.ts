@@ -36,6 +36,8 @@ export interface OpenApiOperation {
 	description: string;
 	tags: string[];
 	deprecated: boolean;
+	/** Derived from OpenAPI security requirements (none/bearer/basic/api-key/oauth2/security). */
+	auth: string;
 	parameters: OpenApiParameter[];
 	requestBody?: { required: boolean; contentType: string; schema: OpenApiSchemaNode };
 	responses: OpenApiResponse[];
@@ -54,6 +56,16 @@ export interface OpenApiDocumentSummary {
 }
 
 type JsonObject = Record<string, unknown>;
+
+const MAX_OPENAPI_BYTES = 1_000_000;
+const MAX_OPERATIONS = 200;
+const MAX_PARAMETERS = 100;
+const MAX_RESPONSES = 50;
+const MAX_SCHEMA_PROPERTIES = 100;
+const MAX_SCHEMAS = 200;
+const MAX_TAGS = 100;
+const MAX_SERVERS = 20;
+const MAX_REF_DEPTH = 12;
 
 function isObject(value: unknown): value is JsonObject {
 	return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -84,6 +96,7 @@ function resolveJsonPointer(doc: JsonObject, ref: string): unknown {
 	let current: unknown = doc;
 	for (const segment of segments) {
 		if (!isObject(current) && !Array.isArray(current)) return undefined;
+		if (!Object.hasOwn(current, segment)) return undefined;
 		current = (current as Record<string, unknown>)[segment];
 	}
 	return current;
@@ -93,7 +106,7 @@ function resolveObject(doc: JsonObject, value: unknown, seen = new Set<string>()
 	if (!isObject(value)) return {};
 	const ref = typeof value.$ref === 'string' ? value.$ref : '';
 	if (ref) {
-		if (seen.has(ref)) return {};
+		if (seen.has(ref) || seen.size >= MAX_REF_DEPTH) return {};
 		const target = resolveJsonPointer(doc, ref);
 		if (!isObject(target)) return {};
 		const nextSeen = new Set(seen);
@@ -108,6 +121,9 @@ function parseOpenApiInput(input: string | JsonObject): JsonObject {
 	if (typeof input === 'string') {
 		const trimmed = input.trim();
 		if (!trimmed) throw new Error('OpenAPI document is empty');
+		if (Buffer.byteLength(trimmed, 'utf8') > MAX_OPENAPI_BYTES) {
+			throw new Error('OpenAPI document exceeds the 1MB size limit');
+		}
 		try {
 			parsed = JSON.parse(trimmed);
 		} catch {
@@ -118,6 +134,16 @@ function parseOpenApiInput(input: string | JsonObject): JsonObject {
 					`Invalid OpenAPI JSON/YAML: ${error instanceof Error ? error.message : 'parse failed'}`
 				);
 			}
+		}
+	} else {
+		let serialized = '';
+		try {
+			serialized = JSON.stringify(input);
+		} catch {
+			throw new Error('OpenAPI document must be JSON-serializable');
+		}
+		if (Buffer.byteLength(serialized, 'utf8') > MAX_OPENAPI_BYTES) {
+			throw new Error('OpenAPI document exceeds the 1MB size limit');
 		}
 	}
 	if (!isObject(parsed)) throw new Error('OpenAPI document must be a JSON/YAML object');
@@ -150,7 +176,7 @@ export function buildOpenApiSchemaNode(
 
 	const ref = typeof raw.$ref === 'string' ? raw.$ref : '';
 	if (ref) {
-		if (refStack.includes(ref) || refStack.length > 12) {
+		if (refStack.includes(ref) || refStack.length >= MAX_REF_DEPTH) {
 			return { type: 'object', circular: true, description: `Recursive reference ${ref}` };
 		}
 		const target = resolveJsonPointer(doc, ref);
@@ -170,16 +196,20 @@ export function buildOpenApiSchemaNode(
 	};
 	if (typeof raw.format === 'string') node.format = raw.format;
 	if (typeof raw.description === 'string') node.description = raw.description;
-	if (Array.isArray(raw.enum)) node.enum = raw.enum;
+	if (Array.isArray(raw.enum)) node.enum = raw.enum.slice(0, MAX_SCHEMA_PROPERTIES);
 	if (raw.nullable === true) node.nullable = true;
 
 	if (isObject(raw.properties)) {
+		const entries = Object.entries(raw.properties);
+		if (entries.length > MAX_SCHEMA_PROPERTIES) {
+			throw new Error(`OpenAPI schema exceeds maximum property count (${MAX_SCHEMA_PROPERTIES})`);
+		}
 		const required = new Set(
 			Array.isArray(raw.required)
 				? raw.required.filter((item): item is string => typeof item === 'string')
 				: []
 		);
-		node.properties = Object.entries(raw.properties).map(([name, propertySchema]) => ({
+		node.properties = entries.map(([name, propertySchema]) => ({
 			name,
 			required: required.has(name),
 			schema: buildOpenApiSchemaNode(doc, propertySchema, {
@@ -192,10 +222,14 @@ export function buildOpenApiSchemaNode(
 		node.items = buildOpenApiSchemaNode(doc, raw.items, { depth: depth + 1, refStack });
 	}
 	if (Array.isArray(raw.allOf)) {
+		if (raw.allOf.length > 20) throw new Error('OpenAPI allOf schema exceeds maximum branch count');
 		const merged: Array<{ name: string; required: boolean; schema: OpenApiSchemaNode }> = [];
 		for (const item of raw.allOf) {
 			const part = buildOpenApiSchemaNode(doc, item, { depth: depth + 1, refStack });
 			if (part.properties) merged.push(...part.properties);
+		}
+		if (merged.length > MAX_SCHEMA_PROPERTIES) {
+			throw new Error(`OpenAPI schema exceeds maximum property count (${MAX_SCHEMA_PROPERTIES})`);
 		}
 		if (merged.length > 0) {
 			node.type = 'object';
@@ -218,35 +252,72 @@ function firstContentSchema(doc: JsonObject, content: unknown): { contentType: s
 	};
 }
 
+function resolveOperationAuth(
+	doc: JsonObject,
+	operation: JsonObject,
+	globalSecurity: unknown
+): string {
+	const security = Array.isArray(operation.security) ? operation.security : globalSecurity;
+	if (!Array.isArray(security) || security.length === 0) return 'none';
+	const components = resolveObject(doc, doc.components);
+	const schemes = isObject(components.securitySchemes) ? components.securitySchemes : {};
+	for (const requirement of security) {
+		if (!isObject(requirement)) continue;
+		for (const schemeName of Object.keys(requirement)) {
+			if (!Object.hasOwn(schemes, schemeName)) return 'security';
+			const scheme = resolveObject(doc, schemes[schemeName]);
+			const type = asString(scheme.type).toLowerCase();
+			if (type === 'http') {
+				const value = asString(scheme.scheme).toLowerCase();
+				if (value === 'bearer') return 'bearer';
+				if (value === 'basic') return 'basic';
+				return 'security';
+			}
+			if (type === 'apikey') return 'api-key';
+			if (type === 'oauth2' || type === 'openidconnect') return 'oauth2';
+			return 'security';
+		}
+	}
+	return 'none';
+}
+
 export function parseOpenApiDocument(input: string | JsonObject): OpenApiDocumentSummary {
 	const doc = parseOpenApiInput(input);
 	const info = resolveObject(doc, doc.info);
 	const servers = Array.isArray(doc.servers)
 		? doc.servers
+				.slice(0, MAX_SERVERS)
 				.map((server) => (isObject(server) ? asString(server.url) : ''))
 				.filter(Boolean)
 		: [];
 	const tags = Array.isArray(doc.tags)
-		? doc.tags.map((tag) => {
+		? doc.tags.slice(0, MAX_TAGS).map((tag) => {
 				const item = isObject(tag) ? tag : {};
 				return { name: asString(item.name), description: asString(item.description) };
 			})
 		: [];
 
 	const paths = resolveObject(doc, doc.paths);
+	const pathEntries = Object.entries(paths);
 	const operations: OpenApiOperation[] = [];
 	const methods = ['get', 'post', 'put', 'patch', 'delete', 'options', 'head', 'trace'] as const;
-	for (const [path, rawPathItem] of Object.entries(paths)) {
+	for (const [path, rawPathItem] of pathEntries) {
 		const pathItem = resolveObject(doc, rawPathItem);
 		const pathParams = Array.isArray(pathItem.parameters) ? pathItem.parameters : [];
 		for (const method of methods) {
 			const rawOperation = pathItem[method];
 			if (!isObject(rawOperation)) continue;
+			if (operations.length >= MAX_OPERATIONS) {
+				throw new Error(`OpenAPI document exceeds maximum operation count (${MAX_OPERATIONS})`);
+			}
 			const operation = resolveObject(doc, rawOperation);
 			const rawParams = [
 				...pathParams,
 				...(Array.isArray(operation.parameters) ? operation.parameters : [])
 			];
+			if (rawParams.length > MAX_PARAMETERS) {
+				throw new Error(`OpenAPI operation exceeds maximum parameter count (${MAX_PARAMETERS})`);
+			}
 			const parameters: OpenApiParameter[] = rawParams
 				.map((rawParam) => {
 					const param = resolveObject(doc, rawParam);
@@ -268,7 +339,11 @@ export function parseOpenApiDocument(input: string | JsonObject): OpenApiDocumen
 			const rawResponses = isObject(operation.responses)
 				? resolveObject(doc, operation.responses)
 				: {};
-			const responses: OpenApiResponse[] = Object.entries(rawResponses).map(
+			const responseEntries = Object.entries(rawResponses);
+			if (responseEntries.length > MAX_RESPONSES) {
+				throw new Error(`OpenAPI operation exceeds maximum response count (${MAX_RESPONSES})`);
+			}
+			const responses: OpenApiResponse[] = responseEntries.map(
 				([status, rawResponse]) => {
 					const response = resolveObject(doc, rawResponse);
 					const content = firstContentSchema(doc, response.content);
@@ -281,6 +356,7 @@ export function parseOpenApiDocument(input: string | JsonObject): OpenApiDocumen
 			);
 			const operationServers = Array.isArray(operation.servers)
 				? operation.servers
+						.slice(0, MAX_SERVERS)
 						.map((server) => (isObject(server) ? asString(server.url) : ''))
 						.filter(Boolean)
 				: [];
@@ -296,6 +372,7 @@ export function parseOpenApiDocument(input: string | JsonObject): OpenApiDocumen
 					? operation.tags.filter((tag): tag is string => typeof tag === 'string')
 					: [],
 				deprecated: asBoolean(operation.deprecated),
+				auth: resolveOperationAuth(doc, operation, doc.security),
 				parameters,
 				...(requestContent
 					? {
@@ -315,9 +392,14 @@ export function parseOpenApiDocument(input: string | JsonObject): OpenApiDocumen
 	}
 
 	const schemas: Array<{ name: string; schema: OpenApiSchemaNode }> = [];
-	const rawSchemas = isObject(doc.components) ? resolveObject(doc, doc.components).schemas : undefined;
+	const components = resolveObject(doc, doc.components);
+	const rawSchemas = isObject(components.schemas) ? components.schemas : undefined;
 	if (isObject(rawSchemas)) {
-		for (const [name, schema] of Object.entries(rawSchemas)) {
+		const schemaEntries = Object.entries(rawSchemas);
+		if (schemaEntries.length > MAX_SCHEMAS) {
+			throw new Error(`OpenAPI document exceeds maximum schema count (${MAX_SCHEMAS})`);
+		}
+		for (const [name, schema] of schemaEntries) {
 			schemas.push({ name, schema: buildOpenApiSchemaNode(doc, schema) });
 		}
 	}
@@ -448,6 +530,29 @@ function schemaNodeToRaw(schema: OpenApiSchemaNode): JsonObject {
 	return out;
 }
 
+function shellSingleQuote(value: string): string {
+	return value.replace(/'/g, `'\\''`);
+}
+
+function pythonString(value: string): string {
+	return JSON.stringify(value).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+}
+
+function pythonLiteral(value: unknown): string {
+	if (value === null || value === undefined) return 'None';
+	if (value === true) return 'True';
+	if (value === false) return 'False';
+	if (typeof value === 'string') return pythonString(value);
+	if (typeof value === 'number') return Number.isFinite(value) ? String(value) : 'None';
+	if (Array.isArray(value)) return `[${value.map((item) => pythonLiteral(item)).join(', ')}]`;
+	if (isObject(value)) {
+		return `{${Object.entries(value)
+			.map(([key, item]) => `${pythonString(key)}: ${pythonLiteral(item)}`)
+			.join(', ')}}`;
+	}
+	return 'None';
+}
+
 export function buildOpenApiCodeExamples(
 	doc: JsonObject,
 	operation: OpenApiOperation,
@@ -460,23 +565,24 @@ export function buildOpenApiCodeExamples(
 	const example = buildExampleRequest(doc, server, operation);
 	const bodyJson =
 		example.body !== undefined ? JSON.stringify(example.body, null, 2) : undefined;
-	const curlParts = [`curl -X ${example.method} '${example.url.replace(/'/g, `'\\''`)}'`];
+	const curlParts = [`curl -X ${example.method} '${shellSingleQuote(example.url)}'`];
 	for (const [key, value] of Object.entries(example.headers)) {
-		curlParts.push(`  -H '${key}: ${value.replace(/'/g, `'\\''`)}'`);
+		curlParts.push(`  -H '${shellSingleQuote(`${key}: ${value}`)}'`);
 	}
 	if (bodyJson !== undefined) {
-		curlParts.push(`  -d '${bodyJson.replace(/'/g, `'\\''`)}'`);
+		curlParts.push(`  -d '${shellSingleQuote(bodyJson)}'`);
 	}
 	const headersJs = Object.keys(example.headers).length
 		? `,\n  headers: ${JSON.stringify(example.headers, null, 2).replace(/\n/g, '\n  ')}`
 		: '';
-	const bodyJs = bodyJson !== undefined ? `,\n  body: JSON.stringify(${bodyJson.replace(/\n/g, '\n  ')})` : '';
+	const bodyJs =
+		bodyJson !== undefined ? `,\n  body: JSON.stringify(${bodyJson.replace(/\n/g, '\n  ')})` : '';
 	const javascript = `const response = await fetch(${JSON.stringify(example.url)}, {\n  method: ${JSON.stringify(example.method)}${headersJs}${bodyJs}\n});\nconst data = await response.json();`;
 	const headersPy = Object.keys(example.headers).length
-		? `, headers=${JSON.stringify(example.headers)}`
+		? `, headers=${pythonLiteral(example.headers)}`
 		: '';
-	const jsonPy = bodyJson !== undefined ? `, json=${JSON.stringify(example.body)}` : '';
-	const python = `import requests\n\nresponse = requests.request(\n    "${example.method}",\n    "${example.url}"${headersPy}${jsonPy}\n)\nprint(response.json())`;
+	const jsonPy = bodyJson !== undefined ? `, json=${pythonLiteral(example.body)}` : '';
+	const python = `import requests\n\nresponse = requests.request(\n    ${pythonString(example.method)},\n    ${pythonString(example.url)}${headersPy}${jsonPy}\n)\nprint(response.json())`;
 	return { curl: curlParts.join(' \\\n'), javascript, python };
 }
 
@@ -555,7 +661,7 @@ export function renderOpenApiDocumentHtml(summary: OpenApiDocumentSummary, doc?:
 				? `<div class="openapi-examples"><h4>Code Examples</h4><div class="openapi-example"><div class="openapi-example-label">cURL</div><pre><code>${escapeHtml(codeExamples.curl)}</code></pre></div><div class="openapi-example"><div class="openapi-example-label">JavaScript</div><pre><code>${escapeHtml(codeExamples.javascript)}</code></pre></div><div class="openapi-example"><div class="openapi-example-label">Python</div><pre><code>${escapeHtml(codeExamples.python)}</code></pre></div></div>`
 				: '';
 			parts.push(
-				`<div class="openapi-operation" id="operation-${escapeHtml(operation.operationId)}"><div class="openapi-operation-header"><span class="openapi-method">${escapeHtml(operation.method)}</span> <code class="openapi-path">${escapeHtml(operation.path)}</code></div><p class="openapi-summary">${escapeHtml(operation.summary)}</p>${operation.description ? `<p class="openapi-operation-description">${escapeHtml(operation.description)}</p>` : ''}${paramsTable}${requestBody}${responses}${examples}</div>`
+				`<div class="openapi-operation" id="operation-${escapeHtml(operation.operationId)}"><div class="openapi-operation-header"><span class="openapi-method">${escapeHtml(operation.method)}</span> <code class="openapi-path">${escapeHtml(operation.path)}</code> <span class="openapi-auth">auth: ${escapeHtml(operation.auth)}</span></div><p class="openapi-summary">${escapeHtml(operation.summary)}</p>${operation.description ? `<p class="openapi-operation-description">${escapeHtml(operation.description)}</p>` : ''}${paramsTable}${requestBody}${responses}${examples}</div>`
 			);
 		}
 		parts.push('</div>');
@@ -580,34 +686,152 @@ export function parseAndRenderOpenApiDocument(input: string | JsonObject): {
 	return { summary, html: renderOpenApiDocumentHtml(summary, doc) };
 }
 
-export function isPrivateOrReservedAddress(address: string): boolean {
-	const trimmed = address.trim().toLowerCase();
-	if (!trimmed) return true;
-	if (isIP(trimmed) === 4) {
-		const parts = trimmed.split('.').map(Number);
-		if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
-			return true;
-		}
-		const [a, b] = parts as [number, number, number, number];
-		if (a === 0 || a === 10 || a === 127) return true;
-		if (a === 169 && b === 254) return true;
-		if (a === 172 && b >= 16 && b <= 31) return true;
-		if (a === 192 && b === 168) return true;
-		if (a === 100 && b >= 64 && b <= 127) return true;
-		if (a === 198 && (b === 18 || b === 19)) return true;
-		if (a >= 224) return true;
-		return false;
+function parseIpv4Address(input: string): number[] | null {
+	const parts = input.trim().split('.');
+	if (parts.length !== 4) return null;
+	const bytes: number[] = [];
+	for (const part of parts) {
+		if (!/^\d{1,3}$/.test(part)) return null;
+		const value = Number(part);
+		if (!Number.isInteger(value) || value < 0 || value > 255) return null;
+		bytes.push(value);
 	}
-	if (isIP(trimmed) === 6) {
-		const normalized = trimmed.replace(/^\[|\]$/g, '');
-		if (normalized === '::' || normalized === '::1') return true;
-		if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true;
-		if (normalized.startsWith('fe8') || normalized.startsWith('fe9') || normalized.startsWith('fea') || normalized.startsWith('feb')) return true;
-		if (normalized.startsWith('ff')) return true;
-		if (normalized.startsWith('::ffff:')) {
-			return isPrivateOrReservedAddress(normalized.slice('::ffff:'.length));
+	return bytes;
+}
+
+function parseIpv6Address(input: string): number[] | null {
+	let normalized = input.trim().toLowerCase();
+	if (normalized.startsWith('[') && normalized.endsWith(']')) {
+		normalized = normalized.slice(1, -1);
+	}
+	const zone = normalized.indexOf('%');
+	if (zone >= 0) normalized = normalized.slice(0, zone);
+	if (!normalized.includes(':')) return null;
+	const lastColon = normalized.lastIndexOf(':');
+	const ipv4Tail = normalized.slice(lastColon + 1);
+	if (ipv4Tail.includes('.')) {
+		const v4 = parseIpv4Address(ipv4Tail);
+		if (!v4) return null;
+		const high = (((v4[0]! << 8) | v4[1]!) >>> 0).toString(16);
+		const low = (((v4[2]! << 8) | v4[3]!) >>> 0).toString(16);
+		normalized = `${normalized.slice(0, lastColon + 1)}${high}:${low}`;
+	}
+	const doubleIndex = normalized.indexOf('::');
+	if (doubleIndex !== normalized.lastIndexOf('::')) return null;
+	const parseGroups = (part: string): number[] | null => {
+		if (!part) return [];
+		const groups: number[] = [];
+		for (const segment of part.split(':')) {
+			if (!/^[0-9a-f]{1,4}$/.test(segment)) return null;
+			groups.push(Number.parseInt(segment, 16));
 		}
-		return false;
+		return groups;
+	};
+	let groups: number[];
+	if (doubleIndex >= 0) {
+		const left = parseGroups(normalized.slice(0, doubleIndex));
+		const right = parseGroups(normalized.slice(doubleIndex + 2));
+		if (!left || !right) return null;
+		const total = left.length + right.length;
+		if (total > 7) return null;
+		groups = [...left, ...Array.from({ length: 8 - total }, () => 0), ...right];
+	} else {
+		const parsed = parseGroups(normalized);
+		if (!parsed || parsed.length !== 8) return null;
+		groups = parsed;
+	}
+	const bytes: number[] = [];
+	for (const group of groups) {
+		bytes.push((group >>> 8) & 0xff, group & 0xff);
+	}
+	return bytes;
+}
+
+function isPrivateOrReservedIpv4Bytes(bytes: number[]): boolean {
+	if (bytes.length !== 4) return true;
+	const [a, b, c] = bytes as [number, number, number, number];
+	if (a === 0) return true; // 0.0.0.0/8
+	if (a === 10) return true; // 10.0.0.0/8
+	if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+	if (a === 127) return true; // loopback
+	if (a === 169 && b === 254) return true; // link-local / cloud metadata
+	if (a === 172 && b >= 16 && b <= 31) return true; // private
+	if (a === 192 && b === 0 && c === 0) return true; // IETF protocol assignments
+	if (a === 192 && b === 0 && c === 2) return true; // TEST-NET-1
+	if (a === 192 && b === 88 && c === 99) return true; // 6to4 relay anycast
+	if (a === 192 && b === 168) return true; // private
+	if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+	if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+	if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+	if (a >= 224) return true; // multicast + reserved + broadcast
+	return false;
+}
+
+function isPrivateOrReservedIpv6Bytes(bytes: number[]): boolean {
+	if (bytes.length !== 16) return true;
+	const b = bytes;
+	const allZeroPrefix = (count: number) => b.slice(0, count).every((value) => value === 0);
+	if (b.every((value) => value === 0)) return true; // ::
+	if (allZeroPrefix(15) && b[15] === 1) return true; // ::1
+	// IPv4-mapped ::ffff:0:0/96 and IPv4-compatible ::/96 -> recursively inspect IPv4.
+	if (allZeroPrefix(10) && b[10] === 0xff && b[11] === 0xff) {
+		return isPrivateOrReservedIpv4Bytes(b.slice(12));
+	}
+	if (allZeroPrefix(12)) {
+		return isPrivateOrReservedIpv4Bytes(b.slice(12));
+	}
+	// NAT64 well-known / local-use prefixes (64:ff9b::/96, 64:ff9b:1::/48).
+	if (b[0] === 0x00 && b[1] === 0x64 && b[2] === 0xff && b[3] === 0x9b) {
+		if (b.slice(4, 12).every((value) => value === 0)) {
+			return isPrivateOrReservedIpv4Bytes(b.slice(12));
+		}
+		return true;
+	}
+	// 6to4 2002::/16 embeds IPv4 in bytes 2..5.
+	if (b[0] === 0x20 && b[1] === 0x02) {
+		if (isPrivateOrReservedIpv4Bytes(b.slice(2, 6))) return true;
+	}
+	// Teredo 2001:0000::/32: block transition prefix entirely (potential bypass).
+	if (b[0] === 0x20 && b[1] === 0x01 && b[2] === 0x00 && b[3] === 0x00) {
+		const client = [b[12]! ^ 0xff, b[13]! ^ 0xff, b[14]! ^ 0xff, b[15]! ^ 0xff];
+		const server = b.slice(4, 8);
+		if (isPrivateOrReservedIpv4Bytes(client) || isPrivateOrReservedIpv4Bytes(server)) return true;
+		return true;
+	}
+	if ((b[0]! & 0xfe) === 0xfc) return true; // ULA fc00::/7
+	if (b[0] === 0xfe && (b[1]! & 0xc0) === 0x80) return true; // link-local fe80::/10
+	if (b[0] === 0xfe && (b[1]! & 0xc0) === 0xc0) return true; // site-local fec0::/10
+	if (b[0] === 0xff) return true; // multicast ff00::/8
+	if (b[0] === 0x01 && b[1] === 0x00 && b.slice(2, 8).every((value) => value === 0)) {
+		return true; // discard-only 100::/64
+	}
+	if (
+		b[0] === 0x20 &&
+		b[1] === 0x01 &&
+		b[2] === 0x0d &&
+		b[3] === 0xb8
+	) {
+		return true; // documentation 2001:db8::/32
+	}
+	if (b[0] === 0x20 && b[1] === 0x01 && (b[2]! & 0xfe) === 0x00) {
+		// IETF protocol assignments / ORCHID 2001::/23 including Teredo.
+		return true;
+	}
+	return false;
+}
+
+export function isPrivateOrReservedAddress(address: string): boolean {
+	let trimmed = address.trim();
+	if (trimmed.startsWith('[') && trimmed.endsWith(']')) trimmed = trimmed.slice(1, -1);
+	if (!trimmed) return true;
+	const ipVersion = isIP(trimmed);
+	if (ipVersion === 4) {
+		const bytes = parseIpv4Address(trimmed);
+		return bytes ? isPrivateOrReservedIpv4Bytes(bytes) : true;
+	}
+	if (ipVersion === 6) {
+		const bytes = parseIpv6Address(trimmed);
+		return bytes ? isPrivateOrReservedIpv6Bytes(bytes) : true;
 	}
 	return false;
 }
@@ -620,7 +844,9 @@ function isBlockedHostname(hostname: string): boolean {
 		lower.endsWith('.localhost') ||
 		lower.endsWith('.local') ||
 		lower.endsWith('.internal') ||
-		lower === 'metadata.google.internal'
+		lower === 'metadata.google.internal' ||
+		lower === 'metadata' ||
+		lower === 'instance-data'
 	) {
 		return true;
 	}
@@ -637,6 +863,7 @@ export function isUrlAllowedByBase(target: URL, baseUrl: string): boolean {
 	}
 	if (base.protocol !== 'http:' && base.protocol !== 'https:') return false;
 	if (target.protocol !== 'http:' && target.protocol !== 'https:') return false;
+	if (base.username || base.password) return false;
 	if (target.username || target.password) return false;
 	if (target.origin !== base.origin) return false;
 	const basePath = base.pathname.replace(/\/+$/, '');
@@ -673,26 +900,59 @@ export function validateOpenApiTryItOutTarget(
 	return { ok: true, url };
 }
 
+async function resolveHostWithTimeout(
+	resolveHost: (hostname: string) => Promise<string[]>,
+	hostname: string,
+	timeoutMs = 2000
+): Promise<string[]> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		return await Promise.race([
+			resolveHost(hostname),
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => reject(new Error('DNS resolution timed out')), timeoutMs);
+			})
+		]);
+	} finally {
+		if (timer) clearTimeout(timer);
+	}
+}
+
 export async function assertSafeOpenApiTarget(
 	targetUrl: string,
 	allowedBaseUrls: string[],
 	resolveHost: (hostname: string) => Promise<string[]> = async (hostname) => {
 		const results = await lookup(hostname, { all: true, verbatim: true });
 		return results.map((item) => item.address);
-	}
-): Promise<{ ok: true; url: URL } | { ok: false; reason: string }> {
+	},
+	resolveTimeoutMs = 2000
+): Promise<{ ok: true; url: URL; addresses: string[] } | { ok: false; reason: string }> {
 	const preliminary = validateOpenApiTryItOutTarget(targetUrl, allowedBaseUrls);
 	if (!preliminary.ok) return preliminary;
 	const hostname = preliminary.url.hostname.replace(/^\[|\]$/g, '');
-	if (isIP(hostname)) return preliminary;
+	if (isIP(hostname)) {
+		return { ...preliminary, addresses: [hostname] };
+	}
 	try {
-		const addresses = await resolveHost(hostname);
+		const resolved = await resolveHostWithTimeout(resolveHost, hostname, resolveTimeoutMs);
+		const addresses = [...new Set(resolved.map((address) => address.trim()).filter(Boolean))].slice(
+			0,
+			16
+		);
 		if (addresses.length === 0) return { ok: false, reason: 'Host did not resolve' };
+		if (addresses.some((address) => !isIP(address))) {
+			return { ok: false, reason: 'Host resolved to an invalid address' };
+		}
 		if (addresses.some((address) => isPrivateOrReservedAddress(address))) {
 			return { ok: false, reason: 'Resolved host maps to a private or reserved address' };
 		}
-	} catch {
-		return { ok: false, reason: 'Host resolution failed' };
+		return { ...preliminary, addresses };
+	} catch (error) {
+		return {
+			ok: false,
+			reason: error instanceof Error && /timed out/i.test(error.message)
+				? 'Host resolution timed out'
+				: 'Host resolution failed'
+		};
 	}
-	return preliminary;
 }

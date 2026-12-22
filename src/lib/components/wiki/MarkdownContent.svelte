@@ -20,6 +20,60 @@
 	let selectedQuote = $state('');
 	let floatingPos = $state<{ top: number; left: number } | null>(null);
 
+	function createEl<K extends keyof HTMLElementTagNameMap>(
+		tag: K,
+		className?: string,
+		textContent?: string
+	): HTMLElementTagNameMap[K] {
+		const node = document.createElement(tag);
+		if (className) node.className = className;
+		if (textContent !== undefined) node.textContent = textContent;
+		return node;
+	}
+
+	function hardenSvgElement(root: Element): void {
+		for (const forbidden of root.querySelectorAll('script, iframe, object, embed, foreignObject')) {
+			forbidden.remove();
+		}
+		const elements = [root, ...root.querySelectorAll('*')];
+		for (const element of elements) {
+			for (const attr of [...element.attributes]) {
+				const name = attr.name.toLowerCase();
+				if (name.startsWith('on')) {
+					element.removeAttribute(attr.name);
+					continue;
+				}
+				if (
+					(name === 'href' || name === 'xlink:href' || name === 'src') &&
+					/^\s*javascript:/i.test(attr.value)
+				) {
+					element.removeAttribute(attr.name);
+				}
+			}
+		}
+	}
+
+	function appendSafeSvg(container: HTMLElement, svgMarkup: string): boolean {
+		try {
+			const parsed = new DOMParser().parseFromString(svgMarkup, 'image/svg+xml');
+			const root = parsed.documentElement;
+			if (!root || root.nodeName.toLowerCase() !== 'svg' || parsed.querySelector('parsererror')) {
+				container.appendChild(
+					createEl('span', 'text-xs text-muted-foreground', 'Unable to render diagram.')
+				);
+				return false;
+			}
+			hardenSvgElement(root);
+			container.appendChild(document.importNode(root, true));
+			return true;
+		} catch {
+			container.appendChild(
+				createEl('span', 'text-xs text-muted-foreground', 'Unable to render diagram.')
+			);
+			return false;
+		}
+	}
+
 	function decodeBase64Utf8(encoded: string): string {
 		const binary = atob(encoded);
 		const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
@@ -45,10 +99,21 @@
 				const source = decodeBase64Utf8(encoded);
 				const renderId = `mermaid-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`;
 				const { svg } = await mermaid.render(renderId, source);
-				block.innerHTML = `<div class="my-4 overflow-x-auto rounded-lg border border-border bg-card p-4 text-center">${svg}</div>`;
+				const wrapper = createEl(
+					'div',
+					'my-4 overflow-x-auto rounded-lg border border-border bg-card p-4 text-center'
+				);
+				appendSafeSvg(wrapper, svg);
+				block.replaceChildren(wrapper);
 			} catch (err) {
 				const msg = err instanceof Error ? err.message : 'Invalid Mermaid syntax';
-				block.innerHTML = `<div class="my-4 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive">Mermaid render error: ${msg}</div>`;
+				block.replaceChildren(
+					createEl(
+						'div',
+						'my-4 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive',
+						`Mermaid render error: ${msg}`
+					)
+				);
 			}
 		}
 	}
@@ -68,38 +133,53 @@
 				if (drawingId) {
 					const detail = await fetchDrawingById(drawingId);
 					if (!detail) {
-						block.innerHTML = `<div class="my-4 rounded-lg border border-dashed border-border p-4 text-xs text-muted-foreground">Excalidraw drawing "${drawingId}" not found.</div>`;
+						block.replaceChildren(
+							createEl(
+								'div',
+								'my-4 rounded-lg border border-dashed border-border p-4 text-xs text-muted-foreground',
+								`Excalidraw drawing "${drawingId}" not found.`
+							)
+						);
 						continue;
 					}
 					const svg = renderExcalidrawSceneToSvg(detail.scene);
-					block.innerHTML = `<div class="my-4 overflow-hidden rounded-lg border border-border bg-card">
-						<div class="flex items-center justify-between border-b border-border bg-muted/40 px-3 py-1.5 text-xs">
-							<span class="font-medium text-foreground">${detail.title}</span>
-							<a href="/_draw/${encodeURIComponent(detail.id)}" class="text-primary hover:underline">Open in Canvas Studio</a>
-						</div>
-						<div class="p-4">${svg}</div>
-					</div>`;
+					const card = createEl(
+						'div',
+						'my-4 overflow-hidden rounded-lg border border-border bg-card'
+					);
+					const header = createEl(
+						'div',
+						'flex items-center justify-between border-b border-border bg-muted/40 px-3 py-1.5 text-xs'
+					);
+					header.appendChild(createEl('span', 'font-medium text-foreground', detail.title));
+					const link = createEl('a', 'text-primary hover:underline', 'Open in Canvas Studio');
+					link.href = `/_draw/${encodeURIComponent(detail.id)}`;
+					header.appendChild(link);
+					const body = createEl('div', 'p-4');
+					appendSafeSvg(body, svg);
+					card.append(header, body);
+					block.replaceChildren(card);
 				} else if (encodedSource) {
 					const rawJson = decodeBase64Utf8(encodedSource);
 					const scene = parseExcalidrawScene(rawJson);
 					const svg = renderExcalidrawSceneToSvg(scene);
-					block.innerHTML = `<div class="my-4 overflow-hidden rounded-lg border border-border bg-card p-4">${svg}</div>`;
+					const wrapper = createEl(
+						'div',
+						'my-4 overflow-hidden rounded-lg border border-border bg-card p-4'
+					);
+					appendSafeSvg(wrapper, svg);
+					block.replaceChildren(wrapper);
 				}
 			} catch {
-				block.innerHTML = `<div class="my-4 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive">Unable to render Excalidraw block.</div>`;
+				block.replaceChildren(
+					createEl(
+						'div',
+						'my-4 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive',
+						'Unable to render Excalidraw block.'
+					)
+				);
 			}
 		}
-	}
-
-	function createEl<K extends keyof HTMLElementTagNameMap>(
-		tag: K,
-		className?: string,
-		textContent?: string
-	): HTMLElementTagNameMap[K] {
-		const node = document.createElement(tag);
-		if (className) node.className = className;
-		if (textContent !== undefined) node.textContent = textContent;
-		return node;
 	}
 
 	async function hydrateKanbanBlocks(root: HTMLElement) {
