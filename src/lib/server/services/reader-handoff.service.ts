@@ -10,7 +10,8 @@ import {
 	normalizeHandoffPagePath,
 	normalizeHandoffPageUrl,
 	normalizeReaderQuestion,
-	resolvePublicReaderWorkspace
+	resolvePublicReaderWorkspace,
+	type ResolvedReaderWorkspace
 } from './reader.service.js';
 
 export interface CreateReaderHandoffInput {
@@ -19,6 +20,7 @@ export interface CreateReaderHandoffInput {
 	pagePath?: unknown;
 	pageUrl?: unknown;
 	contact?: unknown;
+	resolvedWorkspace?: ResolvedReaderWorkspace | null;
 }
 
 /**
@@ -29,7 +31,10 @@ export async function createReaderHandoff(
 	input: CreateReaderHandoffInput
 ): Promise<ReaderHandoffResult | null> {
 	const config = resolveReaderProviderConfig(process.env);
-	const workspace = await resolvePublicReaderWorkspace(input.workspaceSlug);
+	const workspace =
+		input.resolvedWorkspace !== undefined
+			? input.resolvedWorkspace
+			: await resolvePublicReaderWorkspace(input.workspaceSlug);
 	if (!workspace) return null;
 	const question = normalizeReaderQuestion(input.question, config.maxQuestionChars);
 	const pagePath = normalizeHandoffPagePath(input.pagePath);

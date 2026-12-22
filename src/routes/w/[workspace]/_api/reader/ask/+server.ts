@@ -1,4 +1,7 @@
-import { readerAskRateLimiter } from '#lib/server/security/route-limits.js';
+import {
+	readerAskRateLimiter,
+	readerPreRateLimiter
+} from '#lib/server/security/route-limits.js';
 import { hasJsonContentType, readLimitedJsonBody } from '#lib/server/security/request-body.js';
 import {
 	askReader,
@@ -21,6 +24,22 @@ function jsonResponse(body: unknown, status: number, extraHeaders: Record<string
 	});
 }
 
+function rateLimitedResponse(retryAfterSeconds: number): Response {
+	return jsonResponse(
+		{
+			status: 'rate_limited',
+			answered: false,
+			unanswered: true,
+			answer: '',
+			citations: [],
+			handoffAvailable: true,
+			message: 'Too many questions. Please try again shortly.'
+		},
+		429,
+		{ 'Retry-After': String(retryAfterSeconds) }
+	);
+}
+
 function safeClientKey(getClientAddress: (() => string) | undefined): string {
 	try {
 		return (typeof getClientAddress === 'function' ? getClientAddress() : '')?.trim() || 'shared';
@@ -30,29 +49,17 @@ function safeClientKey(getClientAddress: (() => string) | undefined): string {
 }
 
 export const POST: RequestHandler = async ({ request, params, getClientAddress }) => {
+	const clientKey = safeClientKey(getClientAddress as (() => string) | undefined);
+	const preRate = readerPreRateLimiter.consume(`reader:${clientKey}`);
+	if (!preRate.allowed) return rateLimitedResponse(preRate.retryAfterSeconds);
+
 	const workspace = await resolvePublicReaderWorkspace(params.workspace ?? '');
 	if (!workspace) return jsonResponse({ error: 'Not found' }, 404);
 	if (!hasJsonContentType(request)) {
 		return jsonResponse({ error: 'Unsupported Media Type' }, 415);
 	}
-	const rate = readerAskRateLimiter.consume(
-		`ask:${workspace.slug}:${safeClientKey(getClientAddress as (() => string) | undefined)}`
-	);
-	if (!rate.allowed) {
-		return jsonResponse(
-			{
-				status: 'rate_limited',
-				answered: false,
-				unanswered: true,
-				answer: '',
-				citations: [],
-				handoffAvailable: true,
-				message: 'Too many questions. Please try again shortly.'
-			},
-			429,
-			{ 'Retry-After': String(rate.retryAfterSeconds) }
-		);
-	}
+	const rate = readerAskRateLimiter.consume(`ask:${workspace.slug}:${clientKey}`);
+	if (!rate.allowed) return rateLimitedResponse(rate.retryAfterSeconds);
 	const parsed = await readLimitedJsonBody(request, MAX_ASK_BODY_BYTES);
 	if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
 	const body =
@@ -62,7 +69,11 @@ export const POST: RequestHandler = async ({ request, params, getClientAddress }
 	if (!body) return jsonResponse({ error: 'Invalid request body' }, 400);
 
 	try {
-		const result = await askReader({ workspaceSlug: workspace.slug, question: body.question });
+		const result = await askReader({
+			workspaceSlug: workspace.slug,
+			question: body.question,
+			resolvedWorkspace: workspace
+		});
 		if (!result) return jsonResponse({ error: 'Not found' }, 404);
 		return jsonResponse(result, result.status === 'unavailable' ? 503 : 200);
 	} catch (error) {

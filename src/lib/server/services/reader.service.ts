@@ -7,7 +7,11 @@ import {
 	resolveReaderProviderConfig,
 	type ReaderProviderConfig
 } from '../config/reader-config.js';
-import { normalizeStoredDocsManifest } from '../../domain/docs/docs-manifest.js';
+import { normalizeStoredDocsManifest, type DocsManifest } from '../../domain/docs/docs-manifest.js';
+import {
+	getManifestExcludeRules,
+	isManifestPathExcluded
+} from '../../domain/docs/docs-manifest.js';
 import {
 	decodeSafePath,
 	isReservedPath,
@@ -17,8 +21,13 @@ import {
 	normalizeSegment
 } from '../../domain/page/page-path.js';
 import { findWorkspaceBySlug, findWorkspaceDocsManifestBySlug } from '../repositories/workspace.repo.js';
-import { searchPublicDocChunks, type ReaderChunkMatch } from '../repositories/reader.repo.js';
-import { buildPublicDocsPagePath, getPublicPages } from './public-docs.service.js';
+import {
+	hasAnyPublicPublishedPage,
+	listPublicReaderPageSummaries,
+	searchPublicDocChunks,
+	type ReaderChunkMatch
+} from '../repositories/reader.repo.js';
+import { buildPublicDocsPagePath } from './public-docs.service.js';
 import {
 	createChatCompletion,
 	embedTexts,
@@ -51,6 +60,20 @@ export class ReaderInputError extends Error {
 export interface ResolvedReaderWorkspace {
 	slug: string;
 	name: string;
+	manifest: DocsManifest;
+}
+
+async function loadExposedReaderPageTitles(
+	workspace: ResolvedReaderWorkspace
+): Promise<Map<string, string>> {
+	const summaries = await listPublicReaderPageSummaries(workspace.slug);
+	const titles = new Map<string, string>();
+	for (const summary of summaries) {
+		const path = normalizePagePath(summary.path);
+		if (!path || isManifestPathExcluded(workspace.manifest, path)) continue;
+		titles.set(path, summary.title);
+	}
+	return titles;
 }
 
 /** Valid workspace + valid manifest + at least one exposed public page (uniform 404 otherwise). */
@@ -65,9 +88,13 @@ export async function resolvePublicReaderWorkspace(
 	if (!row) return null;
 	const manifest = normalizeStoredDocsManifest(row.docsManifest);
 	if (!manifest) return null;
-	const publicPages = await getPublicPages(workspace.slug);
-	if (publicPages.length === 0) return null;
-	return { slug: workspace.slug, name: workspace.name };
+	if (getManifestExcludeRules(manifest).length === 0) {
+		if (!(await hasAnyPublicPublishedPage(workspace.slug))) return null;
+	} else {
+		const titles = await loadExposedReaderPageTitles({ ...workspace, manifest });
+		if (titles.size === 0) return null;
+	}
+	return { slug: workspace.slug, name: workspace.name, manifest };
 }
 
 export function normalizeReaderQuestion(raw: unknown, maxChars: number): string {
@@ -147,7 +174,7 @@ export function buildReaderMessages(
 				'',
 				...contextBlocks,
 				'',
-				`Question: ${question}`
+				`Question: ${question.replace(/<\/?context/gi, (match) => match.replace('<', '&lt;'))}`
 			].join('\n')
 		}
 	];
@@ -202,6 +229,7 @@ export function buildReaderCitations(
 export interface AskReaderInput {
 	workspaceSlug: string;
 	question: unknown;
+	resolvedWorkspace?: ResolvedReaderWorkspace | null;
 }
 
 export interface AskReaderOptions extends ProviderCallOptions {
@@ -220,7 +248,10 @@ export async function askReader(
 ): Promise<ReaderAskResult | null> {
 	const config: ReaderProviderConfig =
 		options.config ?? getReaderProviderConfig();
-	const workspace = await resolvePublicReaderWorkspace(input.workspaceSlug);
+	const workspace =
+		input.resolvedWorkspace !== undefined
+			? input.resolvedWorkspace
+			: await resolvePublicReaderWorkspace(input.workspaceSlug);
 	if (!workspace) return null;
 	const question = normalizeReaderQuestion(input.question, config.maxQuestionChars);
 	if (!isReaderAssistantEnabled(config)) {
@@ -239,9 +270,8 @@ export async function askReader(
 		});
 		if (!queryEmbedding) throw new ReaderProviderError('invalid_response', 'Missing query embedding');
 		// Revalidate against the current public docs exposure policy (manifest exclude, visibility, status).
-		const publicPages = await getPublicPages(workspace.slug);
-		const publicPageTitles = new Map(publicPages.map((page) => [page.path, page.title]));
-		if (publicPages.length === 0) {
+		const publicPageTitles = await loadExposedReaderPageTitles(workspace);
+		if (publicPageTitles.size === 0) {
 			return unansweredResult('No public documentation is available for this workspace.');
 		}
 		const matches = await searchPublicDocChunks({
@@ -317,7 +347,7 @@ export function normalizeHandoffPageUrl(raw: unknown, workspaceSlug = ''): strin
 	}
 	const pathPartRaw = trimmed.split(/[?#]/)[0] ?? '';
 	let decoded = pathPartRaw;
-	for (let step = 0; step < 2; step += 1) {
+	for (let step = 0; step < 5; step += 1) {
 		try {
 			const next = decodeURIComponent(decoded);
 			if (next === decoded) break;
@@ -337,7 +367,7 @@ export function normalizeHandoffPageUrl(raw: unknown, workspaceSlug = ''): strin
 	if (segments.some((segment) => segment === '.' || segment === '..')) {
 		throw new ReaderInputError('Invalid page URL');
 	}
-	if (segments.length > 1 && segments[1]!.startsWith('_')) {
+	if (segments.slice(1).some((segment) => segment.startsWith('_'))) {
 		throw new ReaderInputError('Invalid page URL');
 	}
 	if (segments.findIndex((segment, index) => index > 0 && segment.length === 0) > 0) {

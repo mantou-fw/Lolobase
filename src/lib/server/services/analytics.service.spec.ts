@@ -340,6 +340,7 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 6B: Docs Analytics events and aggr
 		expect(pageSource).toContain('fetchAnalyticsSummary');
 		expect(pageSource).toContain('zeroResultQueriesTotal');
 		expect(pageSource).toContain('readerEscalationsTotal');
+		expect(pageSource).toContain('Top 20 tools');
 		expect(navSource).toContain("requiredPermission: 'workspaces:manage'");
 		expect(navSource).toContain("href: '/_analytics'");
 	});

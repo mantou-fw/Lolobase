@@ -16,9 +16,12 @@ import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.j
 import { getServerConfig } from '../config/env.js';
 import { findProposalBySourceKey, insertEditProposal } from '../repositories/approval.repo.js';
 import {
-	consumeGitHubDelivery,
+	claimGitHubDelivery,
+	completeGitHubDelivery,
+	failGitHubDelivery,
 	getGitHubSyncState,
 	hasGitHubSyncedCommit,
+	markGitHubSyncResyncRequired,
 	recordGitHubSyncState,
 	type GitHubSyncStateEntry
 } from '../repositories/github-sync.repo.js';
@@ -37,6 +40,7 @@ import {
 import { importWorkspaceDocsManifest } from './docs-manifest.service.js';
 import {
 	isMarkdownDocPath,
+	isOpenApiCandidatePath,
 	isOpenApiSpecPath,
 	mapDocsFilePathToPagePath,
 	normalizeDocsInputPath,
@@ -52,7 +56,10 @@ import { parseOpenApiDocument } from './openapi.service.js';
 export const MAX_WEBHOOK_BODY_BYTES = 1_000_000;
 export const MAX_SYNC_FILE_BYTES = 2_000_000;
 const MAX_PR_FILES = 500;
-const MAX_PUSH_FILES = 500;
+export const MAX_PUSH_FILES = 500;
+const MAX_GITHUB_API_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_GITHUB_COMPARE_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_GITHUB_PR_FILES_RESPONSE_BYTES = 2 * 1024 * 1024;
 const ALLOWED_PR_ACTIONS = new Set(['opened', 'synchronize', 'reopened', 'ready_for_review']);
 
 export interface GitHubWebhookReport {
@@ -62,6 +69,7 @@ export interface GitHubWebhookReport {
 	ok: boolean;
 	deliveryId?: string;
 	stale?: boolean;
+	duplicate?: boolean;
 	truncated: boolean;
 	workspace?: string;
 	repo?: string;
@@ -313,6 +321,44 @@ function githubHeaders(token: string): Record<string, string> {
 	return headers;
 }
 
+async function readGitHubJsonLimited(
+	response: Response,
+	maxBytes: number,
+	label = 'GitHub API'
+): Promise<unknown> {
+	const contentLength = Number.parseInt(response.headers.get('content-length') ?? '', 10);
+	if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+		await response.body?.cancel().catch(() => undefined);
+		throw new Error(`${label} response exceeded the size limit`);
+	}
+	if (!response.body) throw new Error(`${label} returned an empty response`);
+	const reader = response.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		if (!value) continue;
+		total += value.byteLength;
+		if (total > maxBytes) {
+			await reader.cancel().catch(() => undefined);
+			throw new Error(`${label} response exceeded the size limit`);
+		}
+		chunks.push(value);
+	}
+	const combined = new Uint8Array(total);
+	let offset = 0;
+	for (const chunk of chunks) {
+		combined.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	try {
+		return JSON.parse(new TextDecoder().decode(combined));
+	} catch {
+		throw new Error(`${label} returned invalid JSON`);
+	}
+}
+
 async function fetchGitHubContents(
 	config: ResolvedSyncConfig,
 	repoFullName: string,
@@ -327,9 +373,12 @@ async function fetchGitHubContents(
 		signal: AbortSignal.timeout(10_000)
 	});
 	if (!response.ok) {
+		await response.body?.cancel().catch(() => undefined);
 		throw new Error(`GitHub contents API returned HTTP ${response.status} for ${filePath}`);
 	}
-	const payload = asRecord(await response.json());
+	const payload = asRecord(
+		await readGitHubJsonLimited(response, MAX_GITHUB_API_RESPONSE_BYTES, 'GitHub contents API')
+	);
 	if (!payload) throw new Error(`GitHub contents API returned invalid JSON for ${filePath}`);
 	if (asString(payload.type) && asString(payload.type) !== 'file') {
 		throw new Error(`GitHub contents API returned non-file entry for ${filePath}`);
@@ -368,9 +417,14 @@ async function fetchPullRequestFiles(
 			signal: AbortSignal.timeout(10_000)
 		});
 		if (!response.ok) {
+			await response.body?.cancel().catch(() => undefined);
 			throw new Error(`GitHub PR files API returned HTTP ${response.status}`);
 		}
-		const body = await response.json();
+		const body = await readGitHubJsonLimited(
+			response,
+			MAX_GITHUB_PR_FILES_RESPONSE_BYTES,
+			'GitHub PR files API'
+		);
 		if (!Array.isArray(body)) throw new Error('GitHub PR files API returned invalid JSON');
 		const remaining = MAX_PR_FILES - changed.length;
 		if (body.length > remaining || body.length > 100) truncated = true;
@@ -637,10 +691,18 @@ async function fetchGitHubCompare(
 			await response.body?.cancel().catch(() => undefined);
 			return null;
 		}
-		const data = asRecord(await response.json());
+		const data = asRecord(
+			await readGitHubJsonLimited(
+				response,
+				MAX_GITHUB_COMPARE_RESPONSE_BYTES,
+				'GitHub compare API'
+			)
+		);
 		if (!data) return null;
+		const status = asString(data.status).toLowerCase();
+		if (!status) return null;
 		return {
-			status: asString(data.status).toLowerCase(),
+			status,
 			aheadBy: Number(data.ahead_by) || 0,
 			behindBy: Number(data.behind_by) || 0
 		};
@@ -655,69 +717,68 @@ async function evaluatePushFreshness(input: {
 	branch: string;
 	sha: string;
 	beforeSha: string;
-	incomingCommitAt: string | null;
 	forced: boolean;
 	state: GitHubSyncStateEntry | null;
 	fetchImpl: SyncFetch;
-}): Promise<{ stale: boolean; reason?: string }> {
+}): Promise<{ stale: boolean; noop?: boolean; reason?: string }> {
 	const { state } = input;
+	if (state?.resyncRequired) {
+		return {
+			stale: true,
+			reason: `Manual resync required before further pushes: ${state.resyncReason || 'fan-out limit or failed sync'}`
+		};
+	}
+	if (
+		(state?.lastSha && input.sha === state.lastSha) ||
+		(await hasGitHubSyncedCommit(input.repoFullName, input.branch, input.sha))
+	) {
+		return {
+			stale: true,
+			noop: true,
+			reason: `Push SHA ${input.sha.slice(0, 12)} was already synced; idempotent no-op`
+		};
+	}
 	if (!state) return { stale: false };
-	if (input.sha === state.lastSha) return { stale: false };
-	if (await hasGitHubSyncedCommit(input.repoFullName, input.branch, input.sha)) {
-		return {
-			stale: true,
-			reason: `Push SHA ${input.sha.slice(0, 12)} was already synced before newer state ${state.lastSha.slice(0, 12)}`
-		};
-	}
-	if (state.lastBeforeSha && input.sha === state.lastBeforeSha) {
-		return {
-			stale: true,
-			reason: `Out-of-order push SHA ${input.sha.slice(0, 12)} is behind last synced state ${state.lastSha.slice(0, 12)}`
-		};
-	}
-	if (input.incomingCommitAt && state.lastCommitAt) {
-		const incomingMs = Date.parse(input.incomingCommitAt);
-		const lastMs = Date.parse(state.lastCommitAt);
-		if (Number.isFinite(incomingMs) && Number.isFinite(lastMs) && incomingMs < lastMs) {
-			return {
-				stale: true,
-				reason: 'Push commit timestamp is older than the last synced commit'
-			};
-		}
-	}
-	if (input.beforeSha && state.lastSha && input.beforeSha === state.lastSha) {
+	if (
+		!input.forced &&
+		input.beforeSha &&
+		state.lastSha &&
+		input.beforeSha === state.lastSha
+	) {
 		return { stale: false };
 	}
-	if (input.beforeSha && state.lastSha && input.beforeSha !== state.lastSha && !input.forced) {
-		const compare = await fetchGitHubCompare(
-			input.config,
-			input.repoFullName,
-			state.lastSha,
-			input.sha,
-			input.fetchImpl
-		);
-		if (compare) {
-			if (compare.status === 'behind' || (compare.aheadBy === 0 && compare.behindBy > 0)) {
-				return {
-					stale: true,
-					reason: `Push SHA ${input.sha.slice(0, 12)} is behind last synced state ${state.lastSha.slice(0, 12)}`
-				};
-			}
-			return { stale: false };
-		}
-		const incomingMs = input.incomingCommitAt ? Date.parse(input.incomingCommitAt) : NaN;
-		const lastMs = state.lastCommitAt ? Date.parse(state.lastCommitAt) : NaN;
-		if (Number.isFinite(incomingMs) && Number.isFinite(lastMs) && incomingMs >= lastMs) {
-			return { stale: false };
-		}
-		if (!Number.isFinite(incomingMs)) {
-			return {
-				stale: true,
-				reason: 'Push cannot be verified as newer than the last synced SHA'
-			};
-		}
+	// Fail-closed: any other push must be explicitly confirmed as ahead by GitHub compare.
+	const compare = await fetchGitHubCompare(
+		input.config,
+		input.repoFullName,
+		state.lastSha,
+		input.sha,
+		input.fetchImpl
+	);
+	if (!compare) {
+		return {
+			stale: true,
+			reason: 'GitHub compare API unavailable or returned malformed data; refusing to sync'
+		};
 	}
-	return { stale: false };
+	if (compare.status === 'ahead') return { stale: false };
+	if (compare.status === 'identical') {
+		return {
+			stale: true,
+			noop: true,
+			reason: `Push SHA ${input.sha.slice(0, 12)} is identical to the last synced state`
+		};
+	}
+	if (compare.status === 'behind' || compare.status === 'diverged') {
+		return {
+			stale: true,
+			reason: `Push is ${compare.status} relative to last synced state ${state.lastSha.slice(0, 12)}`
+		};
+	}
+	return {
+		stale: true,
+		reason: `Unexpected GitHub compare status "${compare.status}"; refusing to sync`
+	};
 }
 
 async function handlePush(
@@ -786,7 +847,6 @@ async function handlePush(
 		branch,
 		sha,
 		beforeSha,
-		incomingCommitAt,
 		forced: payload.forced === true,
 		state,
 		fetchImpl
@@ -798,7 +858,8 @@ async function handlePush(
 				branch,
 				sha,
 				workspace: workspace.slug,
-				stale: true
+				stale: true,
+				...(freshness.noop ? { duplicate: true } : {})
 			})
 		);
 	}
@@ -810,11 +871,13 @@ async function handlePush(
 		...changes.removed
 	]).size;
 	if (changedPathCount > MAX_PUSH_FILES) {
+		const reason = `Push exceeds the maximum fan-out of ${MAX_PUSH_FILES} files (${changedPathCount} changed); manual resync required`;
+		await markGitHubSyncResyncRequired({ repo: repoFullName, branch, reason });
 		return finalizeReport(
 			rejectedReport(
 				'push',
 				'synchronize',
-				[`Push exceeds the maximum fan-out of ${MAX_PUSH_FILES} files (${changedPathCount} changed)`],
+				[reason],
 				{ repo: repoFullName, branch, sha, workspace: workspace.slug }
 			)
 		);
@@ -950,7 +1013,7 @@ async function handlePush(
 			);
 			continue;
 		}
-		if (isOpenApiSpecPath(filePath)) {
+		if (isOpenApiCandidatePath(filePath)) {
 			try {
 				const content = await fetchGitHubContents(
 					config,
@@ -959,8 +1022,12 @@ async function handlePush(
 					sha,
 					fetchImpl
 				);
-				validationFiles.push({ path: filePath, content });
-				report.files.synced.push(filePath);
+				if (isOpenApiSpecPath(filePath, content)) {
+					validationFiles.push({ path: filePath, content });
+					report.files.synced.push(filePath);
+				} else {
+					report.files.ignored.push(filePath);
+				}
 			} catch (error) {
 				report.errors.push(error instanceof Error ? error.message : `Failed to fetch ${filePath}`);
 			}
@@ -1190,7 +1257,7 @@ async function handlePullRequest(
 		const isRelevant =
 			isMarkdownDocPath(filePath) ||
 			manifestCandidates.includes(filePath) ||
-			isOpenApiSpecPath(filePath);
+			isOpenApiCandidatePath(filePath);
 		if (!isRelevant) continue;
 		if (isMarkdownDocPath(filePath) && !isInsideDocsRoot(filePath, docsRoot)) {
 			report.files.ignored.push(filePath);
@@ -1199,9 +1266,19 @@ async function handlePullRequest(
 		if (filesByStatus.removed.includes(filePath)) continue;
 		try {
 			const content = await fetchGitHubContents(config, headRepo, filePath, headSha, fetchImpl);
-			validationFiles.push({ path: filePath, content });
-			report.files.synced.push(filePath);
-			if (isOpenApiSpecPath(filePath, content)) fetchedSpecs.set(filePath, content);
+			if (isOpenApiSpecPath(filePath, content)) {
+				validationFiles.push({ path: filePath, content });
+				report.files.synced.push(filePath);
+				fetchedSpecs.set(filePath, content);
+			} else if (
+				isMarkdownDocPath(filePath) ||
+				manifestCandidates.includes(filePath)
+			) {
+				validationFiles.push({ path: filePath, content });
+				report.files.synced.push(filePath);
+			} else {
+				report.files.ignored.push(filePath);
+			}
 		} catch (error) {
 			report.errors.push(error instanceof Error ? error.message : `Failed to fetch ${filePath}`);
 		}
@@ -1368,36 +1445,66 @@ export async function processGitHubEvent(
 		return finalizeReport(rejectedReport(event, 'invalid', ['Webhook payload must be a JSON object']));
 	}
 	const deliveryId = options.deliveryId?.trim() ?? '';
+	const action =
+		event === 'pull_request'
+			? asString(body?.action) || 'opened'
+			: event === 'push'
+				? 'synchronize'
+				: 'ping';
+	let claimedDeliveryId = '';
 	if (deliveryId) {
 		const repo = body ? repoFullNameFromPayload(body) : '';
-		const action =
-			event === 'pull_request'
-				? asString(body?.action) || 'opened'
-				: event === 'push'
-					? 'synchronize'
-					: 'ping';
-		const delivery = await consumeGitHubDelivery({ deliveryId, event, repo });
-		if (!delivery.accepted) {
+		const claim = await claimGitHubDelivery({ deliveryId, event, repo });
+		if (!claim.claimed) {
 			return finalizeReport(
-				ignoredReport(event, action, 'Duplicate webhook delivery', {
-					deliveryId,
-					...(repo ? { repo } : {})
-				})
+				ignoredReport(
+					event,
+					action,
+					claim.reason === 'completed'
+						? 'Duplicate webhook delivery'
+						: 'Webhook delivery is already being processed',
+					{
+						deliveryId,
+						...(repo ? { repo } : {}),
+						...(claim.reason === 'completed' ? {} : { stale: true })
+					}
+				)
 			);
 		}
+		claimedDeliveryId = deliveryId;
 	}
-	if (event === 'ping') {
-		const report = emptyReport('ping', 'ping');
-		report.ok = true;
-		report.deliveryId = deliveryId || undefined;
-		return finalizeReport(report);
+	try {
+		if (event === 'ping') {
+			const report = emptyReport('ping', 'ping');
+			report.ok = true;
+			report.deliveryId = deliveryId || undefined;
+			const finalized = finalizeReport(report);
+			if (claimedDeliveryId) await completeGitHubDelivery(claimedDeliveryId);
+			return finalized;
+		}
+		const config = parseSyncConfig();
+		const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+		const report =
+			event === 'push'
+				? await handlePush(body!, config, fetchImpl)
+				: await handlePullRequest(body!, config, fetchImpl);
+		if (deliveryId) report.deliveryId = deliveryId;
+		if (claimedDeliveryId) {
+			const compareFailure =
+				report.status === 'ignored' &&
+				report.stale === true &&
+				Boolean(
+					report.ignoredReason &&
+						/(?:compare API|Unexpected GitHub compare status)/i.test(report.ignoredReason)
+				);
+			if (compareFailure) await failGitHubDelivery(claimedDeliveryId);
+			else await completeGitHubDelivery(claimedDeliveryId);
+		}
+		return report;
+	} catch (error) {
+		if (claimedDeliveryId) {
+			await failGitHubDelivery(claimedDeliveryId).catch(() => undefined);
+		}
+		throw error;
 	}
-	const config = parseSyncConfig();
-	const fetchImpl = options.fetchImpl ?? globalThis.fetch;
-	const report =
-		event === 'push'
-			? await handlePush(body!, config, fetchImpl)
-			: await handlePullRequest(body!, config, fetchImpl);
-	if (deliveryId) report.deliveryId = deliveryId;
-	return report;
 }

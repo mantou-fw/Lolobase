@@ -1,4 +1,7 @@
-import { readerHandoffRateLimiter } from '#lib/server/security/route-limits.js';
+import {
+	readerHandoffRateLimiter,
+	readerPreRateLimiter
+} from '#lib/server/security/route-limits.js';
 import { hasJsonContentType, readLimitedJsonBody } from '#lib/server/security/request-body.js';
 import {
 	ReaderInputError,
@@ -30,14 +33,21 @@ function safeClientKey(getClientAddress: (() => string) | undefined): string {
 }
 
 export const POST: RequestHandler = async ({ request, params, getClientAddress }) => {
+	const clientKey = safeClientKey(getClientAddress as (() => string) | undefined);
+	const preRate = readerPreRateLimiter.consume(`reader:${clientKey}`);
+	if (!preRate.allowed) {
+		return jsonResponse(
+			{ error: 'Too many reader requests. Please try again shortly.' },
+			429,
+			{ 'Retry-After': String(preRate.retryAfterSeconds) }
+		);
+	}
 	const workspace = await resolvePublicReaderWorkspace(params.workspace ?? '');
 	if (!workspace) return jsonResponse({ error: 'Not found' }, 404);
 	if (!hasJsonContentType(request)) {
 		return jsonResponse({ error: 'Unsupported Media Type' }, 415);
 	}
-	const rate = readerHandoffRateLimiter.consume(
-		`handoff:${workspace.slug}:${safeClientKey(getClientAddress as (() => string) | undefined)}`
-	);
+	const rate = readerHandoffRateLimiter.consume(`handoff:${workspace.slug}:${clientKey}`);
 	if (!rate.allowed) {
 		return jsonResponse(
 			{ error: 'Too many handoff requests. Please try again shortly.' },
@@ -59,7 +69,8 @@ export const POST: RequestHandler = async ({ request, params, getClientAddress }
 			question: body.question,
 			pagePath: body.pagePath,
 			pageUrl: body.pageUrl,
-			contact: body.contact
+			contact: body.contact,
+			resolvedWorkspace: workspace
 		});
 		if (!result) return jsonResponse({ error: 'Not found' }, 404);
 		return jsonResponse(result, 201);

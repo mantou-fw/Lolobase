@@ -85,6 +85,45 @@ function mapEscalation(row: ReaderEscalationRow, workspaceSlug: string): ReaderE
 	};
 }
 
+/** Lightweight existence/read-model queries avoid loading page content for validation/citations. */
+export async function hasAnyPublicPublishedPage(
+	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG
+): Promise<boolean> {
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceSlug);
+	if (!wsUuid) return false;
+	const rows = await db
+		.select({ one: sql<number>`1` })
+		.from(pages)
+		.where(
+			and(
+				eq(pages.workspaceId, wsUuid),
+				eq(pages.visibility, 'public'),
+				eq(pages.status, 'published')
+			)
+		)
+		.limit(1);
+	return rows.length > 0;
+}
+
+export async function listPublicReaderPageSummaries(
+	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG
+): Promise<Array<{ path: string; title: string }>> {
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceSlug);
+	if (!wsUuid) return [];
+	const rows = await db
+		.select({ path: pages.slug, title: pages.title })
+		.from(pages)
+		.where(
+			and(
+				eq(pages.workspaceId, wsUuid),
+				eq(pages.visibility, 'public'),
+				eq(pages.status, 'published')
+			)
+		)
+		.orderBy(asc(pages.slug));
+	return rows;
+}
+
 /** Cosine-distance search with hard workspace + public visibility predicates. */
 export async function searchPublicDocChunks(input: {
 	workspaceSlug: string;

@@ -1784,6 +1784,32 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 		expect((await exportWorkspaceDocsManifest('default')).branding?.colors?.primary).toBe('#0ea5e9');
 
 		await expect(
+			importWorkspaceDocsManifest('default', {
+				openapi: {
+					content: { openapi: '2.0', info: { title: 'Legacy', version: '1' }, paths: {} }
+				}
+			})
+		).rejects.toThrow(/OpenAPI/i);
+		await expect(
+			importWorkspaceDocsManifest('default', {
+				openapi: { sources: { bad: { content: { foo: 'bar' } } } }
+			})
+		).rejects.toThrow(/OpenAPI/i);
+		expect((await exportWorkspaceDocsManifest('default')).branding?.colors?.primary).toBe('#0ea5e9');
+		const validObjectManifest = await importWorkspaceDocsManifest('default', {
+			name: 'Valid Object Manifest',
+			openapi: {
+				content: {
+					openapi: '3.0.3',
+					info: { title: 'Object API', version: '1.0.0' },
+					paths: {}
+				}
+			}
+		});
+		expect(validObjectManifest.openapi?.content).toMatchObject({ openapi: '3.0.3' });
+		await importWorkspaceDocsManifest('default', importedManifest);
+
+		await expect(
 			importWorkspaceDocsManifest('does-not-exist', { name: 'Nope' })
 		).rejects.toThrow(/not found/i);
 	});

@@ -42,28 +42,48 @@ const EMBEDDING_BATCH_SIZE = 32;
 const MAX_EMBEDDING_INPUT_CHARS = 8000;
 const MAX_CHAT_ANSWER_CHARS = 12_000;
 export const MAX_PROVIDER_CONCURRENCY = 4;
+export const MAX_PROVIDER_QUEUE = 32;
+export const PROVIDER_ACQUIRE_TIMEOUT_MS = 10_000;
+
+interface ProviderQueueEntry {
+	resolve: (release: () => void) => void;
+	reject: (error: ReaderProviderError) => void;
+	timer: ReturnType<typeof setTimeout>;
+}
 
 class ProviderSemaphore {
 	private active = 0;
-	private queue: Array<() => void> = [];
+	private queue: ProviderQueueEntry[] = [];
 
 	async acquire(): Promise<() => void> {
 		if (this.active < MAX_PROVIDER_CONCURRENCY) {
 			this.active += 1;
 			return () => this.release();
 		}
-		return new Promise((resolve) => {
-			this.queue.push(() => {
-				this.active += 1;
-				resolve(() => this.release());
-			});
+		if (this.queue.length >= MAX_PROVIDER_QUEUE) {
+			throw new ReaderProviderError('upstream', 'Provider is busy; queue limit reached');
+		}
+		return new Promise((resolve, reject) => {
+			const entry: ProviderQueueEntry = {
+				resolve,
+				reject,
+				timer: setTimeout(() => {
+					const index = this.queue.indexOf(entry);
+					if (index >= 0) this.queue.splice(index, 1);
+					reject(new ReaderProviderError('timeout', 'Provider queue wait timed out'));
+				}, PROVIDER_ACQUIRE_TIMEOUT_MS)
+			};
+			this.queue.push(entry);
 		});
 	}
 
 	private release(): void {
 		this.active = Math.max(0, this.active - 1);
 		const next = this.queue.shift();
-		if (next) next();
+		if (!next) return;
+		clearTimeout(next.timer);
+		this.active += 1;
+		next.resolve(() => this.release());
 	}
 }
 

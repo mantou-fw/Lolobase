@@ -318,6 +318,129 @@ describe('docs validation service and CLI', () => {
 		).toBe(true);
 	});
 
+	it('matches renderer code-fence/setext/entity-anchor/HTML-id behavior and avoids fixture false positives', () => {
+		const codeFixture = validateDocsSet(
+			[
+				{
+					path: 'docs/guide.md',
+					content: [
+						'# Guide',
+						'',
+						'~~~md',
+						'[tilde dead](missing-tilde.md)',
+						'~~~',
+						'',
+						'````md',
+						'```',
+						'[nested dead](missing-nested.md)',
+						'```',
+						'````',
+						'',
+						'    [indented dead](missing-indented.md)',
+						'',
+						'Inline `[code dead](missing-inline.md)` is safe.'
+					].join('\n')
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(codeFixture.ok).toBe(true);
+		expect(codeFixture.issues).toEqual([]);
+
+		const setext = parseDocFile(
+			'docs/setext.md',
+			'Guide\n=====\n\nSub Title\n---\n\n[Sub](#sub-title)\n'
+		);
+		expect(setext.metadata?.title).toBe('Guide');
+		const setextLinks = validateDocsSet(
+			[
+				{
+					path: 'docs/setext.md',
+					content:
+						'Guide\n=====\n\nSub Title\n---\n\n[Good](#sub-title) [Bad](#no-such-heading)\n'
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(setextLinks.issues.some((item) => item.message.includes('#sub-title'))).toBe(false);
+		expect(setextLinks.issues.some((item) => item.message.includes('#no-such-heading'))).toBe(true);
+
+		const entityAnchors = validateDocsSet(
+			[
+				{
+					path: 'docs/entity.md',
+					content:
+						'# A & B\n\n[Renderer slug](#a-amp-b) [Raw slug](#a-b)\n'
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(entityAnchors.issues.some((item) => item.message.includes('#a-amp-b'))).toBe(false);
+		expect(entityAnchors.issues.some((item) => item.message.includes('#a-b'))).toBe(true);
+
+		const explicitId = validateDocsSet(
+			[
+				{
+					path: 'docs/html-heading.md',
+					content:
+						'# Overview\n\n<h2 id="custom-anchor">Custom Heading</h2>\n\n[Good](#custom-anchor) [Bad](#custom-missing)\n'
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(explicitId.issues.some((item) => item.message.includes('#custom-anchor'))).toBe(false);
+		expect(explicitId.issues.some((item) => item.message.includes('#custom-missing'))).toBe(true);
+
+		const blockquoteRef = validateDocsSet(
+			[
+				{
+					path: 'docs/quote-ref.md',
+					content: '# Quote\n\n> [quoted][ref]\n>\n> [ref]: missing-blockquote.md\n'
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(blockquoteRef.ok).toBe(false);
+		expect(blockquoteRef.issues.some((item) => item.message.includes('missing-blockquote.md'))).toBe(true);
+
+		const fixtures = validateDocsSet(
+			[
+				{
+					path: 'docs/api/fixture.json',
+					content: JSON.stringify({ title: 'OpenAPI fixture example', data: [1, 2, 3] })
+				},
+				{
+					path: 'docs/api/legacy.json',
+					content: JSON.stringify({ openapi: '2.0', info: {}, paths: {} })
+				},
+				{
+					path: 'docs/api/valid.json',
+					content: JSON.stringify({
+						openapi: '3.0.3',
+						info: { title: 'Valid', version: '1.0.0' },
+						paths: {}
+					})
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(
+			fixtures.issues.some(
+				(item) => item.path === 'docs/api/fixture.json' && item.code === 'invalid_openapi'
+			)
+		).toBe(false);
+		expect(
+			fixtures.issues.some(
+				(item) => item.path === 'docs/api/legacy.json' && item.code === 'invalid_openapi'
+			)
+		).toBe(true);
+		expect(
+			fixtures.issues.some(
+				(item) => item.path === 'docs/api/valid.json' && item.code === 'invalid_openapi'
+			)
+		).toBe(false);
+	});
+
 	it('runs as a standalone CLI with zero/non-zero exit codes and JSON output', async () => {
 		const dir = await mkdtemp(path.join(os.tmpdir(), 'lolobase-check-docs-'));
 		try {

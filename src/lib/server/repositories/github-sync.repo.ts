@@ -7,6 +7,7 @@ import {
 } from '../db/schema.js';
 
 export const GITHUB_DELIVERY_TTL_MS = 24 * 60 * 60 * 1000;
+export const GITHUB_DELIVERY_PROCESSING_TIMEOUT_MS = 5 * 60 * 1000;
 
 export interface GitHubSyncStateEntry {
 	repo: string;
@@ -15,39 +16,133 @@ export interface GitHubSyncStateEntry {
 	lastBeforeSha: string;
 	lastCommitAt: string | null;
 	lastSyncedAt: string;
+	resyncRequired: boolean;
+	resyncReason: string;
 }
 
-export async function consumeGitHubDelivery(input: {
+export interface GitHubDeliveryClaim {
+	claimed: boolean;
+	duplicate: boolean;
+	reason?: 'completed' | 'in_flight';
+}
+
+function mapState(row: typeof githubSyncState.$inferSelect): GitHubSyncStateEntry {
+	return {
+		repo: row.repo,
+		branch: row.branch,
+		lastSha: row.lastSha,
+		lastBeforeSha: row.lastBeforeSha,
+		lastCommitAt: row.lastCommitAt ? row.lastCommitAt.toISOString() : null,
+		lastSyncedAt: row.lastSyncedAt.toISOString(),
+		resyncRequired: row.resyncRequired,
+		resyncReason: row.resyncReason
+	};
+}
+
+export async function claimGitHubDelivery(input: {
 	deliveryId: string;
 	event?: string;
 	repo?: string;
 	ttlMs?: number;
+	processingTimeoutMs?: number;
 	now?: Date;
-}): Promise<{ accepted: boolean; duplicate: boolean }> {
+}): Promise<GitHubDeliveryClaim> {
 	const deliveryId = input.deliveryId.trim().slice(0, 255);
-	if (!deliveryId) return { accepted: true, duplicate: false };
+	if (!deliveryId) return { claimed: true, duplicate: false };
 	const now = input.now ?? new Date();
 	const ttlMs = Math.max(60_000, input.ttlMs ?? GITHUB_DELIVERY_TTL_MS);
+	const processingTimeoutMs = Math.max(
+		10_000,
+		input.processingTimeoutMs ?? GITHUB_DELIVERY_PROCESSING_TIMEOUT_MS
+	);
 	const expiresAt = new Date(now.getTime() + ttlMs);
+	const event = (input.event ?? '').slice(0, 80);
+	const repo = (input.repo ?? '').trim().toLowerCase().slice(0, 300);
 	return withTx(async (tx) => {
 		await tx
 			.delete(githubWebhookDeliveries)
 			.where(lt(githubWebhookDeliveries.expiresAt, now));
+		const [existing] = await tx
+			.select()
+			.from(githubWebhookDeliveries)
+			.where(eq(githubWebhookDeliveries.deliveryId, deliveryId))
+			.limit(1)
+			.for('update');
+		if (existing) {
+			if (existing.status === 'completed') {
+				return { claimed: false, duplicate: true, reason: 'completed' };
+			}
+			if (existing.status === 'processing') {
+				const claimedAtMs = (existing.claimedAt ?? existing.receivedAt).getTime();
+				if (now.getTime() - claimedAtMs < processingTimeoutMs) {
+					return { claimed: false, duplicate: true, reason: 'in_flight' };
+				}
+			}
+			await tx
+				.update(githubWebhookDeliveries)
+				.set({
+					event,
+					repo,
+					status: 'processing',
+					claimedAt: now,
+					completedAt: null,
+					expiresAt
+				})
+				.where(eq(githubWebhookDeliveries.id, existing.id));
+			return { claimed: true, duplicate: false };
+		}
 		const inserted = await tx
 			.insert(githubWebhookDeliveries)
 			.values({
 				deliveryId,
-				event: (input.event ?? '').slice(0, 80),
-				repo: (input.repo ?? '').slice(0, 300),
+				event,
+				repo,
+				status: 'processing',
+				claimedAt: now,
+				completedAt: null,
 				receivedAt: now,
 				expiresAt
 			})
 			.onConflictDoNothing({ target: githubWebhookDeliveries.deliveryId })
 			.returning({ id: githubWebhookDeliveries.id });
 		return inserted.length > 0
-			? { accepted: true, duplicate: false }
-			: { accepted: false, duplicate: true };
+			? { claimed: true, duplicate: false }
+			: { claimed: false, duplicate: true, reason: 'in_flight' };
 	});
+}
+
+export async function completeGitHubDelivery(
+	deliveryId: string,
+	now: Date = new Date()
+): Promise<void> {
+	const id = deliveryId.trim().slice(0, 255);
+	if (!id) return;
+	await db
+		.update(githubWebhookDeliveries)
+		.set({ status: 'completed', completedAt: now })
+		.where(
+			and(
+				eq(githubWebhookDeliveries.deliveryId, id),
+				eq(githubWebhookDeliveries.status, 'processing')
+			)
+		);
+}
+
+export async function failGitHubDelivery(
+	deliveryId: string,
+	now: Date = new Date()
+): Promise<void> {
+	const id = deliveryId.trim().slice(0, 255);
+	if (!id) return;
+	await db
+		.update(githubWebhookDeliveries)
+		.set({ status: 'failed', completedAt: now })
+		.where(
+			and(
+				eq(githubWebhookDeliveries.deliveryId, id),
+				eq(githubWebhookDeliveries.status, 'processing')
+			)
+		);
 }
 
 export async function getGitHubSyncState(
@@ -60,16 +155,7 @@ export async function getGitHubSyncState(
 		.from(githubSyncState)
 		.where(and(eq(githubSyncState.repo, normalizedRepo), eq(githubSyncState.branch, branch)))
 		.limit(1);
-	const found = row[0];
-	if (!found) return null;
-	return {
-		repo: found.repo,
-		branch: found.branch,
-		lastSha: found.lastSha,
-		lastBeforeSha: found.lastBeforeSha,
-		lastCommitAt: found.lastCommitAt ? found.lastCommitAt.toISOString() : null,
-		lastSyncedAt: found.lastSyncedAt.toISOString()
-	};
+	return row[0] ? mapState(row[0]) : null;
 }
 
 export async function hasGitHubSyncedCommit(
@@ -137,19 +223,14 @@ export async function recordGitHubSyncState(input: {
 					lastBeforeSha: beforeSha,
 					lastCommitAt: validCommitDate ?? existing.lastCommitAt,
 					lastSyncedAt: now,
+					resyncRequired: false,
+					resyncReason: '',
 					updatedAt: now
 				})
 				.where(eq(githubSyncState.id, existing.id))
 				.returning();
 			if (!updated) throw new Error('Failed to update GitHub sync state');
-			return {
-				repo: updated.repo,
-				branch: updated.branch,
-				lastSha: updated.lastSha,
-				lastBeforeSha: updated.lastBeforeSha,
-				lastCommitAt: updated.lastCommitAt ? updated.lastCommitAt.toISOString() : null,
-				lastSyncedAt: updated.lastSyncedAt.toISOString()
-			};
+			return mapState(updated);
 		}
 		const [created] = await tx
 			.insert(githubSyncState)
@@ -160,18 +241,95 @@ export async function recordGitHubSyncState(input: {
 				lastBeforeSha: beforeSha,
 				lastCommitAt: validCommitDate,
 				lastSyncedAt: now,
+				resyncRequired: false,
+				resyncReason: '',
 				createdAt: now,
 				updatedAt: now
 			})
 			.returning();
 		if (!created) throw new Error('Failed to create GitHub sync state');
+		return mapState(created);
+	});
+}
+
+export async function markGitHubSyncResyncRequired(input: {
+	repo: string;
+	branch: string;
+	reason: string;
+	now?: Date;
+}): Promise<void> {
+	const normalizedRepo = input.repo.trim().toLowerCase();
+	const now = input.now ?? new Date();
+	const reason = input.reason.slice(0, 500);
+	await withTx(async (tx) => {
+		const [existing] = await tx
+			.select()
+			.from(githubSyncState)
+			.where(
+				and(
+					eq(githubSyncState.repo, normalizedRepo),
+					eq(githubSyncState.branch, input.branch)
+				)
+			)
+			.limit(1);
+		if (existing) {
+			await tx
+				.update(githubSyncState)
+				.set({ resyncRequired: true, resyncReason: reason, updatedAt: now })
+				.where(eq(githubSyncState.id, existing.id));
+			return;
+		}
+		await tx
+			.insert(githubSyncState)
+			.values({
+				repo: normalizedRepo,
+				branch: input.branch,
+				lastSha: '',
+				lastBeforeSha: '',
+				lastCommitAt: null,
+				lastSyncedAt: now,
+				resyncRequired: true,
+				resyncReason: reason,
+				createdAt: now,
+				updatedAt: now
+			})
+			.onConflictDoNothing({
+				target: [githubSyncState.repo, githubSyncState.branch]
+			});
+	});
+}
+
+/** Explicit operator-only manual reset for same-SHA resync / force-rewind policy. */
+export async function resetGitHubSyncState(repo: string, branch: string): Promise<{
+	stateDeleted: number;
+	historyDeleted: number;
+	deliveriesDeleted: number;
+}> {
+	const normalizedRepo = repo.trim().toLowerCase();
+	return withTx(async (tx) => {
+		const states = await tx
+			.delete(githubSyncState)
+			.where(
+				and(eq(githubSyncState.repo, normalizedRepo), eq(githubSyncState.branch, branch))
+			)
+			.returning({ id: githubSyncState.id });
+		const commits = await tx
+			.delete(githubSyncCommits)
+			.where(
+				and(
+					eq(githubSyncCommits.repo, normalizedRepo),
+					eq(githubSyncCommits.branch, branch)
+				)
+			)
+			.returning({ id: githubSyncCommits.id });
+		const deliveries = await tx
+			.delete(githubWebhookDeliveries)
+			.where(eq(githubWebhookDeliveries.repo, normalizedRepo))
+			.returning({ id: githubWebhookDeliveries.id });
 		return {
-			repo: created.repo,
-			branch: created.branch,
-			lastSha: created.lastSha,
-			lastBeforeSha: created.lastBeforeSha,
-			lastCommitAt: created.lastCommitAt ? created.lastCommitAt.toISOString() : null,
-			lastSyncedAt: created.lastSyncedAt.toISOString()
+			stateDeleted: states.length,
+			historyDeleted: commits.length,
+			deliveriesDeleted: deliveries.length
 		};
 	});
 }

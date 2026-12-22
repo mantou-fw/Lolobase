@@ -197,7 +197,7 @@
 			<Card.Header>
 				<Card.Title>MCP Tool Calls</Card.Title>
 				<Card.Description>
-					Calls recorded by tool name; {summary.mcpTools.errorCount} failed of
+					Top 20 tools by calls; {summary.mcpTools.errorCount} failed of
 					{summary.mcpTools.total}.
 				</Card.Description>
 			</Card.Header>

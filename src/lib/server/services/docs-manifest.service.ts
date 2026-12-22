@@ -9,6 +9,7 @@ import {
 	findWorkspaceDocsManifestBySlug,
 	updateWorkspaceDocsManifest
 } from '../repositories/workspace.repo.js';
+import { validateManifestOpenApiContent } from './docs-validation.service.js';
 
 /** Read and safely normalize the stored docs.json manifest for a workspace. */
 export async function getWorkspaceDocsManifest(
@@ -40,6 +41,10 @@ export async function importWorkspaceDocsManifest(
 	rawManifest: unknown
 ): Promise<DocsManifest> {
 	const parsed = requireDocsManifest(rawManifest);
+	const openApiIssues = validateManifestOpenApiContent(parsed);
+	if (openApiIssues.length > 0) {
+		throw new Error(`Invalid OpenAPI content in docs.json manifest: ${openApiIssues.join('; ')}`);
+	}
 	const workspace = await findWorkspaceBySlug(workspaceSlug);
 	if (!workspace) throw new Error(`Workspace "${workspaceSlug}" not found`);
 	const saved = await updateWorkspaceDocsManifest(

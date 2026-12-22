@@ -2,12 +2,17 @@ import path from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import { parseDocsManifest, type DocsManifest } from '../../domain/docs/docs-manifest.js';
+import {
+	extractExplicitHeadingIds,
+	firstMarkdownHeadingTitle,
+	maskMarkdownCode,
+	scanMarkdownHeadings
+} from '../../domain/docs/markdown-scan.js';
 import { getManifestNavGroups } from '../../domain/docs/docs-manifest.js';
 import {
 	isReservedPath,
 	isValidPagePath,
-	normalizePagePath,
-	slugifyTitle
+	normalizePagePath
 } from '../../domain/page/page-path.js';
 import { tagListSchema } from '../../domain/page/page.schema.js';
 import { parseOpenApiDocument } from './openapi.service.js';
@@ -133,13 +138,45 @@ export function mapDocsFilePathToPagePath(
 	return pagePath;
 }
 
+function contentLooksLikeOpenApi(content: string): boolean {
+	const trimmed = content.trim();
+	if (!trimmed) return false;
+	try {
+		const parsed: unknown = JSON.parse(trimmed);
+		return (
+			Boolean(parsed) &&
+			typeof parsed === 'object' &&
+			!Array.isArray(parsed) &&
+			typeof (parsed as Record<string, unknown>).openapi === 'string'
+		);
+	} catch {
+		// Not JSON; fall through to YAML top-level key sniff.
+	}
+	return /(?:^|\n)[ \t]*(?:---[ \t]*\r?\n)?[ \t]*["']?openapi["']?[ \t]*:[ \t]*\S/.test(
+		content
+	);
+}
+
+export function isOpenApiCandidatePath(rawPath: string): boolean {
+	const normalized = normalizeDocsInputPath(rawPath) ?? rawPath;
+	const base = normalized.split('/').pop()?.toLowerCase() ?? '';
+	if (!/\.(?:json|ya?ml)$/.test(base)) return false;
+	if (/^(?:openapi(?:\.[^/]*)?|.*\.openapi)\.(?:json|ya?ml)$/i.test(base)) {
+		return true;
+	}
+	return /(?:^|\/)(?:docs\/)?api\//i.test(normalized);
+}
+
 export function isOpenApiSpecPath(rawPath: string, content = ''): boolean {
 	const normalized = normalizeDocsInputPath(rawPath) ?? rawPath;
 	const base = normalized.split('/').pop()?.toLowerCase() ?? '';
 	if (!/\.(?:json|ya?ml)$/.test(base)) return false;
-	if (/^(?:openapi(?:\.[^/]*)?|.*\.openapi)\.(?:json|ya?ml)$/i.test(base)) return true;
-	if (/\bapi\b/i.test(normalized) && /\bopenapi\b/i.test(content)) return true;
-	return false;
+	if (/^(?:openapi(?:\.[^/]*)?|.*\.openapi)\.(?:json|ya?ml)$/i.test(base)) {
+		return true;
+	}
+	if (!/\bapi\b/i.test(normalized)) return false;
+	if (!content) return false;
+	return contentLooksLikeOpenApi(content);
 }
 
 function issue(
@@ -149,14 +186,6 @@ function issue(
 	line?: number
 ): DocsValidationIssue {
 	return { code, path: issuePath, ...(line ? { line } : {}), message };
-}
-
-function firstHeadingTitle(body: string): string {
-	const withoutCode = body
-		.replace(/```[\s\S]*?```/g, (match) => match.replace(/[^\n]/g, ' '))
-		.replace(/`[^`\n]+`/g, (match) => ' '.repeat(match.length));
-	const match = /^#\s+(.+?)\s*#*\s*$/m.exec(withoutCode);
-	return match?.[1]?.trim() ?? '';
 }
 
 export function parseMarkdownFrontmatter(
@@ -223,7 +252,7 @@ export function parseDocFile(filePath: string, content: string): ParsedDocFile {
 	} else {
 		data = schemaParsed.data;
 	}
-	const title = data.title?.trim() || firstHeadingTitle(parsed.body);
+	const title = data.title?.trim() || firstMarkdownHeadingTitle(parsed.body);
 	if (!title) {
 		issues.push(
 			issue(
@@ -260,12 +289,6 @@ export function parseDocFile(filePath: string, content: string): ParsedDocFile {
 	};
 }
 
-function stripCodeForLinks(markdown: string): string {
-	return markdown
-		.replace(/```[\s\S]*?```/g, (match) => match.replace(/[^\n]/g, ' '))
-		.replace(/`[^`\n]+`/g, (match) => match.replace(/[^\n]/g, ' '));
-}
-
 function lineNumberAt(source: string, index: number, offset = 0): number {
 	return offset + source.slice(0, index).split('\n').length;
 }
@@ -275,44 +298,15 @@ interface ExtractedDocLink {
 	line: number;
 }
 
-function extractHeadingIds(content: string): Set<string> {
+function extractHeadingIdSet(content: string): Set<string> {
 	const ids = new Set<string>();
-	const counts = new Map<string, number>();
-	let fence: string | null = null;
-	for (const line of content.replace(/\r\n/g, '\n').split('\n')) {
-		const trimmedStart = line.trimStart();
-		const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmedStart);
-		if (fenceMatch) {
-			const marker = fenceMatch[1]![0]!;
-			if (!fence) fence = marker;
-			else if (fence === marker) fence = null;
-			continue;
-		}
-		if (fence) continue;
-		const headingMatch = /^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$/.exec(line);
-		if (!headingMatch) continue;
-		const plain = (headingMatch[2] ?? '')
-			.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
-			.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-			.replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, target: string, label?: string) =>
-				(label || target).trim()
-			)
-			.replace(/`([^`]*)`/g, '$1')
-			.replace(/(\*\*|__)(.*?)\1/g, '$2')
-			.replace(/(\*|_)(.*?)\1/g, '$2')
-			.replace(/<[^>]+>/g, '')
-			.replace(/\s+/g, ' ')
-			.trim();
-		const base = slugifyTitle(plain) || 'section';
-		const seen = counts.get(base) ?? 0;
-		counts.set(base, seen + 1);
-		ids.add(seen === 0 ? base : `${base}-${seen}`);
-	}
+	for (const heading of scanMarkdownHeadings(content)) ids.add(heading.id);
+	for (const explicitId of extractExplicitHeadingIds(content)) ids.add(explicitId);
 	return ids;
 }
 
 function extractDocLinks(body: string, lineOffset: number): ExtractedDocLink[] {
-	const source = stripCodeForLinks(body);
+	const source = maskMarkdownCode(body);
 	const links: ExtractedDocLink[] = [];
 	const wikiRe = /\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/g;
 	for (const match of source.matchAll(wikiRe)) {
@@ -338,7 +332,8 @@ function extractDocLinks(body: string, lineOffset: number): ExtractedDocLink[] {
 			});
 		}
 	}
-	const referenceDefinitionRe = /^[ \t]*\[([^\]]+)\]:[ \t]*<?([^\s>]+)>?[^\r\n]*$/gm;
+	const referenceDefinitionRe =
+		/^[ \t]*(?:>[ \t]?)*[ \t]*\[([^\]]+)\]:[ \t]*<?([^\s>]+)>?[^\r\n]*$/gm;
 	for (const match of source.matchAll(referenceDefinitionRe)) {
 		const raw = match[2]!.trim();
 		if (raw) {
@@ -652,7 +647,7 @@ export function validateDocsSet(
 		if (!isMarkdownDocPath(file.path)) continue;
 		if (docsRoot && !file.path.startsWith(`${docsRoot}/`)) continue;
 		const pagePath = mapDocsFilePathToPagePath(file.path, docsRoot);
-		if (pagePath) headingsByPage.set(pagePath, extractHeadingIds(file.content));
+		if (pagePath) headingsByPage.set(pagePath, extractHeadingIdSet(file.content));
 	}
 
 	const openApiFiles: string[] = [];
@@ -687,7 +682,7 @@ export function validateDocsSet(
 		const currentPagePath = mapDocsFilePathToPagePath(file.path, docsRoot);
 		const linkHeadings = new Map(headingsByPage);
 		if (currentPagePath) {
-			linkHeadings.set(currentPagePath, extractHeadingIds(markdown.body));
+			linkHeadings.set(currentPagePath, extractHeadingIdSet(markdown.body));
 		}
 		for (const link of extractDocLinks(markdown.body, lineOffset)) {
 			const raw = link.raw;
