@@ -16,6 +16,16 @@ export interface RenderedMarkdown {
 	toc: PageTocItem[];
 }
 
+export interface RenderMarkdownAuditHeading {
+	depth: number;
+	id: string;
+	text: string;
+}
+
+export interface RenderedMarkdownWithAudit extends RenderedMarkdown {
+	headings: RenderMarkdownAuditHeading[];
+}
+
 export interface RenderMarkdownOptions {
 	/** Reusable snippet map keyed by snippet name (content is markdown and sanitized). */
 	snippets?: Record<string, string>;
@@ -32,6 +42,7 @@ interface RenderState {
 	depth: number;
 	stack: string[];
 	budget: MdxBudget;
+	headingAudit?: RenderMarkdownAuditHeading[];
 }
 
 const CODE_FENCE_OR_INLINE_RE = /(```[\s\S]*?```|`[^`\n]+`)/g;
@@ -157,6 +168,7 @@ function renderMarkdownHtml(
 		const renderedInline = this.parser.parseInline(tokens);
 		const plainText = stripInlineTags(renderedInline);
 		const id = createUniqueSlug(plainText, slugCounts);
+		state.headingAudit?.push({ depth, id, text: plainText });
 
 		if (depth >= 2 && depth <= 4) {
 			toc.push({ id, text: plainText, depth });
@@ -221,6 +233,24 @@ export function renderMarkdownDocument(
 		budget: createMdxBudget()
 	});
 	return { html, toc };
+}
+
+/** Same render pipeline as renderMarkdownDocument plus the renderer's heading audit trail. */
+export function renderMarkdownDocumentWithAudit(
+	rawMarkdown: string,
+	options: RenderMarkdownOptions = {}
+): RenderedMarkdownWithAudit {
+	const toc: PageTocItem[] = [];
+	const headings: RenderMarkdownAuditHeading[] = [];
+	const html = renderMarkdownHtml(rawMarkdown, options, {
+		toc,
+		slugCounts: new Map<string, number>(),
+		depth: 0,
+		stack: [],
+		budget: createMdxBudget(),
+		headingAudit: headings
+	});
+	return { html, toc, headings };
 }
 
 export function renderPublicMarkdownDocument(

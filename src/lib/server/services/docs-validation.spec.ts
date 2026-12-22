@@ -5,10 +5,13 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
 	formatDocsValidationReport,
+	getDocsValidationCacheStatsForTests,
 	mapDocsFilePathToPagePath,
 	parseDocFile,
+	resetDocsValidationCacheForTests,
 	validateDocsSet
 } from './docs-validation.service.js';
+import { renderMarkdownDocument } from './markdown.service.js';
 
 const VALID_OPENAPI = `openapi: 3.0.3
 info:
@@ -1134,6 +1137,421 @@ describe('docs validation service and CLI', () => {
 			)
 		).toBe(true);
 		expect(nestedMdxElapsed).toBeLessThan(2000);
+	});
+
+	it('guards quadratic scanners, multiline/fence bypasses, and accepts valid code/comment/inline-code docs', () => {
+		const repeatedA = `# Repeated\n\n${'<A'.repeat(100_000)}`;
+		const repeatedStart = performance.now();
+		const repeatedResult = validateDocsSet(
+			[{ path: 'docs/quadratic.md', content: repeatedA }],
+			{ docsRoot: 'docs' }
+		);
+		const repeatedElapsed = performance.now() - repeatedStart;
+		expect(repeatedResult.ok).toBe(false);
+		expect(
+			repeatedResult.issues.some(
+				(item) => item.code === 'invalid_markdown' && /component nesting/i.test(item.message)
+			)
+		).toBe(true);
+		expect(repeatedElapsed).toBeLessThan(500);
+
+		const renderStart = performance.now();
+		const renderedRepeated = renderMarkdownDocument('<A'.repeat(100_000));
+		const renderElapsed = performance.now() - renderStart;
+		expect(renderedRepeated.html.length).toBeGreaterThan(0);
+		expect(renderElapsed).toBeLessThan(1000);
+
+		const bypassCases: Array<{ name: string; content: string; expected: RegExp }> = [
+			{
+				name: 'multiline opening tags',
+				content: `# T\n\n${'<Callout\n>'.repeat(600)}`,
+				expected: /component nesting/i
+			},
+			{
+				name: 'mismatched closing tags',
+				content: `# T\n\n${'<Callout></X>'.repeat(600)}`,
+				expected: /component nesting/i
+			},
+			{
+				name: 'multiline self-closing tags',
+				content: `# T\n\n${'<Callout\n/>'.repeat(25_000)}`,
+				expected: /component usage/i
+			},
+			{
+				name: 'unclosed multiline tags',
+				content: `# T\n\n${'<Callout\n'.repeat(5000)}`,
+				expected: /component nesting/i
+			},
+			{
+				name: '4-space fake fence then 20k tags',
+				content: `# T\n\n    \`\`\`\n\n${'<Callout/>\n'.repeat(20_001)}`,
+				expected: /component usage/i
+			},
+			{
+				name: '4-space fake fence then 3000 blockquotes',
+				content: `# T\n\n    \`\`\`\n\n${'> '.repeat(3000)}\n`,
+				expected: /blockquote nesting/i
+			},
+			{
+				name: '70 nested lists',
+				content: `# T\n\n${Array.from(
+					{ length: 70 },
+					(_, index) => `${'  '.repeat(index)}- item ${index}`
+				).join('\n')}\n`,
+				expected: /list nesting/i
+			},
+			{
+				name: '120 nested lists',
+				content: `# T\n\n${Array.from(
+					{ length: 120 },
+					(_, index) => `${'  '.repeat(index)}- item ${index}`
+				).join('\n')}\n`,
+				expected: /list nesting/i
+			}
+		];
+		for (const scenario of bypassCases) {
+			const started = performance.now();
+			const result = validateDocsSet(
+				[{ path: 'docs/bypass.md', content: scenario.content }],
+				{ docsRoot: 'docs' }
+			);
+			const elapsed = performance.now() - started;
+			expect(result.ok, scenario.name).toBe(false);
+			expect(
+				result.issues.some(
+					(item) =>
+						item.code === 'invalid_markdown' &&
+						scenario.expected.test(item.message) &&
+						item.message.includes('Unable to parse Markdown structure')
+				),
+				scenario.name
+			).toBe(true);
+			expect(elapsed, `${scenario.name} took ${elapsed.toFixed(1)}ms`).toBeLessThan(1000);
+		}
+
+		const validCases: Array<{ name: string; content: string }> = [
+			{
+				name: 'inline code tags',
+				content: `# Inline Code\n\n${'` <Callout> `\n'.repeat(65)}`
+			},
+			{
+				name: 'blockquote fenced code',
+				content: `# Blockquote Fence\n\n> \`\`\`jsx\n> ${'<Callout>'.repeat(65)}\n> \`\`\`\n`
+			},
+			{
+				name: 'list fenced code',
+				content: `# List Fence\n\n- item\n  \`\`\`jsx\n  ${'<Callout>'.repeat(65)}\n  \`\`\`\n`
+			},
+			{
+				name: 'indented code',
+				content: `# Indented Code\n\n    ${'<Callout>'.repeat(65)}\n`
+			},
+			{
+				name: 'multiline HTML comment',
+				content: `# Comment\n\n<!--\n${'<Callout>'.repeat(65)}\n-->\n`
+			},
+			{
+				name: 'single-line HTML comment',
+				content: `# Comment One Line\n\n<!-- ${'<Callout>'.repeat(65)} -->\n`
+			},
+			{
+				name: 'normal sibling MDX tags',
+				content: `# Many Tags\n\n${Array.from(
+					{ length: 2100 },
+					(_, index) => `<Callout>Tag ${index}</Callout>`
+				).join('\n')}\n`
+			},
+			{
+				name: 'escaped MDX tags are literal',
+				content: `# Escaped Tags\n\n${'\\<Callout>'.repeat(600)}\n`
+			}
+		];
+		for (const scenario of validCases) {
+			const started = performance.now();
+			const result = validateDocsSet(
+				[{ path: 'docs/valid.md', content: scenario.content }],
+				{ docsRoot: 'docs' }
+			);
+			const elapsed = performance.now() - started;
+			expect(result.issues, scenario.name).toEqual([]);
+			expect(result.ok, scenario.name).toBe(true);
+			expect(elapsed, `${scenario.name} took ${elapsed.toFixed(1)}ms`).toBeLessThan(3000);
+		}
+	});
+
+	it('maps link issue lines back to Markdown source lines including frontmatter and multiline tags', () => {
+		const frontmatterLink = [
+			'---',
+			'title: Source Lines',
+			'description: Line mapping',
+			'---',
+			'# Source Lines',
+			'',
+			'intro',
+			'',
+			'text',
+			'',
+			'prefix',
+			'[frontmatter dead](missing-frontmatter-line.md)',
+			''
+		].join('\n');
+		const frontmatterResult = validateDocsSet(
+			[{ path: 'docs/frontmatter-lines.md', content: frontmatterLink }],
+			{ docsRoot: 'docs' }
+		);
+		const frontmatterIssue = frontmatterResult.issues.find(
+			(item) => item.code === 'dead_link' && item.message.includes('missing-frontmatter-line.md')
+		);
+		expect(frontmatterIssue?.line).toBe(12);
+
+		const sourceLine10 = [
+			'# Source Line Ten',
+			'',
+			'one',
+			'two',
+			'three',
+			'four',
+			'five',
+			'six',
+			'seven',
+			'[line ten](missing-line-ten.md)',
+			''
+		].join('\n');
+		const sourceLine10Result = validateDocsSet(
+			[{ path: 'docs/line-ten.md', content: sourceLine10 }],
+			{ docsRoot: 'docs' }
+		);
+		expect(
+			sourceLine10Result.issues.find((item) => item.message.includes('missing-line-ten.md'))?.line
+		).toBe(10);
+
+		const multilineHtml = [
+			'# Multiline HTML',
+			'',
+			'',
+			'',
+			'<a',
+			'  class="missing"',
+			'  href="missing-multiline-tag.md">Multiline</a>',
+			''
+		].join('\n');
+		const multilineHtmlResult = validateDocsSet(
+			[{ path: 'docs/multiline-html.md', content: multilineHtml }],
+			{ docsRoot: 'docs' }
+		);
+		expect(
+			multilineHtmlResult.issues.find((item) =>
+				item.message.includes('missing-multiline-tag.md')
+			)?.line
+		).toBe(5);
+
+		const mixedLines = [
+			'# Mixed Lines',
+			'',
+			'<Card',
+			'  title="Card"',
+			'  href="missing-card-line.md">Card</Card>',
+			'',
+			'| Col | Link |',
+			'| --- | --- |',
+			'| Row | [table dead](missing-table-line.md) |',
+			'',
+			'Wiki [[missing-wiki-line|Wiki Label]]',
+			'',
+			'[reference dead][ref-line]',
+			'',
+			'[ref-line]: missing-reference-line.md',
+			'',
+			'```md',
+			'[code dead](missing-code-line.md)',
+			'```',
+			''
+		].join('\n');
+		const mixedResult = validateDocsSet(
+			[{ path: 'docs/mixed-lines.md', content: mixedLines }],
+			{ docsRoot: 'docs' }
+		);
+		const lineFor = (needle: string): number | undefined =>
+			mixedResult.issues.find((item) => item.message.includes(needle))?.line;
+		expect(lineFor('missing-card-line.md')).toBe(3);
+		expect(lineFor('missing-table-line.md')).toBe(9);
+		expect(lineFor('missing-wiki-line')).toBe(11);
+		expect(lineFor('missing-reference-line.md')).toBe(15);
+		expect(lineFor('missing-code-line.md')).toBeUndefined();
+	});
+
+	it('resolves relative internal links from the current page directory', () => {
+		const result = validateDocsSet(
+			[
+				{
+					path: 'docs/guides/intro.md',
+					content: [
+						'# Intro',
+						'',
+						'[same api](api/ref.md)',
+						'[dot api](./api/ref.md)',
+						'[parent api](../api/ref.md)',
+						'[root api](/api/root.md)',
+						'[same anchor](#intro)',
+						'[wrong root-like](api/other.md)',
+						'[wrong nested](guides/other.md)'
+					].join('\n')
+				},
+				{ path: 'docs/guides/api/ref.md', content: '# Guides API' },
+				{ path: 'docs/api/ref.md', content: '# Root API' },
+				{ path: 'docs/api/root.md', content: '# Rooted API' },
+				{ path: 'docs/api/other.md', content: '# Other Root API' },
+				{ path: 'docs/guides/other.md', content: '# Guides Other' }
+			],
+			{ docsRoot: 'docs' }
+		);
+		const deadMessages = result.issues
+			.filter((item) => item.code === 'dead_link')
+			.map((item) => item.message);
+		for (const valid of [
+			'api/ref.md',
+			'./api/ref.md',
+			'../api/ref.md',
+			'/api/root.md',
+			'#intro'
+		]) {
+			expect(
+				result.issues.some(
+					(item) => item.code === 'dead_link' && item.message.includes(`"${valid}"`)
+				),
+				valid
+			).toBe(false);
+		}
+		expect(deadMessages.some((message) => message.includes('"api/other.md"'))).toBe(true);
+		expect(deadMessages.some((message) => message.includes('"guides/other.md"'))).toBe(true);
+	});
+
+	it('bounds analysis cache to extracted data and validates frontmatter/H1/OpenAPI edge cases', () => {
+		resetDocsValidationCacheForTests();
+		const mathBody = `# Math\n\n${'$x^2 + y^2 = z^2$ '.repeat(1600)}`;
+		const mathResult = validateDocsSet(
+			[{ path: 'docs/math-cache.md', content: mathBody }],
+			{ docsRoot: 'docs' }
+		);
+		expect(mathResult.ok).toBe(true);
+		const mathStats = getDocsValidationCacheStatsForTests();
+		expect(mathStats.entries).toBe(1);
+		expect(mathStats.chars).toBeLessThan(mathBody.length + 5000);
+
+		for (let index = 0; index < 20; index += 1) {
+			const body = `# Multi ${index}\n\n${`Paragraph ${index} `.repeat(1200)}`;
+			const result = validateDocsSet(
+				[{ path: `docs/multi-${index}.md`, content: body }],
+				{ docsRoot: 'docs' }
+			);
+			expect(result.ok).toBe(true);
+		}
+		const multiStats = getDocsValidationCacheStatsForTests();
+		expect(multiStats.entries).toBeGreaterThan(1);
+		expect(multiStats.entries).toBeLessThanOrEqual(512);
+		expect(multiStats.chars).toBeLessThan(2_000_000);
+
+		const emptyFrontmatter = parseDocFile(
+			'docs/empty-fm.md',
+			'---\n---\n# Empty Frontmatter Title\n'
+		);
+		expect(emptyFrontmatter.issues).toEqual([]);
+		expect(emptyFrontmatter.metadata?.title).toBe('Empty Frontmatter Title');
+
+		const nonTopLevelH1s = [
+			'> # Quoted Heading',
+			'- # List Heading',
+			'<details><summary>More</summary><h1>Details Heading</h1></details>',
+			'<Callout>\n\n# Callout Heading\n\n</Callout>',
+			'<h1>Raw HTML Heading</h1>',
+			'<h1 id="raw-id">Raw HTML Id Heading</h1>'
+		];
+		for (const content of nonTopLevelH1s) {
+			const parsed = parseDocFile('docs/non-top-h1.md', content);
+			expect(parsed.metadata?.title, content).toBeUndefined();
+			expect(
+				parsed.issues.some(
+					(item) =>
+						item.code === 'invalid_frontmatter' &&
+						item.message.includes('top-level H1')
+				),
+				content
+			).toBe(true);
+		}
+
+		const outsideOpenApi = validateDocsSet(
+			[
+				{
+					path: 'outside/api/legacy.json',
+					content: JSON.stringify({ openapi: '2.0', info: {}, paths: {} })
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(outsideOpenApi.ok).toBe(true);
+		expect(outsideOpenApi.openApiFiles).toEqual([]);
+
+		const unusedReference = validateDocsSet(
+			[
+				{
+					path: 'docs/unused-ref.md',
+					content: '# Unused Ref\n\n[unused]: missing-unused.md\n'
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(unusedReference.ok).toBe(true);
+		expect(unusedReference.issues).toEqual([]);
+
+		const strippedSchemes = validateDocsSet(
+			[
+				{
+					path: 'docs/schemes.md',
+					content: [
+						'# Schemes',
+						'',
+						'[ftp](ftp://example.com/file)',
+						'<a href="javascript:alert(1)">js</a>',
+						'<a href="data:text/html,<h1>x</h1>">data</a>',
+						'<a href="http:example.com">bad http</a>',
+						'![unchecked image](missing-image.png)'
+					].join('\n')
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(strippedSchemes.ok).toBe(true);
+		expect(strippedSchemes.issues).toEqual([]);
+	});
+
+	it('detects ambiguous dual manifest candidates in one docs set', () => {
+		const result = validateDocsSet(
+			[
+				{
+					path: 'docs/docs.json',
+					content: JSON.stringify({
+						name: 'Valid Manifest',
+						navigation: { groups: [{ group: 'Guides', pages: ['guide'] }] }
+					})
+				},
+				{
+					path: 'docs.json',
+					content: JSON.stringify({
+						name: 'Ghost Manifest',
+						navigation: { groups: [{ group: 'Ghosts', pages: ['ghost/page'] }] }
+					})
+				},
+				{ path: 'docs/guide.md', content: '# Guide' }
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(result.ok).toBe(false);
+		expect(result.manifestPath).toBeNull();
+		expect(
+			result.issues.filter(
+				(item) => item.code === 'invalid_manifest' && item.message.includes('Ambiguous')
+			).length
+		).toBe(2);
 	});
 
 	it('runs as a standalone CLI with zero/non-zero exit codes and JSON output', async () => {

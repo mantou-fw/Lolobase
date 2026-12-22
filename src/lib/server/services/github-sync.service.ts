@@ -968,7 +968,8 @@ async function handlePush(
 	for (const filePath of [...changes.modified, ...changes.added]) upsertFiles.set(filePath, filePath);
 	for (const filePath of changes.removed) removedFiles.push(filePath);
 
-	let manifestFile: { path: string; content: string } | null = null;
+	const manifestFiles: Array<{ path: string; content: string }> = [];
+	let ambiguousManifest = false;
 	let pendingManifest: {
 		path: string;
 		parsedJson: unknown;
@@ -990,7 +991,7 @@ async function handlePush(
 				sha,
 				fetchImpl
 			);
-			manifestFile = { path: filePath, content };
+			manifestFiles.push({ path: filePath, content });
 			validationFiles.push({ path: filePath, content });
 		} catch (error) {
 			const message = error instanceof Error ? error.message : 'fetch failed';
@@ -998,7 +999,18 @@ async function handlePush(
 			report.manifest = { path: filePath, updated: false, errors: [message] };
 		}
 	}
-	if (manifestFile) {
+	if (manifestFiles.length > 1) {
+		ambiguousManifest = true;
+		const ambiguousPaths = manifestFiles.map((file) => file.path).sort();
+		report.manifest = {
+			path: ambiguousPaths[0]!,
+			updated: false,
+			errors: [
+				`Ambiguous docs.json manifest candidates in one push: ${ambiguousPaths.join(', ')}`
+			]
+		};
+	} else if (manifestFiles.length === 1) {
+		const manifestFile = manifestFiles[0]!;
 		let parsedJson: unknown;
 		let manifestErrors: string[] = [];
 		try {
@@ -1129,6 +1141,7 @@ async function handlePush(
 			errors: manifestRefIssues.map((item) => item.message)
 		};
 	}
+	if (ambiguousManifest) pendingManifest = null;
 	if (report.manifest?.errors.length) report.errors.push(...report.manifest.errors);
 	reportValidationErrors(report);
 	let finalized = finalizeReport(report);
@@ -1145,10 +1158,11 @@ async function handlePush(
 		finalized.ok = false;
 		return finalized;
 	}
-	if (pendingManifest && manifestRefIssues.length > 0) {
-		// Manifest page-reference validation failed: do not persist the manifest,
-		// do not mutate pages, and do not advance sync state. Delivery fails and
-		// can be retried with the same failed delivery ID.
+	if (ambiguousManifest || (pendingManifest && manifestRefIssues.length > 0)) {
+		// Ambiguous manifest candidates or manifest page-reference validation
+		// failed: do not persist the manifest, do not mutate pages, and do not
+		// advance sync state. Delivery fails and can be retried with the same
+		// failed delivery ID.
 		finalized.status = 'failed';
 		finalized.ok = false;
 		return finalized;

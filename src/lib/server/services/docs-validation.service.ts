@@ -10,7 +10,7 @@ import {
 	normalizePagePath
 } from '../../domain/page/page-path.js';
 import { tagListSchema } from '../../domain/page/page.schema.js';
-import { renderMarkdownDocument } from './markdown.service.js';
+import { renderMarkdownDocumentWithAudit, type RenderMarkdownAuditHeading } from './markdown.service.js';
 import { parseOpenApiDocument } from './openapi.service.js';
 
 export interface DocsValidationFile {
@@ -77,7 +77,7 @@ export interface ParsedDocFile {
 	issues: DocsValidationIssue[];
 }
 
-const FRONTMATTER_RE = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
+const FRONTMATTER_RE = /^---[ \t]*\r?\n([\s\S]*?)^---[ \t]*(?:\r?\n|$)/m;
 const DOC_FRONTMATTER_SCHEMA = z
 	.object({
 		title: z.string().trim().min(1, 'title must not be empty').max(180, 'title is too long').optional(),
@@ -100,6 +100,7 @@ const MAX_VALIDATED_MARKDOWN_CHARS = 2_000_000;
 const MAX_MARKDOWN_NESTING_DEPTH = 64;
 const MAX_MARKDOWN_INDENT_COLUMNS = 256;
 const MAX_MDX_TAG_COUNT = 20_000;
+const MAX_MDX_TAG_SCAN_CHARS = 4096;
 const DOC_ANALYSIS_CACHE_ENTRIES = 512;
 const DOC_ANALYSIS_CACHE_CHARS = 16_000_000;
 
@@ -251,7 +252,6 @@ interface DocLink {
 
 interface DocAnalysisSuccess {
 	ok: true;
-	html: string;
 	headings: Array<{ depth: number; id: string }>;
 	headingIds: Set<string>;
 	links: DocLink[];
@@ -265,8 +265,22 @@ interface DocAnalysisFailure {
 
 type DocAnalysisResult = DocAnalysisSuccess | DocAnalysisFailure;
 
-const docAnalysisCache = new Map<string, { result: DocAnalysisResult; chars: number }>();
+interface CachedAnalysis {
+	result: DocAnalysisResult;
+	chars: number;
+}
+
+const docAnalysisCache = new Map<string, CachedAnalysis>();
 let docAnalysisCacheChars = 0;
+
+export function getDocsValidationCacheStatsForTests(): { entries: number; chars: number } {
+	return { entries: docAnalysisCache.size, chars: docAnalysisCacheChars };
+}
+
+export function resetDocsValidationCacheForTests(): void {
+	docAnalysisCache.clear();
+	docAnalysisCacheChars = 0;
+}
 
 function markdownParseErrorMessage(error: unknown): string {
 	const detail =
@@ -278,159 +292,510 @@ function markdownParseErrorMessage(error: unknown): string {
 	return `Unable to parse Markdown structure: ${detail}`;
 }
 
-function guardMdxLine(
-	line: string,
-	state: { depth: number; tags: number }
-): string | null {
-	let cursor = 0;
-	while (cursor < line.length) {
-		const next = line.indexOf('<', cursor);
-		if (next < 0) return null;
-		let scan = next + 1;
-		if (line[scan] === '/') scan += 1;
-		if (!line[scan] || !/[A-Z]/.test(line[scan]!)) {
-			cursor = next + 1;
+interface SourceRange {
+	start: number;
+	end: number;
+}
+
+interface MarkdownComplexityResult {
+	error: string | null;
+	ignoredRanges: SourceRange[];
+}
+
+interface ScanTagResult {
+	complete: boolean;
+	end: number;
+	name: string;
+	closing: boolean;
+	selfClosing: boolean;
+}
+
+function mergeIgnoredRanges(ranges: SourceRange[]): SourceRange[] {
+	const sorted = ranges
+		.filter((range) => range.end > range.start)
+		.sort((a, b) => a.start - b.start || a.end - b.end);
+	const merged: SourceRange[] = [];
+	for (const range of sorted) {
+		const last = merged[merged.length - 1];
+		if (last && range.start <= last.end) {
+			last.end = Math.max(last.end, range.end);
+		} else {
+			merged.push({ start: range.start, end: range.end });
+		}
+	}
+	return merged;
+}
+
+function isOffsetIgnored(index: number, ranges: SourceRange[]): boolean {
+	let low = 0;
+	let high = ranges.length - 1;
+	while (low <= high) {
+		const mid = (low + high) >>> 1;
+		const range = ranges[mid]!;
+		if (index < range.start) high = mid - 1;
+		else if (index >= range.end) low = mid + 1;
+		else return true;
+	}
+	return false;
+}
+
+function scanMdxTagAt(body: string, start: number): ScanTagResult | null {
+	let cursor = start + 1;
+	let closing = false;
+	if (body[cursor] === '/') {
+		closing = true;
+		cursor += 1;
+	}
+	const first = body[cursor];
+	if (!first || !/[A-Z]/.test(first)) return null;
+	const nameStart = cursor;
+	while (cursor < body.length && /[A-Za-z0-9]/.test(body[cursor]!)) cursor += 1;
+	const name = body.slice(nameStart, cursor);
+	const limit = Math.min(body.length, start + MAX_MDX_TAG_SCAN_CHARS);
+	let quote: string | null = null;
+	let lastNonWhitespace = '';
+	while (cursor < limit) {
+		const ch = body[cursor]!;
+		if (quote) {
+			if (ch === quote) {
+				quote = null;
+				lastNonWhitespace = ch;
+				cursor += 1;
+				continue;
+			}
+			if (ch === '<') {
+				const next = body[cursor + 1];
+				const afterSlash = next === '/' ? body[cursor + 2] : next;
+				if (next && /[A-Z]/.test(next)) {
+					return { complete: false, end: cursor, name, closing, selfClosing: false };
+				}
+				if (next === '/' && afterSlash && /[A-Z]/.test(afterSlash)) {
+					return { complete: false, end: cursor, name, closing, selfClosing: false };
+				}
+			}
+			lastNonWhitespace = ch;
+			cursor += 1;
 			continue;
 		}
-		const nameStart = scan;
-		while (scan < line.length && /[A-Za-z0-9]/.test(line[scan]!)) scan += 1;
-		const name = line.slice(nameStart, scan);
-		let quote: string | null = null;
-		let closed = false;
-		let selfClosing = false;
-		while (scan < line.length) {
-			const ch = line[scan]!;
-			if (quote) {
-				if (ch === quote) quote = null;
-				scan += 1;
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+			lastNonWhitespace = ch;
+			cursor += 1;
+			continue;
+		}
+		if (ch === '<') {
+			return { complete: false, end: cursor, name, closing, selfClosing: false };
+		}
+		if (ch === '>') {
+			return {
+				complete: true,
+				end: cursor + 1,
+				name,
+				closing,
+				selfClosing: lastNonWhitespace === '/'
+			};
+		}
+		if (ch !== ' ' && ch !== '\t' && ch !== '\n' && ch !== '\r') {
+			lastNonWhitespace = ch;
+		}
+		cursor += 1;
+	}
+	return { complete: false, end: cursor, name, closing, selfClosing: false };
+}
+
+function scanMdxTagComplexity(
+	body: string,
+	codeRanges: SourceRange[]
+): MarkdownComplexityResult {
+	const extraRanges: SourceRange[] = [];
+	const stack: string[] = [];
+	let tagCount = 0;
+	let backslashRun = 0;
+	let i = 0;
+	let rangeIndex = 0;
+	const length = body.length;
+	while (i < length) {
+		while (rangeIndex < codeRanges.length && codeRanges[rangeIndex]!.end <= i) {
+			rangeIndex += 1;
+		}
+		const range = codeRanges[rangeIndex];
+		if (range && i >= range.start && i < range.end) {
+			i = range.end;
+			continue;
+		}
+		const ch = body[i]!;
+		if (ch === '\\') {
+			backslashRun += 1;
+			i += 1;
+			continue;
+		}
+		const escaped = backslashRun % 2 === 1;
+		backslashRun = 0;
+		if (ch === '`') {
+			let runEnd = i + 1;
+			while (runEnd < length && body[runEnd] === '`') runEnd += 1;
+			const run = body.slice(i, runEnd);
+			const lineEnd = body.indexOf('\n', runEnd);
+			const lineLimit = lineEnd < 0 ? length : lineEnd;
+			const close = body.indexOf(run, runEnd);
+			if (
+				close >= 0 &&
+				close + run.length <= lineLimit &&
+				close - runEnd <= MAX_MDX_TAG_SCAN_CHARS
+			) {
+				extraRanges.push({ start: i, end: close + run.length });
+				i = close + run.length;
 				continue;
 			}
-			if (ch === '"' || ch === "'") {
-				quote = ch;
-				scan += 1;
+			i = runEnd;
+			continue;
+		}
+		if (ch === '<' && !escaped) {
+			if (body.startsWith('<!--', i)) {
+				const close = body.indexOf('-->', i + 4);
+				const end = close < 0 ? length : close + 3;
+				extraRanges.push({ start: i, end });
+				i = end;
 				continue;
 			}
-			if (ch === '>') {
-				selfClosing = /\/\s*$/.test(line.slice(nameStart, scan));
-				scan += 1;
-				closed = true;
+			const tag = scanMdxTagAt(body, i);
+			if (tag) {
+				tagCount += 1;
+				if (tagCount > MAX_MDX_TAG_COUNT) {
+					return {
+						error: `Markdown component usage exceeds ${MAX_MDX_TAG_COUNT} tags`,
+						ignoredRanges: mergeIgnoredRanges([...codeRanges, ...extraRanges])
+					};
+				}
+				if (!tag.complete) {
+					if (!tag.closing) {
+						stack.push(tag.name);
+						if (stack.length > MAX_MARKDOWN_NESTING_DEPTH) {
+							return {
+								error: `Markdown component nesting exceeds ${MAX_MARKDOWN_NESTING_DEPTH} levels`,
+								ignoredRanges: mergeIgnoredRanges([...codeRanges, ...extraRanges])
+							};
+						}
+					}
+					i = Math.max(i + 1, tag.end);
+					continue;
+				}
+				if (!tag.selfClosing) {
+					if (tag.closing) {
+						if (stack.length > 0 && stack[stack.length - 1] === tag.name) {
+							stack.pop();
+						}
+					} else {
+						stack.push(tag.name);
+						if (stack.length > MAX_MARKDOWN_NESTING_DEPTH) {
+							return {
+								error: `Markdown component nesting exceeds ${MAX_MARKDOWN_NESTING_DEPTH} levels`,
+								ignoredRanges: mergeIgnoredRanges([...codeRanges, ...extraRanges])
+							};
+						}
+					}
+				}
+				i = tag.end;
+				continue;
+			}
+		}
+		i += 1;
+	}
+	return {
+		error: null,
+		ignoredRanges: mergeIgnoredRanges([...codeRanges, ...extraRanges])
+	};
+}
+
+function scanMarkdownComplexity(body: string): MarkdownComplexityResult {
+	const ignoredRanges: SourceRange[] = [];
+	const addRange = (start: number, end: number): void => {
+		if (end <= start) return;
+		const last = ignoredRanges[ignoredRanges.length - 1];
+		if (last && start <= last.end) {
+			last.end = Math.max(last.end, end);
+		} else {
+			ignoredRanges.push({ start, end });
+		}
+	};
+	if (body.length > MAX_VALIDATED_MARKDOWN_CHARS) {
+		return {
+			error: `Markdown document is too large to validate (${body.length} characters exceeds ${MAX_VALIDATED_MARKDOWN_CHARS})`,
+			ignoredRanges
+		};
+	}
+	let fence: { char: string; len: number } | null = null;
+	let indentedCodeActive = false;
+	let prevBlank = true;
+	let inHtmlComment = false;
+	const listBases: number[] = [];
+	const length = body.length;
+	let lineStart = 0;
+	while (lineStart <= length) {
+		const newline = body.indexOf('\n', lineStart);
+		const lineEnd = newline < 0 ? length : newline;
+		const lineEndWithNewline = newline < 0 ? length : newline + 1;
+		const nextLineStart = newline < 0 ? length + 1 : newline + 1;
+
+		if (fence) {
+			addRange(lineStart, lineEndWithNewline);
+			let cursor = lineStart;
+			while (cursor < lineEnd) {
+				while (cursor < lineEnd && (body[cursor] === ' ' || body[cursor] === '\t')) {
+					cursor += 1;
+				}
+				if (cursor < lineEnd && body[cursor] === '>') {
+					cursor += 1;
+					if (cursor < lineEnd && (body[cursor] === ' ' || body[cursor] === '\t')) {
+						cursor += 1;
+					}
+					continue;
+				}
 				break;
 			}
-			scan += 1;
-		}
-		if (!closed) {
-			cursor = next + 1;
+			let runEnd = cursor;
+			while (runEnd < lineEnd && body[runEnd] === fence.char) runEnd += 1;
+			if (runEnd - cursor >= fence.len) {
+				let tail = runEnd;
+				while (tail < lineEnd && (body[tail] === ' ' || body[tail] === '\t')) tail += 1;
+				if (tail === lineEnd) fence = null;
+			}
+			prevBlank = false;
+			indentedCodeActive = false;
+			lineStart = nextLineStart;
 			continue;
 		}
-		if (!name || !/^[A-Z]/.test(name)) {
-			cursor = scan;
+
+		if (inHtmlComment) {
+			addRange(lineStart, lineEndWithNewline);
+			const close = body.indexOf('-->', lineStart);
+			if (close >= 0 && close < lineEnd) inHtmlComment = false;
+			prevBlank = false;
+			indentedCodeActive = false;
+			lineStart = nextLineStart;
 			continue;
 		}
-		state.tags += 1;
-		if (state.tags > MAX_MDX_TAG_COUNT) {
-			return `Markdown component usage exceeds ${MAX_MDX_TAG_COUNT} tags`;
+
+		let rawBlank = true;
+		for (let index = lineStart; index < lineEnd; index += 1) {
+			if (body[index] !== ' ' && body[index] !== '\t') {
+				rawBlank = false;
+				break;
+			}
 		}
-		const closing = line[next + 1] === '/';
-		if (!selfClosing) {
-			if (closing) {
-				state.depth = Math.max(0, state.depth - 1);
-			} else {
-				state.depth += 1;
-				if (state.depth > MAX_MARKDOWN_NESTING_DEPTH) {
-					return `Markdown component nesting exceeds ${MAX_MARKDOWN_NESTING_DEPTH} levels`;
+		if (rawBlank) {
+			if (indentedCodeActive) addRange(lineStart, lineEndWithNewline);
+			prevBlank = true;
+			lineStart = nextLineStart;
+			continue;
+		}
+
+		{
+			let commentCursor = lineStart;
+			while (
+				commentCursor < lineEnd &&
+				(body[commentCursor] === ' ' || body[commentCursor] === '\t')
+			) {
+				commentCursor += 1;
+			}
+			if (body.startsWith('<!--', commentCursor)) {
+				const close = body.indexOf('-->', commentCursor + 4);
+				if (close < 0 || close >= lineEnd) {
+					inHtmlComment = true;
+					addRange(lineStart, lineEndWithNewline);
+					prevBlank = false;
+					indentedCodeActive = false;
+					lineStart = nextLineStart;
+					continue;
 				}
 			}
 		}
-		cursor = scan;
-	}
-	return null;
-}
 
-function guardLineDepth(line: string): string | null {
-	let columns = 0;
-	let cursor = 0;
-	while (cursor < line.length) {
-		const ch = line[cursor]!;
-		if (ch === ' ') columns += 1;
-		else if (ch === '\t') columns += 4;
-		else break;
-		cursor += 1;
-		if (columns > MAX_MARKDOWN_INDENT_COLUMNS) {
-			return `Markdown indentation exceeds ${MAX_MARKDOWN_INDENT_COLUMNS} columns`;
-		}
-	}
-	// Count leading blockquote markers without scanning the entire long line.
-	let quoteCursor = 0;
-	let quoteDepth = 0;
-	while (quoteDepth <= MAX_MARKDOWN_NESTING_DEPTH) {
-		while (line[quoteCursor] === ' ' || line[quoteCursor] === '\t') quoteCursor += 1;
-		if (line[quoteCursor] !== '>') break;
-		quoteDepth += 1;
-		quoteCursor += 1;
-		if (line[quoteCursor] === ' ' || line[quoteCursor] === '\t') quoteCursor += 1;
-	}
-	if (quoteDepth > MAX_MARKDOWN_NESTING_DEPTH) {
-		return `Markdown blockquote nesting exceeds ${MAX_MARKDOWN_NESTING_DEPTH} levels`;
-	}
-	// Count repeated nested list markers on the same line.
-	let listCursor = 0;
-	let listDepth = 0;
-	while (listDepth <= MAX_MARKDOWN_NESTING_DEPTH) {
-		while (line[listCursor] === ' ' || line[listCursor] === '\t') listCursor += 1;
-		const marker = line[listCursor];
-		let markerEnd = listCursor;
-		if (marker === '-' || marker === '+' || marker === '*') {
-			markerEnd = listCursor + 1;
-		} else if (marker && /[0-9]/.test(marker)) {
-			while (markerEnd < line.length && /[0-9]/.test(line[markerEnd]!)) markerEnd += 1;
-			if (line[markerEnd] !== '.' && line[markerEnd] !== ')') break;
-			markerEnd += 1;
-		} else {
+		let cursor = lineStart;
+		let col = 0;
+		let quoteDepth = 0;
+		const markers: Array<{ indent: number; width: number }> = [];
+		let wsCols = 0;
+		let contentIndent = 0;
+		let contentStart = lineEnd;
+		let broke = false;
+		while (cursor < lineEnd) {
+			wsCols = 0;
+			while (cursor < lineEnd) {
+				const ch = body[cursor];
+				if (ch === ' ') {
+					col += 1;
+					wsCols += 1;
+					cursor += 1;
+				} else if (ch === '\t') {
+					col += 4;
+					wsCols += 4;
+					cursor += 1;
+				} else {
+					break;
+				}
+				if (col > MAX_MARKDOWN_INDENT_COLUMNS) {
+					return {
+						error: `Markdown indentation exceeds ${MAX_MARKDOWN_INDENT_COLUMNS} columns`,
+						ignoredRanges
+					};
+				}
+			}
+			if (cursor < lineEnd && body[cursor] === '>') {
+				quoteDepth += 1;
+				if (quoteDepth > MAX_MARKDOWN_NESTING_DEPTH) {
+					return {
+						error: `Markdown blockquote nesting exceeds ${MAX_MARKDOWN_NESTING_DEPTH} levels`,
+						ignoredRanges
+					};
+				}
+				cursor += 1;
+				if (cursor < lineEnd && (body[cursor] === ' ' || body[cursor] === '\t')) {
+					cursor += 1;
+				}
+				continue;
+			}
+			let markerWidth = 0;
+			if (cursor < lineEnd) {
+				const ch = body[cursor];
+				if (
+					(ch === '-' || ch === '+' || ch === '*') &&
+					(cursor + 1 >= lineEnd ||
+						body[cursor + 1] === ' ' ||
+						body[cursor + 1] === '\t')
+				) {
+					markerWidth = 1;
+				} else if (ch >= '0' && ch <= '9') {
+					let digitsEnd = cursor;
+					while (
+						digitsEnd < lineEnd &&
+						digitsEnd - cursor < 9 &&
+						body[digitsEnd]! >= '0' &&
+						body[digitsEnd]! <= '9'
+					) {
+						digitsEnd += 1;
+					}
+					if (
+						digitsEnd < lineEnd &&
+						(body[digitsEnd] === '.' || body[digitsEnd] === ')') &&
+						(digitsEnd + 1 >= lineEnd ||
+							body[digitsEnd + 1] === ' ' ||
+							body[digitsEnd + 1] === '\t')
+					) {
+						markerWidth = digitsEnd - cursor + 1;
+					}
+				}
+			}
+			if (markerWidth > 0) {
+				markers.push({ indent: col, width: markerWidth });
+				if (markers.length > MAX_MARKDOWN_NESTING_DEPTH) {
+					return {
+						error: `Markdown list nesting exceeds ${MAX_MARKDOWN_NESTING_DEPTH} levels`,
+						ignoredRanges
+					};
+				}
+				col += markerWidth;
+				cursor += markerWidth;
+				continue;
+			}
+			contentIndent = wsCols;
+			contentStart = cursor;
+			broke = true;
 			break;
 		}
-		if (line[markerEnd] !== ' ' && line[markerEnd] !== '\t') break;
-		while (line[markerEnd] === ' ' || line[markerEnd] === '\t') markerEnd += 1;
-		listDepth += 1;
-		listCursor = markerEnd;
-	}
-	if (listDepth > MAX_MARKDOWN_NESTING_DEPTH) {
-		return `Markdown list nesting exceeds ${MAX_MARKDOWN_NESTING_DEPTH} levels`;
-	}
-	return null;
-}
-
-function validateMarkdownComplexity(body: string): string | null {
-	if (body.length > MAX_VALIDATED_MARKDOWN_CHARS) {
-		return `Markdown document is too large to validate (${body.length} characters exceeds ${MAX_VALIDATED_MARKDOWN_CHARS})`;
-	}
-	let fenceChar = '';
-	let fenceLen = 0;
-	let mdxState = { depth: 0, tags: 0 };
-	let start = 0;
-	while (start <= body.length) {
-		const newline = body.indexOf('\n', start);
-		const end = newline < 0 ? body.length : newline;
-		const rawLine = body.slice(start, end);
-		const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
-		const fenceMatch = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(line);
-		if (fenceChar) {
-			if (fenceMatch && fenceMatch[1]![0] === fenceChar && fenceMatch[1]!.length >= fenceLen && /^[ \t]*$/.test(fenceMatch[2] ?? '')) {
-				fenceChar = '';
-				fenceLen = 0;
-			}
-		} else if (fenceMatch && !(fenceMatch[1]!.startsWith('`') && (fenceMatch[2] ?? '').includes('`'))) {
-			fenceChar = fenceMatch[1]![0]!;
-			fenceLen = fenceMatch[1]!.length;
-		} else {
-			const lineError = guardLineDepth(line);
-			if (lineError) return lineError;
-			const mdxError = guardMdxLine(line, mdxState);
-			if (mdxError) return mdxError;
+		if (!broke) {
+			contentIndent = wsCols;
+			contentStart = lineEnd;
 		}
-		if (newline < 0) break;
-		start = newline + 1;
+
+		let lineBlank = true;
+		for (let index = contentStart; index < lineEnd; index += 1) {
+			if (body[index] !== ' ' && body[index] !== '\t') {
+				lineBlank = false;
+				break;
+			}
+		}
+		if (lineBlank) {
+			if (indentedCodeActive) addRange(lineStart, lineEndWithNewline);
+			prevBlank = true;
+			lineStart = nextLineStart;
+			continue;
+		}
+
+		let effectiveIndent = contentIndent;
+		if (markers.length > 0) {
+			for (const marker of markers) {
+				while (
+					listBases.length > 0 &&
+					listBases[listBases.length - 1]! > marker.indent
+				) {
+					listBases.pop();
+				}
+				listBases.push(marker.indent + marker.width + 1);
+				if (listBases.length > MAX_MARKDOWN_NESTING_DEPTH) {
+					return {
+						error: `Markdown list nesting exceeds ${MAX_MARKDOWN_NESTING_DEPTH} levels`,
+						ignoredRanges
+					};
+				}
+			}
+			effectiveIndent = contentIndent;
+		} else {
+			while (
+				listBases.length > 0 &&
+				listBases[listBases.length - 1]! > contentIndent
+			) {
+				listBases.pop();
+			}
+			const base = listBases.length > 0 ? listBases[listBases.length - 1]! : 0;
+			effectiveIndent = Math.max(0, contentIndent - base);
+		}
+
+		if (effectiveIndent <= 3 && contentStart < lineEnd) {
+			const fenceChar = body[contentStart];
+			if (fenceChar === '`' || fenceChar === '~') {
+				let runEnd = contentStart;
+				while (runEnd < lineEnd && body[runEnd] === fenceChar) runEnd += 1;
+				const runLength = runEnd - contentStart;
+				if (runLength >= 3) {
+					let infoHasBacktick = false;
+					if (fenceChar === '`') {
+						for (let index = runEnd; index < lineEnd; index += 1) {
+							if (body[index] === '`') {
+								infoHasBacktick = true;
+								break;
+							}
+						}
+					}
+					if (!infoHasBacktick) {
+						fence = { char: fenceChar, len: runLength };
+						addRange(lineStart, lineEndWithNewline);
+						prevBlank = false;
+						indentedCodeActive = false;
+						lineStart = nextLineStart;
+						continue;
+					}
+				}
+			}
+		}
+
+		if (
+			markers.length === 0 &&
+			effectiveIndent >= 4 &&
+			(prevBlank || indentedCodeActive)
+		) {
+			addRange(lineStart, lineEndWithNewline);
+			indentedCodeActive = true;
+			prevBlank = false;
+			lineStart = nextLineStart;
+			continue;
+		}
+
+		indentedCodeActive = false;
+		prevBlank = false;
+		lineStart = nextLineStart;
 	}
-	return null;
+	return scanMdxTagComplexity(body, ignoredRanges);
 }
 
 function computeLineStarts(text: string): number[] {
@@ -478,23 +843,28 @@ function collectNodeText(root: HtmlDomNode): string {
 	return parts.join('').replace(/\s+/g, ' ').trim();
 }
 
-function parseRenderedHtml(html: string): Omit<DocAnalysisSuccess, 'ok' | 'html'> {
-	const lineStarts = computeLineStarts(html);
+function parseRenderedHtml(
+	html: string,
+	auditHeadings: RenderMarkdownAuditHeading[]
+): {
+	headings: Array<{ depth: number; id: string }>;
+	headingIds: Set<string>;
+	links: Array<{ raw: string }>;
+	firstH1: string;
+} {
 	const document = parseDocument(html, {
 		withStartIndices: true,
 		decodeEntities: true
 	}) as unknown as HtmlDomNode;
 	const headingIds = new Set<string>();
 	const headings: Array<{ depth: number; id: string }> = [];
-	const links: DocLink[] = [];
-	let firstH1 = '';
-	let foundH1 = false;
+	const links: Array<{ raw: string }> = [];
 	const stack = [...(document.children ?? [])].reverse();
 	while (stack.length > 0) {
 		const node = stack.pop()!;
 		if (
 			typeof node.name === 'string' &&
-			Array.isArray(node.children) // element nodes (text/comment nodes have no children array)
+			Array.isArray(node.children)
 		) {
 			const name = node.name.toLowerCase();
 			if (/^h[1-6]$/.test(name)) {
@@ -503,19 +873,10 @@ function parseRenderedHtml(html: string): Omit<DocAnalysisSuccess, 'ok' | 'html'
 					headingIds.add(id);
 					headings.push({ depth: Number(name.slice(1)), id });
 				}
-				if (!foundH1 && name === 'h1') {
-					foundH1 = true;
-					firstH1 = collectNodeText(node);
-				}
 			}
 			if (name === 'a') {
 				const href = (node.attribs?.href ?? '').trim();
-				if (href) {
-					links.push({
-						raw: href,
-						line: lineNumberAtOffset(lineStarts, node.startIndex ?? 0)
-					});
-				}
+				if (href) links.push({ raw: href });
 			}
 		}
 		if (node.children && node.children.length > 0) {
@@ -524,11 +885,217 @@ function parseRenderedHtml(html: string): Omit<DocAnalysisSuccess, 'ok' | 'html'
 			}
 		}
 	}
+	const auditH1Ids = new Set(
+		auditHeadings.filter((heading) => heading.depth === 1).map((heading) => heading.id)
+	);
+	let firstH1 = '';
+	for (const child of document.children ?? []) {
+		if (
+			typeof child.name === 'string' &&
+			child.name.toLowerCase() === 'h1' &&
+			auditH1Ids.has((child.attribs?.id ?? '').trim())
+		) {
+			firstH1 = collectNodeText(child);
+			break;
+		}
+	}
 	return { headings, headingIds, links, firstH1 };
 }
 
+function findSourceTagContaining(body: string, index: number): number | null {
+	let tagStart = -1;
+	let searchFrom = index - 1;
+	while (searchFrom >= 0 && index - searchFrom <= MAX_MDX_TAG_SCAN_CHARS) {
+		const lt = body.lastIndexOf('<', searchFrom);
+		if (lt < 0) break;
+		const next = body[lt + 1];
+		if (next && (/[A-Za-z/]/.test(next))) {
+			let p = lt + 1;
+			if (body[p] === '/') p += 1;
+			if (body[p] && /[A-Za-z]/.test(body[p]!)) {
+				let quote: string | null = null;
+				const limit = Math.min(body.length, lt + MAX_MDX_TAG_SCAN_CHARS);
+				let containsIndex = false;
+				let closed = false;
+				while (p < limit) {
+					const ch = body[p]!;
+					if (quote) {
+						if (ch === quote) quote = null;
+						p += 1;
+						continue;
+					}
+					if (ch === '"' || ch === "'") {
+						quote = ch;
+						p += 1;
+						continue;
+					}
+					if (ch === '>') {
+						closed = true;
+						if (p > index) containsIndex = true;
+						break;
+					}
+					if (p === index) containsIndex = true;
+					p += 1;
+				}
+				if (closed && containsIndex) {
+					tagStart = lt;
+					break;
+				}
+			}
+		}
+		searchFrom = lt - 1;
+	}
+	return tagStart >= 0 ? tagStart : null;
+}
+
+function expandSourceStart(
+	body: string,
+	index: number,
+	_href: string
+): { start: number; score: number } {
+	const tagStart = findSourceTagContaining(body, index);
+	if (tagStart !== null) return { start: tagStart, score: 3 };
+	const wikiOpen = body.lastIndexOf('[[', index);
+	if (wikiOpen >= 0 && index - wikiOpen <= 2048) {
+		const wikiCloseBefore = body.lastIndexOf(']]', index);
+		if (wikiCloseBefore < wikiOpen) return { start: wikiOpen, score: 3 };
+	}
+	const closeParen = body.lastIndexOf('](', index);
+	if (closeParen >= 0 && index - closeParen <= 2048) {
+		let inlineDestination = true;
+		for (let cursor = closeParen + 2; cursor < index; cursor += 1) {
+			const ch = body[cursor]!;
+			if (ch === ')' || ch === '\n' || ch === '\r') {
+				inlineDestination = false;
+				break;
+			}
+		}
+		if (inlineDestination) {
+			const bracketOpen = body.lastIndexOf('[', closeParen - 1);
+			if (bracketOpen >= 0 && closeParen - bracketOpen <= 2048) {
+				return { start: bracketOpen, score: 2 };
+			}
+			return { start: closeParen, score: 2 };
+		}
+	}
+	return { start: index, score: 1 };
+}
+
+function buildHrefVariants(href: string): string[] {
+	const variants: string[] = [];
+	const add = (value: string): void => {
+		const trimmed = value.trim();
+		if (trimmed && !variants.includes(trimmed)) variants.push(trimmed);
+	};
+	const raw = href.trim();
+	if (!raw) return variants;
+	add(raw);
+	let decoded = raw;
+	try {
+		decoded = decodeURIComponent(raw);
+	} catch {
+		decoded = raw;
+	}
+	add(decoded);
+	const sources = [raw, decoded];
+	for (const source of sources) {
+		const withoutHash = source.split('#')[0] ?? '';
+		if (withoutHash) add(withoutHash);
+		if (source.startsWith('/')) add(source.slice(1));
+		const workspaceMatch = /^\/w\/[^/]+\/(.+)$/i.exec(source);
+		if (workspaceMatch) {
+			add(workspaceMatch[1]!);
+			add(`/${workspaceMatch[1]!}`);
+		}
+	}
+	if (raw.includes(' ')) add(raw.replace(/ /g, '%20'));
+	if (decoded.includes(' ')) add(decoded.replace(/ /g, '%20'));
+	if (raw.includes('&')) add(raw.replace(/&/g, '&amp;'));
+	if (decoded.includes('&')) add(decoded.replace(/&/g, '&amp;'));
+	return variants;
+}
+
+interface SourceLinkCandidate {
+	start: number;
+	line: number;
+	score: number;
+}
+
+function findLinkCandidate(
+	body: string,
+	lowerBody: string,
+	href: string,
+	ignoredRanges: SourceRange[],
+	lineStarts: number[],
+	usedStarts: Set<number>
+): SourceLinkCandidate | null {
+	const variants = buildHrefVariants(href);
+	let bestUnused: SourceLinkCandidate | null = null;
+	let firstAny: SourceLinkCandidate | null = null;
+	for (const variant of variants) {
+		let from = 0;
+		while (from <= body.length) {
+			let index = body.indexOf(variant, from);
+			if (index < 0 && lowerBody.length === body.length) {
+				index = lowerBody.indexOf(variant.toLowerCase(), from);
+			}
+			if (index < 0) break;
+			from = index + 1;
+			if (isOffsetIgnored(index, ignoredRanges)) continue;
+			const expanded = expandSourceStart(body, index, href);
+			const candidate: SourceLinkCandidate = {
+				start: expanded.start,
+				line: lineNumberAtOffset(lineStarts, expanded.start),
+				score: expanded.score
+			};
+			if (!firstAny || candidate.score > firstAny.score) firstAny = candidate;
+			if (!usedStarts.has(candidate.start)) {
+				if (!bestUnused || candidate.score > bestUnused.score) bestUnused = candidate;
+			}
+		}
+	}
+	return bestUnused ?? firstAny;
+}
+
+function assignSourceLinkLines(
+	body: string,
+	links: Array<{ raw: string }>,
+	ignoredRanges: SourceRange[]
+): DocLink[] {
+	if (links.length === 0) return [];
+	const lineStarts = computeLineStarts(body);
+	const lowerBody = body.toLowerCase();
+	const usedStarts = new Set<number>();
+	const mapped: DocLink[] = [];
+	for (const link of links) {
+		const candidate = findLinkCandidate(
+			body,
+			lowerBody,
+			link.raw,
+			ignoredRanges,
+			lineStarts,
+			usedStarts
+		);
+		if (candidate) {
+			usedStarts.add(candidate.start);
+			mapped.push({ raw: link.raw, line: candidate.line });
+		} else {
+			mapped.push({ raw: link.raw, line: 1 });
+		}
+	}
+	return mapped;
+}
+
+function estimateResultChars(result: DocAnalysisResult): number {
+	if (!result.ok) return result.error.length;
+	let chars = result.firstH1.length;
+	for (const heading of result.headings) chars += heading.id.length + 8;
+	for (const link of result.links) chars += link.raw.length + 8;
+	return chars;
+}
+
 function rememberAnalysisResult(key: string, result: DocAnalysisResult): DocAnalysisResult {
-	const chars = key.length;
+	const chars = key.length + estimateResultChars(result);
 	const existing = docAnalysisCache.get(key);
 	if (existing) {
 		docAnalysisCacheChars -= existing.chars;
@@ -556,16 +1123,16 @@ function analyzeMarkdownBody(body: string): DocAnalysisResult {
 		docAnalysisCache.set(body, cached);
 		return cached.result;
 	}
-	const complexityError = validateMarkdownComplexity(body);
-	if (complexityError) {
+	const guard = scanMarkdownComplexity(body);
+	if (guard.error) {
 		return rememberAnalysisResult(body, {
 			ok: false,
-			error: markdownParseErrorMessage(complexityError)
+			error: markdownParseErrorMessage(guard.error)
 		});
 	}
-	let html: string;
+	let rendered: ReturnType<typeof renderMarkdownDocumentWithAudit>;
 	try {
-		html = renderMarkdownDocument(body).html;
+		rendered = renderMarkdownDocumentWithAudit(body);
 	} catch (error) {
 		return rememberAnalysisResult(body, {
 			ok: false,
@@ -573,8 +1140,15 @@ function analyzeMarkdownBody(body: string): DocAnalysisResult {
 		});
 	}
 	try {
-		const parsed = parseRenderedHtml(html);
-		return rememberAnalysisResult(body, { ok: true, html, ...parsed });
+		const parsed = parseRenderedHtml(rendered.html, rendered.headings);
+		const links = assignSourceLinkLines(body, parsed.links, guard.ignoredRanges);
+		return rememberAnalysisResult(body, {
+			ok: true,
+			headings: parsed.headings,
+			headingIds: parsed.headingIds,
+			links,
+			firstH1: parsed.firstH1
+		});
 	} catch (error) {
 		return rememberAnalysisResult(body, {
 			ok: false,
@@ -582,6 +1156,7 @@ function analyzeMarkdownBody(body: string): DocAnalysisResult {
 		});
 	}
 }
+
 
 export function parseDocFile(filePath: string, content: string): ParsedDocFile {
 	const parsed = parseMarkdownFrontmatter(filePath, content);
@@ -694,7 +1269,6 @@ function checkResolvedAnchor(
 function checkInternalLinkTarget(
 	rawTarget: string,
 	currentPagePath: string | null,
-	docsRoot: string,
 	knownPagePaths: Set<string>,
 	headingsByPage: Map<string, Set<string>>
 ): boolean {
@@ -732,33 +1306,18 @@ function checkInternalLinkTarget(
 		if (!page || !knownPagePaths.has(page)) return false;
 		return checkResolvedAnchor(page, decodedAnchor, headingsByPage);
 	}
-	const candidates = new Set<string>();
+	// Relative links always resolve against the current page directory.
 	const normalizedPathOnly = pathOnly.replace(/\.(?:md|mdx)$/i, '');
-	const direct = normalizePagePath(normalizedPathOnly);
-	if (direct && !isReservedPath(direct)) candidates.add(direct);
-	if (docsRoot && normalizedPathOnly.startsWith(`${docsRoot}/`)) {
-		const stripped = normalizePagePath(normalizedPathOnly.slice(docsRoot.length + 1));
-		if (stripped) candidates.add(stripped);
-	}
 	const baseDir = (currentPagePath ?? '').split('/').slice(0, -1).join('/');
-	const baseDirWithDocsRoot = docsRoot && baseDir ? `${docsRoot}/${baseDir}` : baseDir;
-	const resolved = baseDirWithDocsRoot
-		? path.posix.normalize(`${baseDirWithDocsRoot}/${normalizedPathOnly}`)
-		: path.posix.normalize(normalizedPathOnly);
-	if (resolved && !resolved.startsWith('../') && !resolved.startsWith('/')) {
-		const mappedWithRoot = mapDocsFilePathToPagePath(`${resolved}.md`, docsRoot);
-		if (mappedWithRoot) candidates.add(mappedWithRoot);
-		const mappedAtRoot = mapDocsFilePathToPagePath(`${resolved}.md`, '');
-		if (mappedAtRoot) candidates.add(mappedAtRoot);
-		const strippedResolved = docsRoot && resolved.startsWith(`${docsRoot}/`)
-			? resolved.slice(docsRoot.length + 1)
-			: resolved;
-		const fallback = normalizePagePath(strippedResolved);
-		if (fallback) candidates.add(fallback);
+	const resolved = path.posix.normalize(
+		baseDir ? `${baseDir}/${normalizedPathOnly}` : normalizedPathOnly
+	);
+	if (!resolved || resolved === '.' || resolved.startsWith('../') || resolved.startsWith('/')) {
+		return false;
 	}
-	const matched = [...candidates].find((candidate) => knownPagePaths.has(candidate));
-	if (!matched) return false;
-	return checkResolvedAnchor(matched, decodedAnchor, headingsByPage);
+	const page = normalizePagePath(resolved);
+	if (!page || isReservedPath(page) || !knownPagePaths.has(page)) return false;
+	return checkResolvedAnchor(page, decodedAnchor, headingsByPage);
 }
 
 export function validateManifestOpenApiContent(manifest: DocsManifest): string[] {
@@ -922,11 +1481,23 @@ export function validateDocsSet(
 		docsRoot ? `${docsRoot}/docs.json` : 'docs.json',
 		'docs.json'
 	].filter((candidate): candidate is string => Boolean(candidate));
-	const manifestFile = normalizedFiles.find((file) =>
+	const manifestFiles = normalizedFiles.filter((file) =>
 		manifestCandidates.some((candidate) => candidate === file.path)
 	);
+	const manifestFile = manifestFiles.length === 1 ? manifestFiles[0]! : null;
 	let manifestPath: string | null = null;
-	if (manifestFile) {
+	if (manifestFiles.length > 1) {
+		const ambiguousPaths = manifestFiles.map((file) => file.path).sort();
+		for (const manifestCandidate of manifestFiles) {
+			issues.push(
+				issue(
+					'invalid_manifest',
+					manifestCandidate.path,
+					`Ambiguous docs.json manifest candidates in one validation set: ${ambiguousPaths.join(', ')}`
+				)
+			);
+		}
+	} else if (manifestFile) {
 		manifestPath = manifestFile.path;
 		validateManifestContent(
 			manifestFile.path,
@@ -943,6 +1514,7 @@ export function validateDocsSet(
 			markdown: ParsedDocMarkdown;
 			doc: ParsedDocFile;
 			analysis: DocAnalysisResult;
+			frontmatterLineOffset: number;
 		}
 	>();
 	const openApiFiles: string[] = [];
@@ -959,9 +1531,20 @@ export function validateDocsSet(
 			}
 			for (const item of doc.issues) issues.push(item);
 			const analysis = analyzeMarkdownBody(markdown.body);
-			analyzedDocs.set(file.path, { markdown, doc, analysis });
+			const prefixLength = Math.max(0, file.content.length - markdown.body.length);
+			let frontmatterLineOffset = 0;
+			for (let index = 0; index < prefixLength; index += 1) {
+				if (file.content[index] === '\n') frontmatterLineOffset += 1;
+			}
+			analyzedDocs.set(file.path, {
+				markdown,
+				doc,
+				analysis,
+				frontmatterLineOffset
+			});
 			continue;
 		}
+		if (docsRoot && !file.path.startsWith(`${docsRoot}/`)) continue;
 		if (!isOpenApiSpecPath(file.path, file.content)) continue;
 		try {
 			parseOpenApiDocument(file.content);
@@ -990,6 +1573,7 @@ export function validateDocsSet(
 		for (const link of entry.analysis.links) {
 			const raw = link.raw;
 			if (!raw) continue;
+			const sourceLine = link.line + entry.frontmatterLineOffset;
 			if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
 				const checked = validateExternalLink(raw);
 				if (!checked.ok) {
@@ -998,7 +1582,7 @@ export function validateDocsSet(
 							'invalid_link',
 							filePath,
 							checked.message ?? 'Invalid external URL',
-							link.line
+							sourceLine
 						)
 					);
 				}
@@ -1008,7 +1592,6 @@ export function validateDocsSet(
 				!checkInternalLinkTarget(
 					raw,
 					currentPagePath,
-					docsRoot,
 					knownPagePaths,
 					headingsByPage
 				)
@@ -1018,7 +1601,7 @@ export function validateDocsSet(
 						'dead_link',
 						filePath,
 						`Internal link target not found: "${raw}"`,
-						link.line
+						sourceLine
 					)
 				);
 			}

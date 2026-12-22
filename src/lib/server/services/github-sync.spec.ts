@@ -2122,6 +2122,78 @@ FRESH_RETRY_BODY
 		).toBe(true);
 	});
 
+	it('fails closed when one push contains ambiguous manifest candidates (M1)', async () => {
+		const storedBefore = (await findWorkspaceDocsManifestBySlug('default'))?.docsManifest ?? null;
+		const validManifest = JSON.stringify({
+			name: 'Valid Root Manifest',
+			navigation: { groups: [{ group: 'Guides', pages: ['home'] }] }
+		});
+		const ghostManifest = JSON.stringify({
+			name: 'Ghost DocsRoot Manifest',
+			navigation: { groups: [{ group: 'Ghosts', pages: ['ghost/page'] }] }
+		});
+		const dualPayload = pushPayload(
+			REPO,
+			'refs/heads/main',
+			'dual-manifest-sha',
+			{ added: ['docs/docs.json', 'docs.json'] },
+			{ before: 'dual-manifest-base' }
+		);
+		const pushMock = makeMockFetch({
+			contents: {
+				[`${REPO}:docs/docs.json`]: validManifest,
+				[`${REPO}:docs.json`]: ghostManifest
+			}
+		});
+		const push = await processGitHubEvent('push', dualPayload, {
+			fetchImpl: pushMock.fetchImpl,
+			deliveryId: 'dual-manifest-delivery'
+		});
+		expect(push.status).toBe('failed');
+		expect(push.ok).toBe(false);
+		expect(push.manifest?.updated).toBe(false);
+		expect(
+			push.validation?.issues.some(
+				(item) => item.code === 'invalid_manifest' && item.message.includes('Ambiguous')
+			)
+		).toBe(true);
+		expect(push.errors.join(' ')).toContain('Ambiguous docs.json manifest candidates');
+		expect(
+			(await findWorkspaceDocsManifestBySlug('default'))?.docsManifest ?? null
+		).toEqual(storedBefore);
+		expect(await getGitHubSyncState(REPO, 'main')).toBeNull();
+
+		const prMock = makeMockFetch({
+			contents: {
+				[`${FORK_REPO}:docs/docs.json`]: validManifest,
+				[`${FORK_REPO}:docs.json`]: ghostManifest
+			},
+			prFiles: {
+				[`${REPO}#94`]: [
+					{ filename: 'docs/docs.json', status: 'modified' },
+					{ filename: 'docs.json', status: 'modified' }
+				]
+			}
+		});
+		const pr = await processGitHubEvent(
+			'pull_request',
+			pullRequestPayload({
+				number: 94,
+				title: 'Ambiguous manifests',
+				headSha: 'dual-manifest-pr-sha',
+				headRepo: FORK_REPO
+			}),
+			{ fetchImpl: prMock.fetchImpl, deliveryId: 'dual-manifest-pr-delivery' }
+		);
+		expect(pr.ok).toBe(false);
+		expect(pr.validation?.ok).toBe(false);
+		expect(
+			pr.validation?.issues.some(
+				(item) => item.code === 'invalid_manifest' && item.message.includes('Ambiguous')
+			)
+		).toBe(true);
+	});
+
 	it('requires compare for forced pushes even when before equals lastSha (regression)', async () => {
 		await primeFreshnessBase();
 		const mock = makeMockFetch({

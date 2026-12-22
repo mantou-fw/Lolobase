@@ -101,6 +101,16 @@ interface ScannedTag {
 	raw: string;
 }
 
+const MAX_TAG_LOOKAHEAD = 4096;
+
+function isEscapedAt(text: string, index: number): boolean {
+	let backslashes = 0;
+	for (let cursor = index - 1; cursor >= 0 && text[cursor] === '\\'; cursor -= 1) {
+		backslashes += 1;
+	}
+	return backslashes % 2 === 1;
+}
+
 function scanTag(text: string, index: number): ScannedTag | null {
 	if (text[index] !== '<') return null;
 	let cursor = index + 1;
@@ -114,12 +124,27 @@ function scanTag(text: string, index: number): ScannedTag | null {
 	const nameStart = cursor;
 	while (cursor < text.length && /[A-Za-z0-9]/.test(text[cursor]!)) cursor += 1;
 	const name = text.slice(nameStart, cursor);
+	const limit = Math.min(text.length, index + MAX_TAG_LOOKAHEAD);
 	let quote: string | null = null;
 	const attrStart = cursor;
-	while (cursor < text.length) {
+	while (cursor < limit) {
 		const ch = text[cursor]!;
 		if (quote) {
-			if (ch === quote) quote = null;
+			if (ch === quote) {
+				quote = null;
+				cursor += 1;
+				continue;
+			}
+			if (ch === '<') {
+				const next = text[cursor + 1];
+				const afterSlash = next === '/' ? text[cursor + 2] : next;
+				if (
+					(next && /[A-Z]/.test(next)) ||
+					(next === '/' && afterSlash && /[A-Z]/.test(afterSlash))
+				) {
+					return null;
+				}
+			}
 			cursor += 1;
 			continue;
 		}
@@ -128,6 +153,7 @@ function scanTag(text: string, index: number): ScannedTag | null {
 			cursor += 1;
 			continue;
 		}
+		if (ch === '<') return null;
 		if (ch === '>') {
 			const attrsRaw = text.slice(attrStart, cursor);
 			const selfClosing = /\/\s*$/.test(attrsRaw) && !closing;
@@ -156,6 +182,10 @@ function findMatchingCloseTag(
 	while (cursor < text.length) {
 		const next = text.indexOf('<', cursor);
 		if (next < 0) return null;
+		if (isEscapedAt(text, next)) {
+			cursor = next + 1;
+			continue;
+		}
 		const tag = scanTag(text, next);
 		if (!tag) {
 			cursor = next + 1;
@@ -367,6 +397,11 @@ export function processMdxComponents(rawMarkdown: string, initial: MdxRenderCont
 				break;
 			}
 			output += prepared.slice(cursor, next);
+			if (isEscapedAt(prepared, next)) {
+				output += '<';
+				cursor = next + 1;
+				continue;
+			}
 			context.budget.scannedTags += 1;
 			if (context.budget.scannedTags > context.budget.maxScannedTags) {
 				output += escapeText(prepared.slice(next));
