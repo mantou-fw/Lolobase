@@ -11,7 +11,14 @@ import {
 	resetDocsValidationCacheForTests,
 	validateDocsSet
 } from './docs-validation.service.js';
-import { renderMarkdownDocument } from './markdown.service.js';
+import {
+	findMarkdownProtectedRanges
+} from './markdown-components.js';
+import {
+	renderMarkdownDocument,
+	renderMarkdownDocumentWithAudit,
+	renderPublicMarkdownDocument
+} from './markdown.service.js';
 
 const VALID_OPENAPI = `openapi: 3.0.3
 info:
@@ -1112,7 +1119,14 @@ describe('docs validation service and CLI', () => {
 			{ docsRoot: 'docs' }
 		);
 		const repeatedListElapsed = performance.now() - repeatedListStarted;
-		expect(repeatedListResult.ok).toBe(true);
+		expect(repeatedListResult.ok).toBe(false);
+		expect(
+			repeatedListResult.issues.some(
+				(item) =>
+					item.code === 'invalid_markdown' &&
+					/list nesting exceeds 64/i.test(item.message)
+			)
+		).toBe(true);
 		expect(repeatedListElapsed).toBeLessThan(1000);
 
 		const manyTagsDoc = [
@@ -1155,13 +1169,9 @@ describe('docs validation service and CLI', () => {
 			{ docsRoot: 'docs' }
 		);
 		const repeatedElapsed = performance.now() - repeatedStart;
-		expect(repeatedResult.ok).toBe(false);
-		expect(
-			repeatedResult.issues.some(
-				(item) => item.code === 'invalid_markdown' && /raw "<" count/i.test(item.message)
-			)
-		).toBe(true);
-		expect(repeatedElapsed).toBeLessThan(500);
+		expect(repeatedResult.ok).toBe(true);
+		expect(repeatedResult.issues).toEqual([]);
+		expect(repeatedElapsed).toBeLessThan(1000);
 
 		const renderStart = performance.now();
 		const renderedRepeated = renderMarkdownDocument('<A'.repeat(100_000));
@@ -1183,12 +1193,12 @@ describe('docs validation service and CLI', () => {
 			{
 				name: 'multiline self-closing tags',
 				content: `# T\n\n${'<Callout\n/>'.repeat(25_000)}`,
-				expected: /component usage|raw "<" count/i
+				expected: /component usage|node count/i
 			},
 			{
 				name: '4-space fake fence then 20k tags',
 				content: `# T\n\n    \`\`\`\n\n${'<Callout/>\n'.repeat(20_001)}`,
-				expected: /component usage|raw "<" count/i
+				expected: /component usage|node count/i
 			},
 			{
 				name: '4-space fake fence then 3000 blockquotes',
@@ -1678,40 +1688,109 @@ describe('docs validation service and CLI', () => {
 			'# Real **Bold** &amp; `Code`\n'
 		);
 		expect(markup.metadata?.title).toBe('Real Bold & Code');
+
+		const entities = parseDocFile(
+			'docs/entity-title.md',
+			'# Acme &mdash; Docs &copy; &#169; &#x26;\n'
+		);
+		expect(entities.metadata?.title).toBe('Acme \u2014 Docs \u00a9 \u00a9 &');
+		const curly = parseDocFile(
+			'docs/curly-title.md',
+			'# &copy; 2026 &rsquo; Test &mdash; Guide\n'
+		);
+		expect(curly.metadata?.title).toBe('\u00a9 2026 \u2019 Test \u2014 Guide');
+
+		const orderedH1 = parseDocFile(
+			'docs/ordered-h1.md',
+			'<h1 id="other">Other</h1>\n\n# Real\n\n# Other\n'
+		);
+		expect(orderedH1.metadata?.title).toBe('Real');
+
+		for (const tag of ['section', 'details', 'div']) {
+			const wrapped = parseDocFile(
+				`docs/wrapped-${tag}.md`,
+				`<${tag}>\n\n# Hidden ${tag}\n\n</${tag}>\n\n# Real ${tag}\n`
+			);
+			expect(wrapped.metadata?.title, tag).toBe(`Real ${tag}`);
+		}
+
+		const inlineAttribute = parseDocFile(
+			'docs/inline-attribute-h1.md',
+			'# A <span title="a>b">X</span> B\n'
+		);
+		expect(inlineAttribute.metadata?.title).toBe('A X B');
+
+		const audit = renderMarkdownDocumentWithAudit(
+			'<section>\n\n# Hidden Section\n\n</section>\n\n# Real\n\n> # Quoted\n'
+		);
+		expect(
+			audit.headings.find((heading) => heading.text === 'Hidden Section')?.topLevel
+		).toBe(false);
+		expect(audit.headings.find((heading) => heading.text === 'Real')?.topLevel).toBe(true);
+		expect(audit.headings.find((heading) => heading.text === 'Quoted')?.topLevel).toBe(false);
 	});
 
-	it('enforces stateless pre-check limits and keeps quote-aware linear MDX rendering safe', () => {
+	it('accepts code-heavy documents and bounds AST/component complexity with structured errors', () => {
 		const validate = (content: string) =>
 			validateDocsSet([{ path: 'docs/limits.md', content }], { docsRoot: 'docs' });
 
-		const backtickRun = '`'.repeat(10_001);
+		const codeHeavyCases: Array<{ name: string; content: string }> = [
+			{
+				name: 'fenced 5001 divs',
+				content: `# T\n\n\`\`\`html\n${'<div></div>'.repeat(5001)}\n\`\`\`\n`
+			},
+			{
+				name: '1667 fenced blocks',
+				content: `# T\n\n${'```\nx\n```\n\n'.repeat(1667)}`
+			},
+			{
+				name: '129-space code line',
+				content: `# T\n\n${' '.repeat(129)}code\n`
+			},
+			{
+				name: 'fenced 65 blockquote markers',
+				content: `# T\n\n\`\`\`\n${'> '.repeat(65)}x\n\`\`\`\n`
+			},
+			{
+				name: 'indented 65 blockquote markers',
+				content: `# T\n\n    ${'> '.repeat(65)}x\n`
+			},
+			{
+				name: '20,001 brackets in code',
+				content: `# T\n\n\`\`\`\n${'['.repeat(20_001)}\n\`\`\`\n`
+			}
+		];
+		for (const scenario of codeHeavyCases) {
+			const started = performance.now();
+			const result = validate(scenario.content);
+			const elapsed = performance.now() - started;
+			expect(result.ok, scenario.name).toBe(true);
+			expect(result.issues, scenario.name).toEqual([]);
+			expect(elapsed, `${scenario.name} took ${elapsed.toFixed(1)}ms`).toBeLessThan(1000);
+		}
+
+		const rawContextFree = [
+			'`'.repeat(10_001),
+			'<'.repeat(10_001),
+			'['.repeat(20_001)
+		];
+		for (const raw of rawContextFree) {
+			expect(validate(`# T\n\n${raw}\n`).ok).toBe(true);
+		}
+
+		const tooManyNodes = '`x` '.repeat(30_001);
+		const nodeStarted = performance.now();
+		const nodeResult = validate(`# T\n\n${tooManyNodes}\n`);
+		expect(nodeResult.ok).toBe(false);
 		expect(
-			validate(`# T\n\n${backtickRun}`).issues.some(
-				(item) => item.code === 'invalid_markdown' && /raw backtick count/i.test(item.message)
-			)
-		).toBe(true);
-		expect(
-			validate(`# T\n\n${'<'.repeat(10_001)}`).issues.some(
-				(item) => item.code === 'invalid_markdown' && /raw "<" count/i.test(item.message)
-			)
-		).toBe(true);
-		expect(
-			validate(`# T\n\n${'['.repeat(20_001)}`).issues.some(
-				(item) => item.code === 'invalid_markdown' && /raw "\[" count/i.test(item.message)
-			)
-		).toBe(true);
-		expect(
-			validate(`# T\n\n${' '.repeat(129)}x`).issues.some(
+			nodeResult.issues.some(
 				(item) =>
-					item.code === 'invalid_markdown' && /indentation exceeds 128/i.test(item.message)
+					item.code === 'invalid_markdown' &&
+					/node count exceeds 50000/i.test(item.message)
 			)
 		).toBe(true);
-		expect(
-			validate(`# T\n\n${'\t'.repeat(33)}x`).issues.some(
-				(item) =>
-					item.code === 'invalid_markdown' && /indentation exceeds 128/i.test(item.message)
-			)
-		).toBe(true);
+		expect(performance.now() - nodeStarted).toBeLessThan(1000);
+
 		expect(
 			validate(`# T\n\n${'> '.repeat(65)}x`).issues.some(
 				(item) =>
@@ -1754,6 +1833,186 @@ describe('docs validation service and CLI', () => {
 		expect(longSelfClosing.ok).toBe(true);
 		expect(
 			validate(`# T\n\n<!-- ${'<Callout/>'.repeat(8000)} -->\n`).ok
+		).toBe(true);
+	});
+
+	it('rejects repeated marker DoS quickly and returns safe render fallbacks', () => {
+		const rejectCases: Array<{ name: string; content: string; expected: RegExp }> = [
+			{
+				name: '800 repeated list markers',
+				content: `# T\n\n${'- '.repeat(800)}x`,
+				expected: /list nesting exceeds 64/i
+			},
+			{
+				name: '3000 repeated list markers',
+				content: `# T\n\n${'- '.repeat(3000)}x`,
+				expected: /list nesting exceeds 64/i
+			},
+			{
+				name: '100000 repeated list markers',
+				content: `# T\n\n${'- '.repeat(100_000)}x`,
+				expected: /list nesting exceeds 64/i
+			},
+			{
+				name: '4000 repeated ordered markers',
+				content: `# T\n\n${'1. '.repeat(4000)}x`,
+				expected: /list nesting exceeds 64/i
+			},
+			{
+				name: '5000 repeated ordered markers',
+				content: `# T\n\n${'1. '.repeat(5000)}x`,
+				expected: /list nesting exceeds 64/i
+			},
+			{
+				name: '4000 repeated blockquote markers',
+				content: `# T\n\n${'> '.repeat(4000)}x`,
+				expected: /blockquote nesting exceeds 64/i
+			},
+			{
+				name: '70 nested list lines',
+				content: `# T\n\n${Array.from({ length: 70 }, (_, index) => `${'  '.repeat(index)}- item ${index}`).join('\n')}\n`,
+				expected: /list nesting|list nesting \/ blockquote nesting/i
+			},
+			{
+				name: '120 nested list lines',
+				content: `# T\n\n${Array.from({ length: 120 }, (_, index) => `${'  '.repeat(index)}- item ${index}`).join('\n')}\n`,
+				expected: /list nesting|list nesting \/ blockquote nesting/i
+			}
+		];
+		for (const scenario of rejectCases) {
+			const started = performance.now();
+			const result = validateDocsSet(
+				[{ path: 'docs/dos.md', content: scenario.content }],
+				{ docsRoot: 'docs' }
+			);
+			const elapsed = performance.now() - started;
+			expect(result.ok, scenario.name).toBe(false);
+			expect(
+				result.issues.some(
+					(item) =>
+						item.code === 'invalid_markdown' &&
+						scenario.expected.test(item.message) &&
+						item.message.includes('Unable to parse Markdown structure')
+				),
+				scenario.name
+			).toBe(true);
+			expect(elapsed, `${scenario.name} took ${elapsed.toFixed(1)}ms`).toBeLessThan(1000);
+		}
+
+		const renderCases = [
+			'- '.repeat(3000),
+			'1. '.repeat(4000),
+			'> '.repeat(4000)
+		];
+		for (const content of renderCases) {
+			const started = performance.now();
+			let rendered: ReturnType<typeof renderMarkdownDocument> | undefined;
+			expect(() => {
+				rendered = renderMarkdownDocument(content);
+			}).not.toThrow();
+			const elapsed = performance.now() - started;
+			expect(rendered?.complexityError).toMatch(/nesting exceeds 64/i);
+			expect(rendered?.html).toContain('markdown-error');
+			expect(rendered?.html).not.toContain('Maximum call stack');
+			expect(elapsed).toBeLessThan(1000);
+		}
+
+		const audit = renderMarkdownDocumentWithAudit('- '.repeat(4000));
+		expect(audit.complexityError).toMatch(/list nesting exceeds 64/i);
+		expect(audit.toc).toEqual([]);
+		expect(audit.headings).toEqual([]);
+		expect(audit.html).toContain('markdown-error');
+		const publicRender = renderPublicMarkdownDocument('> '.repeat(4000), 'default');
+		expect(publicRender.complexityError).toMatch(/blockquote nesting exceeds 64/i);
+		expect(publicRender.html).toContain('markdown-error');
+	});
+
+	it('uses AST protected ranges for MDX code/comment boundaries and list continuations', () => {
+		const trickyFence =
+			'# T\n\n```md\n> ```\n> x\n```\n\n<Callout>after</Callout>\n';
+		const trickyHtml = renderMarkdownDocument(trickyFence).html;
+		expect(trickyHtml).toContain('&gt; ```');
+		expect(trickyHtml).toContain('mdx-callout');
+		expect(trickyHtml).toContain('after');
+
+		const codeCallout =
+			'# T\n\n```md\n<Callout>inside</Callout>\n```\n\n<Callout>after</Callout>\n';
+		const codeHtml = renderMarkdownDocument(codeCallout).html;
+		expect(codeHtml).toContain('&lt;Callout&gt;inside&lt;/Callout&gt;');
+		expect(codeHtml.match(/mdx-callout-info/g)).toHaveLength(1);
+
+		for (const [name, heading] of [
+			['unordered list continuation', '- item\n\n    <Callout>cont</Callout>\n'],
+			['ordered list continuation', '1. item\n\n    <Callout>cont</Callout>\n'],
+			['nested list continuation', '- outer\n  - inner\n\n      <Callout>cont</Callout>\n']
+		] as const) {
+			const rendered = renderMarkdownDocument(`# T\n\n${heading}`);
+			expect(rendered.complexityError, name).toBeUndefined();
+			expect(rendered.html, name).toContain('mdx-callout');
+			expect(rendered.html, name).toContain('cont');
+			expect(rendered.html, name).not.toContain('data-mdx-placeholder');
+		}
+
+		const blockquoteCode = renderMarkdownDocument(
+			'# T\n\n>     <Callout>x</Callout>\n'
+		).html;
+		expect(blockquoteCode).not.toContain('mdx-callout');
+		expect(blockquoteCode).toContain('&lt;Callout&gt;x&lt;/Callout&gt;');
+
+		const midline = renderMarkdownDocument(
+			'# T\n\ntext ``` not fence\n\n<Callout>mid</Callout>\n'
+		).html;
+		expect(midline).toContain('<p>text ``` not fence</p>');
+		expect(midline).toContain('mdx-callout');
+		expect(midline).toContain('mid');
+
+		const inlineAndComment = renderMarkdownDocument(
+			'# T\n\n`<Callout>x</Callout>`\n\n<!-- <Callout>hidden</Callout> -->\n\n<Callout>real</Callout>\n'
+		).html;
+		expect(inlineAndComment).not.toContain('hidden');
+		expect(inlineAndComment).toContain('mdx-callout');
+		expect(inlineAndComment).toContain('real');
+
+		const card = renderMarkdownDocument(
+			'# T\n\n<Card title="My Title" href="/target">Body text</Card>\n'
+		).html;
+		expect(card).toContain('class="mdx-card"');
+		expect(card).toContain('href="/target"');
+		expect(card).toContain('My Title');
+		expect(card).toContain('Body text');
+
+		const rawPre = renderMarkdownDocument(
+			'# T\n\n<pre><Callout>raw</Callout></pre>\n'
+		).html;
+		expect(rawPre).not.toContain('mdx-callout');
+		expect(rawPre).not.toContain('data-mdx-placeholder');
+
+		const rangesSource =
+			'# T\n\ntext `inline` and\n\n```\n<Callout>code</Callout>\n```\n\n    <Callout>indent</Callout>\n\n- item\n\n    <Callout>list</Callout>\n';
+		const protectedText = findMarkdownProtectedRanges(rangesSource).map((range) =>
+			rangesSource.slice(range.start, range.end)
+		);
+		expect(protectedText.some((text) => text.includes('`inline`'))).toBe(true);
+		expect(protectedText.some((text) => text.includes('<Callout>code</Callout>'))).toBe(true);
+		expect(protectedText.some((text) => text.includes('<Callout>indent</Callout>'))).toBe(true);
+		expect(protectedText.some((text) => text.includes('<Callout>list</Callout>'))).toBe(false);
+
+		const deepLists = validateDocsSet(
+			[
+				{
+					path: 'docs/deep-lists.md',
+					content: `# T\n\n${Array.from({ length: 70 }, (_, index) => `${'  '.repeat(index)}- item ${index}`).join('\n')}\n`
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(
+			deepLists.issues.some(
+				(item) =>
+					item.code === 'invalid_markdown' &&
+					/list nesting/i.test(item.message) &&
+					!/component nesting/i.test(item.message)
+			)
 		).toBe(true);
 	});
 
@@ -1877,6 +2136,159 @@ describe('docs validation service and CLI', () => {
 		expect(unmatchedIssue).toBeDefined();
 		expect(unmatchedIssue?.message).toContain('Invalid external URL');
 		expect(unmatchedIssue?.line).toBeUndefined();
+	});
+
+	it('maps shadowed, escaped, entity, multiline-ref and midline links from mdast positions', () => {
+		const shadowContent = [
+			'# Shadows',
+			'',
+			'<script>[script](missing-shadow.md)</script>',
+			'',
+			'<style>[style](missing-shadow.md)</style>',
+			'',
+			'<textarea>[textarea](missing-shadow.md)</textarea>',
+			'',
+			'<div>[div](missing-shadow.md)</div>',
+			'',
+			'<pre>[pre](missing-shadow.md)</pre>',
+			'',
+			'<a title="[title](missing-shadow.md)">title</a>',
+			'',
+			'<a title=" href=missing-shadow.md " href="missing-shadow.md">real</a>',
+			'',
+			'[markdown](missing-shadow.md)'
+		].join('\n');
+		const shadows = validateDocsSet(
+			[{ path: 'docs/ast-shadows.md', content: shadowContent }],
+			{ docsRoot: 'docs' }
+		);
+		const shadowLines = shadows.issues
+			.filter(
+				(item) => item.code === 'dead_link' && item.message.includes('missing-shadow.md')
+			)
+			.map((item) => item.line);
+		expect(shadowLines).toEqual([15, 17]);
+
+		const refShadowContent = [
+			'# Refs',
+			'',
+			'[unused]: missing-ref-shadow.md',
+			'[used][u]',
+			'',
+			'[u]: missing-ref-shadow.md',
+			'[unused2]: missing-ref-shadow.md',
+			'',
+			'[real](missing-ref-shadow.md)'
+		].join('\n');
+		const refs = validateDocsSet(
+			[{ path: 'docs/ast-refs.md', content: refShadowContent }],
+			{ docsRoot: 'docs' }
+		);
+		const refLines = refs.issues
+			.filter(
+				(item) =>
+					item.code === 'dead_link' && item.message.includes('missing-ref-shadow.md')
+			)
+			.map((item) => item.line);
+		expect(refLines).toEqual([6, 9]);
+
+		const escapesAndEntities = [
+			'# Escapes',
+			'',
+			'[slash](missing\\/a.md)',
+			'[pct](missing\\%20a.md)',
+			'[quest](missing\\?a.md)',
+			'[named](a&copy;b.md)',
+			'[dash](a&mdash;b.md)',
+			'<a href="a&copy;b.md">html copy</a>'
+		].join('\n');
+		const escapes = validateDocsSet(
+			[{ path: 'docs/ast-escapes.md', content: escapesAndEntities }],
+			{ docsRoot: 'docs' }
+		);
+		const lineFor = (needle: string) =>
+			escapes.issues.find(
+				(item) => item.code === 'dead_link' && item.message.includes(needle)
+			)?.line;
+		expect(lineFor('"missing/a.md"')).toBe(3);
+		expect(lineFor('"missing%20a.md"')).toBe(4);
+		expect(lineFor('"missing?a.md"')).toBe(5);
+		const copyLines = escapes.issues
+			.filter(
+				(item) => item.code === 'dead_link' && item.message.includes('a\u00a9b.md')
+			)
+			.map((item) => item.line);
+		expect(copyLines).toEqual([6, 8]);
+		expect(lineFor('a\u2014b.md')).toBe(7);
+
+		const multilineRef = validateDocsSet(
+			[
+				{
+					path: 'docs/ast-multiline-ref.md',
+					content: [
+						'# Multiline Ref',
+						'',
+						'[used][m]',
+						'',
+						'[m]:',
+						'  missing-multi.md',
+						'  "Title"'
+					].join('\n')
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(
+			multilineRef.issues.find((item) => item.message.includes('missing-multi.md'))?.line
+		).toBe(5);
+
+		const midlineLink = validateDocsSet(
+			[
+				{
+					path: 'docs/ast-midline.md',
+					content: '# Midline\n\ntext ``` not fence\n\n[after](missing-after.md)\n'
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(
+			midlineLink.issues.find((item) => item.message.includes('missing-after.md'))?.line
+		).toBe(5);
+	});
+
+	it('dedupes normalized duplicate manifest paths and ignores unknown non-MDX tags for complexity', () => {
+		const manifest = JSON.stringify({
+			name: 'Deduped Manifest',
+			navigation: { groups: [{ group: 'Guides', pages: ['guide'] }] }
+		});
+		const deduped = validateDocsSet(
+			[
+				{ path: 'docs/docs.json', content: manifest },
+				{ path: './docs/docs.json', content: manifest },
+				{ path: 'docs/guide.md', content: '# Guide' }
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(deduped.ok).toBe(true);
+		expect(deduped.manifestPath).toBe('docs/docs.json');
+		expect(deduped.issues).toEqual([]);
+
+		const tags = [
+			'# Tags',
+			'',
+			'<BR>'.repeat(500),
+			'',
+			'<Widget>'.repeat(300) + '</Widget>'.repeat(300),
+			'',
+			'Array<T> and <BR> text'
+		].join('\n');
+		const tagResult = validateDocsSet(
+			[{ path: 'docs/non-mdx-tags.md', content: tags }],
+			{ docsRoot: 'docs' }
+		);
+		expect(tagResult.ok).toBe(true);
+		expect(tagResult.issues).toEqual([]);
+		expect(renderMarkdownDocument(tags).complexityError).toBeUndefined();
 	});
 
 	it('runs as a standalone CLI with zero/non-zero exit codes and JSON output', async () => {

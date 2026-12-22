@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { decodeHTML } from 'entities';
 import { parseDocument } from 'htmlparser2';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
@@ -10,8 +11,15 @@ import {
 	normalizePagePath
 } from '../../domain/page/page-path.js';
 import { tagListSchema } from '../../domain/page/page.schema.js';
-import { renderMarkdownDocumentWithAudit, type RenderMarkdownAuditHeading } from './markdown.service.js';
-import { findMarkdownProtectedRanges } from './markdown-components.js';
+import { renderMarkdownDocumentWithAudit } from './markdown.service.js';
+import {
+	cacheProtectedAnalysis,
+	collectProtectedRangesFromAst,
+	getFirstTopLevelH1,
+	parseMarkdownAst,
+	walkMarkdownAst,
+	type MarkdownAstNode
+} from './markdown-ast.js';
 import { parseOpenApiDocument } from './openapi.service.js';
 
 export interface DocsValidationFile {
@@ -101,12 +109,6 @@ const DOC_FRONTMATTER_SCHEMA = z
 	})
 	.passthrough();
 
-const MAX_VALIDATED_MARKDOWN_CHARS = 2_000_000;
-const MAX_RAW_BACKTICK_COUNT = 10_000;
-const MAX_RAW_ANGLE_BRACKET_COUNT = 10_000;
-const MAX_RAW_SQUARE_BRACKET_COUNT = 20_000;
-const MAX_LINE_LEADING_WHITESPACE = 128;
-const MAX_LINE_BLOCKQUOTE_DEPTH = 64;
 const DOC_ANALYSIS_CACHE_ENTRIES = 512;
 const DOC_ANALYSIS_CACHE_CHARS = 16_000_000;
 
@@ -298,129 +300,9 @@ function markdownParseErrorMessage(error: unknown): string {
 	return `Unable to parse Markdown structure: ${detail}`;
 }
 
-function validateMarkdownPrecheck(body: string): string | null {
-	if (body.length > MAX_VALIDATED_MARKDOWN_CHARS) {
-		return `Markdown document is too large to validate (${body.length} characters exceeds ${MAX_VALIDATED_MARKDOWN_CHARS})`;
-	}
-	const length = body.length;
-	let lineStart = 0;
-	while (lineStart <= length) {
-		const newline = body.indexOf('\n', lineStart);
-		const lineEnd = newline < 0 ? length : newline;
-		let cursor = lineStart;
-		let indentation = 0;
-		while (cursor < lineEnd && (body[cursor] === ' ' || body[cursor] === '\t')) {
-			indentation += body[cursor] === '\t' ? 4 : 1;
-			if (indentation > MAX_LINE_LEADING_WHITESPACE) {
-				return `Markdown indentation exceeds ${MAX_LINE_LEADING_WHITESPACE} columns`;
-			}
-			cursor += 1;
-		}
-		let blockquoteDepth = 0;
-		while (blockquoteDepth <= MAX_LINE_BLOCKQUOTE_DEPTH) {
-			let next = cursor;
-			while (next < lineEnd && (body[next] === ' ' || body[next] === '\t')) next += 1;
-			if (next < lineEnd && body[next] === '>') {
-				blockquoteDepth += 1;
-				cursor = next + 1;
-				if (cursor < lineEnd && (body[cursor] === ' ' || body[cursor] === '\t')) cursor += 1;
-			} else {
-				break;
-			}
-		}
-		if (blockquoteDepth > MAX_LINE_BLOCKQUOTE_DEPTH) {
-			return `Markdown blockquote nesting exceeds ${MAX_LINE_BLOCKQUOTE_DEPTH} levels`;
-		}
-		if (newline < 0) break;
-		lineStart = newline + 1;
-	}
-	let backticks = 0;
-	let angleBrackets = 0;
-	let squareBrackets = 0;
-	for (let index = 0; index < length; index += 1) {
-		const code = body.charCodeAt(index);
-		if (code === 96) {
-			backticks += 1;
-			if (backticks > MAX_RAW_BACKTICK_COUNT) {
-				return `Markdown raw backtick count exceeds ${MAX_RAW_BACKTICK_COUNT}`;
-			}
-		} else if (code === 60) {
-			angleBrackets += 1;
-			if (angleBrackets > MAX_RAW_ANGLE_BRACKET_COUNT) {
-				return `Markdown raw "<" count exceeds ${MAX_RAW_ANGLE_BRACKET_COUNT}`;
-			}
-		} else if (code === 91) {
-			squareBrackets += 1;
-			if (squareBrackets > MAX_RAW_SQUARE_BRACKET_COUNT) {
-				return `Markdown raw "[" count exceeds ${MAX_RAW_SQUARE_BRACKET_COUNT}`;
-			}
-		}
-	}
-	return null;
-}
-
-function decodeHtmlEntities(value: string): string {
-	const named: Record<string, string> = {
-		amp: '&',
-		lt: '<',
-		gt: '>',
-		quot: '"',
-		apos: "'",
-		nbsp: '\u00a0',
-		sol: '/',
-		bsol: '\\',
-		period: '.',
-		comma: ',',
-		colon: ':',
-		semi: ';',
-		excl: '!',
-		quest: '?',
-		num: '#',
-		percnt: '%',
-		lpar: '(',
-		rpar: ')',
-		lsqb: '[',
-		rsqb: ']',
-		lcub: '{',
-		rcub: '}',
-		commat: '@',
-		lowbar: '_',
-		hyphen: '-',
-		plus: '+',
-		equals: '=',
-		dollar: '$',
-		ast: '*',
-		vert: '|',
-		tilde: '~'
-	};
-	return value.replace(
-		/&(?:#(\d+)|#x([0-9a-f]+)|([a-z][a-z0-9]+));?/gi,
-		(full, decimal: string | undefined, hex: string | undefined, name: string | undefined) => {
-			if (decimal) {
-				const point = Number.parseInt(decimal, 10);
-				try {
-					return Number.isFinite(point) ? String.fromCodePoint(point) : full;
-				} catch {
-					return full;
-				}
-			}
-			if (hex) {
-				const point = Number.parseInt(hex, 16);
-				try {
-					return Number.isFinite(point) ? String.fromCodePoint(point) : full;
-				} catch {
-					return full;
-				}
-			}
-			if (name) return named[name.toLowerCase()] ?? full;
-			return full;
-		}
-	);
-}
-
 function canonicalizeHref(raw: string): string {
-	let value = decodeHtmlEntities(raw.trim());
-	value = value.replace(/\\([\\`*_{}\[\]()#+\-.!>~|&])/g, '$1');
+	let value = decodeHTML(raw.trim());
+	value = value.replace(/\\([\\`*_{}\[\]()#+\-.!>~|&?/%:;=@^$'"])/g, '$1');
 	try {
 		value = decodeURIComponent(value);
 	} catch {
@@ -429,59 +311,19 @@ function canonicalizeHref(raw: string): string {
 	return value.trim();
 }
 
-function computeLineStarts(text: string): number[] {
-	const starts = [0];
-	let cursor = 0;
-	while (cursor < text.length) {
-		const newline = text.indexOf('\n', cursor);
-		if (newline < 0) break;
-		starts.push(newline + 1);
-		cursor = newline + 1;
+function countNewlines(text: string, end: number): number {
+	let count = 0;
+	const limit = Math.min(text.length, Math.max(0, end));
+	for (let index = 0; index < limit; index += 1) {
+		if (text.charCodeAt(index) === 10) count += 1;
 	}
-	return starts;
+	return count;
 }
 
-function lineNumberAtOffset(lineStarts: number[], offset: number): number {
-	let low = 0;
-	let high = lineStarts.length - 1;
-	let line = 1;
-	while (low <= high) {
-		const mid = (low + high) >>> 1;
-		if (lineStarts[mid]! <= offset) {
-			line = mid + 1;
-			low = mid + 1;
-		} else {
-			high = mid - 1;
-		}
-	}
-	return line;
-}
-
-function collectNodeText(root: HtmlDomNode): string {
-	const parts: string[] = [];
-	const stack = [...(root.children ?? [])].reverse();
-	while (stack.length > 0) {
-		const node = stack.pop()!;
-		if (node.type === 'text' && typeof node.data === 'string') {
-			parts.push(node.data);
-		}
-		if (node.children && node.children.length > 0) {
-			for (let index = node.children.length - 1; index >= 0; index -= 1) {
-				stack.push(node.children[index]!);
-			}
-		}
-	}
-	return parts.join('').replace(/\s+/g, ' ').trim();
-}
-
-function parseRenderedHtml(
-	html: string,
-	auditHeadings: RenderMarkdownAuditHeading[]
-): {
+function parseRenderedHtml(html: string): {
 	headings: Array<{ depth: number; id: string }>;
 	headingIds: Set<string>;
 	links: Array<{ raw: string }>;
-	firstH1: string;
 } {
 	const document = parseDocument(html, {
 		withStartIndices: true,
@@ -513,332 +355,151 @@ function parseRenderedHtml(
 			}
 		}
 	}
-	const auditH1ByText = new Map<string, string>();
-	for (const heading of auditHeadings) {
-		if (heading.depth !== 1 || heading.topLevel === false) continue;
-		const text = decodeHtmlEntities(heading.text).replace(/\s+/g, ' ').trim();
-		auditH1ByText.set(`${heading.id}\u0000${text}`, text);
-	}
-	let firstH1 = '';
-	for (const child of document.children ?? []) {
-		if (
-			typeof child.name !== 'string' ||
-			child.name.toLowerCase() !== 'h1' ||
-			!Array.isArray(child.children)
-		) {
-			continue;
-		}
-		const id = (child.attribs?.id ?? '').trim();
-		if (!id) continue;
-		const domText = collectNodeText(child);
-		const auditText = auditH1ByText.get(`${id}\u0000${domText}`);
-		if (auditText !== undefined) {
-			firstH1 = auditText;
-			break;
-		}
-	}
-	return { headings, headingIds, links, firstH1 };
+	return { headings, headingIds, links };
 }
 
-function isEscapedAt(body: string, index: number): boolean {
-	let backslashes = 0;
-	for (let cursor = index - 1; cursor >= 0 && body[cursor] === '\\'; cursor -= 1) {
-		backslashes += 1;
-	}
-	return backslashes % 2 === 1;
-}
-
-function parseHtmlAttributesLoose(raw: string): Map<string, string> {
-	const attributes = new Map<string, string>();
-	let cursor = 0;
-	while (cursor < raw.length) {
-		while (cursor < raw.length && /\s/.test(raw[cursor]!)) cursor += 1;
-		if (cursor >= raw.length) break;
-		const nameStart = cursor;
-		while (cursor < raw.length && !/[\s=/>]/.test(raw[cursor]!)) cursor += 1;
-		const name = raw.slice(nameStart, cursor).toLowerCase();
-		if (!name) {
-			cursor += 1;
-			continue;
-		}
-		while (cursor < raw.length && /\s/.test(raw[cursor]!)) cursor += 1;
-		let value = '';
-		if (raw[cursor] === '=') {
-			cursor += 1;
-			while (cursor < raw.length && /\s/.test(raw[cursor]!)) cursor += 1;
-			const quote = raw[cursor];
-			if (quote === '"' || quote === "'") {
-				cursor += 1;
-				const valueStart = cursor;
-				while (cursor < raw.length && raw[cursor] !== quote) cursor += 1;
-				value = raw.slice(valueStart, cursor);
-				if (cursor < raw.length) cursor += 1;
-			} else {
-				const valueStart = cursor;
-				while (cursor < raw.length && !/[\s>]/.test(raw[cursor]!)) cursor += 1;
-				value = raw.slice(valueStart, cursor);
-			}
-		}
-		if (!attributes.has(name)) attributes.set(name, value);
-	}
-	return attributes;
-}
-
-interface SourceCandidate {
+interface AstSourceCandidate {
 	start: number;
 	line: number;
 }
 
-function preIndexSourceLinkCandidates(body: string): Map<string, SourceCandidate[]> {
-	const lineStarts = computeLineStarts(body);
-	const protectedRanges = findMarkdownProtectedRanges(body);
-	const byKey = new Map<string, SourceCandidate[]>();
-	const add = (start: number, rawDestination: string): void => {
+function extractHtmlAnchorCandidates(
+	node: MarkdownAstNode,
+	add: (start: number, rawDestination: string, line: number) => void
+): void {
+	const value = node.value ?? '';
+	const position = node.position;
+	if (!value || !position) return;
+	const document = parseDocument(value, {
+		withStartIndices: true,
+		withEndIndices: true,
+		decodeEntities: true
+	}) as unknown as HtmlDomNode;
+	const stack = [...(document.children ?? [])].reverse();
+	while (stack.length > 0) {
+		const dom = stack.pop()!;
+		if (typeof dom.name === 'string' && Array.isArray(dom.children)) {
+			const name = dom.name.toLowerCase();
+			if (name === 'a' || name === 'card') {
+				const rawHref =
+					name === 'a'
+						? dom.attribs?.href ?? ''
+						: dom.attribs?.href ?? dom.attribs?.url ?? '';
+				const href = rawHref.trim();
+				if (href) {
+					const tagStartInValue =
+						typeof dom.startIndex === 'number'
+							? Math.max(0, Math.min(value.length, dom.startIndex))
+							: 0;
+					const line =
+						position.start.line + countNewlines(value, tagStartInValue);
+					const start = position.start.offset + tagStartInValue;
+					add(start, href, line);
+				}
+			}
+		}
+		if (dom.children && dom.children.length > 0) {
+			for (let index = dom.children.length - 1; index >= 0; index -= 1) {
+				stack.push(dom.children[index]!);
+			}
+		}
+	}
+}
+
+const AST_WIKI_LINK_RE = /\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]/g;
+
+function extractWikiCandidates(
+	node: MarkdownAstNode,
+	body: string,
+	add: (start: number, rawDestination: string, line: number) => void
+): void {
+	const value = node.value ?? '';
+	const position = node.position;
+	if (!value.includes('[[') || !position) return;
+	let searchFrom = position.start.offset;
+	for (const match of value.matchAll(AST_WIKI_LINK_RE)) {
+		const rawTarget = (match[1] ?? '').trim();
+		if (!rawTarget) continue;
+		if (/^(?:https?:|mailto:|tel:|#|data:|javascript:)/i.test(rawTarget)) continue;
+		const withoutSuffix = rawTarget.split('#')[0]!.split('?')[0]!.trim();
+		if (!withoutSuffix || withoutSuffix.startsWith('/_')) continue;
+		const normalized = normalizePagePath(withoutSuffix);
+		if (!normalized || isReservedPath(normalized)) continue;
+		const matchIndex = match.index ?? 0;
+		const line = position.start.line + countNewlines(value, matchIndex);
+		const foundOffset = body.indexOf(match[0], searchFrom);
+		const start = foundOffset >= 0 ? foundOffset : position.start.offset + matchIndex;
+		if (foundOffset >= 0) searchFrom = foundOffset + match[0].length;
+		add(start, `/${normalized}`, line);
+	}
+}
+
+function collectSourceLinkCandidates(
+	root: MarkdownAstNode,
+	body: string
+): Map<string, AstSourceCandidate[]> {
+	const byKey = new Map<string, AstSourceCandidate[]>();
+	const add = (start: number, rawDestination: string, line: number): void => {
 		const key = canonicalizeHref(rawDestination);
 		if (!key) return;
-		const candidate: SourceCandidate = {
-			start,
-			line: lineNumberAtOffset(lineStarts, start)
-		};
+		const candidate: AstSourceCandidate = { start, line };
 		const queue = byKey.get(key);
 		if (queue) queue.push(candidate);
 		else byKey.set(key, [candidate]);
 	};
 
-	const bracketPairs = new Map<number, number>();
-	const bracketStack: number[] = [];
-	const parenOpenToClose = new Map<number, number>();
-	const parenStack: number[] = [];
-	let cursor = 0;
-	let protectedIndex = 0;
-	while (cursor < body.length) {
-		while (
-			protectedIndex < protectedRanges.length &&
-			protectedRanges[protectedIndex]!.end <= cursor
-		) {
-			protectedIndex += 1;
+	const definitions = new Map<string, { url: string; line: number }>();
+	walkMarkdownAst(root, (node) => {
+		if (node.type !== 'definition') return true;
+		const identifier = (node.identifier ?? node.label ?? '').trim().toLowerCase();
+		const url = (node.url ?? '').trim();
+		if (identifier && url) {
+			definitions.set(identifier, {
+				url,
+				line: node.position?.start.line ?? 1
+			});
 		}
-		const protectedRange = protectedRanges[protectedIndex];
-		if (
-			protectedRange &&
-			cursor >= protectedRange.start &&
-			cursor < protectedRange.end
-		) {
-			cursor = protectedRange.end;
-			continue;
-		}
-		const ch = body[cursor]!;
-		if (ch === '\\') {
-			cursor += 2;
-			continue;
-		}
-		if (ch === '[') bracketStack.push(cursor);
-		else if (ch === ']') {
-			const open = bracketStack.pop();
-			if (open !== undefined) bracketPairs.set(cursor, open);
-		} else if (ch === '(') parenStack.push(cursor);
-		else if (ch === ')') {
-			const open = parenStack.pop();
-			if (open !== undefined) parenOpenToClose.set(open, cursor);
-		}
-		cursor += 1;
-	}
+		return true;
+	});
 
-	for (const [close, open] of bracketPairs) {
-		if (body[close + 1] !== '(') continue;
-		if (open > 0 && body[open - 1] === '!' && !isEscapedAt(body, open - 1)) continue;
-		const openParen = close + 1;
-		const closeParen = parenOpenToClose.get(openParen);
-		if (closeParen === undefined) continue;
-		const rawInside = body.slice(openParen + 1, closeParen).trim();
-		if (!rawInside) continue;
-		let destination = '';
-		if (rawInside.startsWith('<')) {
-			const end = rawInside.indexOf('>');
-			if (end < 0) continue;
-			destination = rawInside.slice(1, end);
-		} else {
-			let tokenEnd = 0;
-			while (tokenEnd < rawInside.length && !/\s/.test(rawInside[tokenEnd]!)) tokenEnd += 1;
-			destination = rawInside.slice(0, tokenEnd);
-		}
-		if (destination) add(open, destination);
-	}
-
-	cursor = 0;
-	protectedIndex = 0;
-	while (cursor < body.length) {
-		while (
-			protectedIndex < protectedRanges.length &&
-			protectedRanges[protectedIndex]!.end <= cursor
-		) {
-			protectedIndex += 1;
-		}
-		const protectedRange = protectedRanges[protectedIndex];
-		if (
-			protectedRange &&
-			cursor >= protectedRange.start &&
-			cursor < protectedRange.end
-		) {
-			cursor = protectedRange.end;
-			continue;
-		}
-		const ch = body[cursor]!;
-		if (ch === '\\') {
-			cursor += 2;
-			continue;
-		}
-		if (ch === '[' && body[cursor + 1] === '[') {
-			const close = body.indexOf(']]', cursor + 2);
-			if (close < 0) {
-				cursor += 2;
-				continue;
-			}
-			const inner = body.slice(cursor + 2, close);
-			const rawTarget = (inner.split('|')[0] ?? '')
-				.split('#')[0]!
-				.split('?')[0]!
-				.trim();
-			if (
-				rawTarget &&
-				!/^(?:https?:|mailto:|tel:|data:|javascript:)/i.test(rawTarget) &&
-				!rawTarget.startsWith('/_')
-			) {
-				const normalized = normalizePagePath(rawTarget);
-				if (normalized && !isReservedPath(normalized)) add(cursor, `/${normalized}`);
-			}
-			cursor = close + 2;
-			continue;
-		}
-		cursor += 1;
-	}
-
-	let tagCursor = 0;
-	protectedIndex = 0;
-	while (tagCursor < body.length) {
-		const lt = body.indexOf('<', tagCursor);
-		if (lt < 0) break;
-		while (
-			protectedIndex < protectedRanges.length &&
-			protectedRanges[protectedIndex]!.end <= lt
-		) {
-			protectedIndex += 1;
-		}
-		const protectedRange = protectedRanges[protectedIndex];
-		if (protectedRange && lt >= protectedRange.start && lt < protectedRange.end) {
-			tagCursor = protectedRange.end;
-			continue;
-		}
-		if (body.startsWith('<!--', lt)) {
-			const close = body.indexOf('-->', lt + 4);
-			tagCursor = close < 0 ? body.length : close + 3;
-			continue;
-		}
-		if (body.startsWith('<![CDATA[', lt)) {
-			const close = body.indexOf(']]>', lt + 9);
-			tagCursor = close < 0 ? body.length : close + 3;
-			continue;
-		}
-		const first = body[lt + 1];
-		if (!first || !/[A-Za-z]/.test(first)) {
-			tagCursor = lt + 1;
-			continue;
-		}
-		let scan = lt + 1;
-		while (scan < body.length && /[A-Za-z0-9:-]/.test(body[scan]!)) scan += 1;
-		const tagName = body.slice(lt + 1, scan);
-		const attrStart = scan;
-		let quote: string | null = null;
-		let gt = -1;
-		let resumeAt = lt + 1;
-		while (scan < body.length) {
-			const ch = body[scan]!;
-			if (quote) {
-				if (ch === quote) quote = null;
-				scan += 1;
-				continue;
-			}
-			if (ch === '"' || ch === "'") {
-				quote = ch;
-				scan += 1;
-				continue;
-			}
-			if (ch === '<') {
-				resumeAt = scan;
-				break;
-			}
-			if (ch === '>') {
-				gt = scan;
-				break;
-			}
-			scan += 1;
-		}
-		if (gt < 0) {
-			tagCursor = resumeAt > lt ? resumeAt : body.length;
-			continue;
-		}
-		if (tagName === 'a' || tagName === 'Card') {
-			const attributes = parseHtmlAttributesLoose(body.slice(attrStart, gt));
-			const value =
-				tagName === 'a'
-					? attributes.get('href') ?? ''
-					: attributes.get('href') ?? attributes.get('url') ?? '';
-			if (value) add(lt, value);
-		}
-		tagCursor = gt + 1;
-	}
-
-	let lineStart = 0;
-	protectedIndex = 0;
-	while (lineStart < body.length) {
-		while (
-			protectedIndex < protectedRanges.length &&
-			protectedRanges[protectedIndex]!.end <= lineStart
-		) {
-			protectedIndex += 1;
-		}
-		const protectedRange = protectedRanges[protectedIndex];
-		if (
-			protectedRange &&
-			lineStart >= protectedRange.start &&
-			lineStart < protectedRange.end
-		) {
-			const nextNewline = body.indexOf('\n', lineStart);
-			if (nextNewline < 0) break;
-			lineStart = nextNewline + 1;
-			continue;
-		}
-		const newline = body.indexOf('\n', lineStart);
-		const lineEnd = newline < 0 ? body.length : newline;
-		let p = lineStart;
-		while (p < lineEnd && (body[p] === ' ' || body[p] === '\t')) p += 1;
-		while (p < lineEnd && body[p] === '>') {
-			p += 1;
-			if (p < lineEnd && (body[p] === ' ' || body[p] === '\t')) p += 1;
-			while (p < lineEnd && (body[p] === ' ' || body[p] === '\t')) p += 1;
-		}
-		if (p < lineEnd && body[p] === '[' && body[p + 1] !== '[') {
-			const close = body.indexOf(']', p + 1);
-			if (close > p && close < lineEnd && body[close + 1] === ':') {
-				let q = close + 2;
-				while (q < lineEnd && (body[q] === ' ' || body[q] === '\t')) q += 1;
-				if (q < lineEnd) {
-					let destination = '';
-					if (body[q] === '<') {
-						const end = body.indexOf('>', q + 1);
-						if (end > q && end < lineEnd) destination = body.slice(q + 1, end);
-					} else {
-						const destStart = q;
-						while (q < lineEnd && !/\s/.test(body[q]!)) q += 1;
-						destination = body.slice(destStart, q);
-					}
-					if (destination) add(p, destination);
+	walkMarkdownAst(root, (node) => {
+		const position = node.position;
+		switch (node.type) {
+			case 'link': {
+				if (position) {
+					const slice = body.slice(position.start.offset, position.end.offset).trim();
+					if (slice.startsWith('<') && slice.endsWith('>')) return false;
+					const url = (node.url ?? '').trim();
+					if (url) add(position.start.offset, url, position.start.line);
 				}
+				return false;
 			}
+			case 'image':
+			case 'imageReference':
+			case 'definition':
+			case 'code':
+			case 'inlineCode':
+				return false;
+			case 'linkReference': {
+				const identifier = (node.identifier ?? node.label ?? '')
+					.trim()
+					.toLowerCase();
+				const definition = definitions.get(identifier);
+				if (position && definition) {
+					add(position.start.offset, definition.url, definition.line);
+				}
+				return false;
+			}
+			case 'html':
+				if (position) extractHtmlAnchorCandidates(node, add);
+				return false;
+			case 'text':
+				if (position) extractWikiCandidates(node, body, add);
+				return true;
+			default:
+				return true;
 		}
-		if (newline < 0) break;
-		lineStart = newline + 1;
-	}
+	});
 
 	for (const queue of byKey.values()) {
 		queue.sort((left, right) => left.start - right.start);
@@ -847,11 +508,12 @@ function preIndexSourceLinkCandidates(body: string): Map<string, SourceCandidate
 }
 
 function assignSourceLinkLines(
+	root: MarkdownAstNode,
 	body: string,
 	links: Array<{ raw: string }>
 ): DocLink[] {
 	if (links.length === 0) return [];
-	const index = preIndexSourceLinkCandidates(body);
+	const index = collectSourceLinkCandidates(root, body);
 	const consumed = new Map<string, number>();
 	const mapped: DocLink[] = [];
 	for (const link of links) {
@@ -906,13 +568,19 @@ function analyzeMarkdownBody(body: string): DocAnalysisResult {
 		docAnalysisCache.set(body, cached);
 		return cached.result;
 	}
-	const precheckError = validateMarkdownPrecheck(body);
-	if (precheckError) {
+	const parsedAst = parseMarkdownAst(body);
+	if (!parsedAst.ok) {
 		return rememberAnalysisResult(body, {
 			ok: false,
-			error: markdownParseErrorMessage(precheckError)
+			error: markdownParseErrorMessage(parsedAst.error)
 		});
 	}
+	cacheProtectedAnalysis(
+		body,
+		collectProtectedRangesFromAst(parsedAst.root, body.length),
+		null
+	);
+	const firstH1 = getFirstTopLevelH1(parsedAst.root);
 	let rendered: ReturnType<typeof renderMarkdownDocumentWithAudit>;
 	try {
 		rendered = renderMarkdownDocumentWithAudit(body);
@@ -929,14 +597,14 @@ function analyzeMarkdownBody(body: string): DocAnalysisResult {
 		});
 	}
 	try {
-		const parsed = parseRenderedHtml(rendered.html, rendered.headings);
-		const links = assignSourceLinkLines(body, parsed.links);
+		const parsed = parseRenderedHtml(rendered.html);
+		const links = assignSourceLinkLines(parsedAst.root, body, parsed.links);
 		return rememberAnalysisResult(body, {
 			ok: true,
 			headings: parsed.headings,
 			headingIds: parsed.headingIds,
 			links,
-			firstH1: parsed.firstH1
+			firstH1
 		});
 	} catch (error) {
 		return rememberAnalysisResult(body, {
@@ -1270,9 +938,16 @@ export function validateDocsSet(
 		docsRoot ? `${docsRoot}/docs.json` : 'docs.json',
 		'docs.json'
 	].filter((candidate): candidate is string => Boolean(candidate));
-	const manifestFiles = normalizedFiles.filter((file) =>
-		manifestCandidates.some((candidate) => candidate === file.path)
-	);
+	const manifestFilesByPath = new Map<string, { path: string; content: string }>();
+	for (const file of normalizedFiles) {
+		if (
+			manifestCandidates.some((candidate) => candidate === file.path) &&
+			!manifestFilesByPath.has(file.path)
+		) {
+			manifestFilesByPath.set(file.path, file);
+		}
+	}
+	const manifestFiles = [...manifestFilesByPath.values()];
 	const manifestFile = manifestFiles.length === 1 ? manifestFiles[0]! : null;
 	let manifestPath: string | null = null;
 	if (manifestFiles.length > 1) {

@@ -1,4 +1,8 @@
 ﻿import { randomUUID } from 'node:crypto';
+import {
+	analyzeMarkdownProtected,
+	type MarkdownProtectedRange
+} from './markdown-ast.js';
 
 export interface MdxBudget {
 	snippetRefs: number;
@@ -32,6 +36,8 @@ export interface MdxRenderContext {
 	stack: string[];
 	budget: MdxBudget;
 	complexityState?: MdxComplexityState;
+	/** Precomputed AST protected ranges (used when math preprocessing shifted the source). */
+	protectedRanges?: readonly MarkdownProtectedRange[];
 	renderInner: (
 		markdown: string,
 		snippets: Record<string, string>,
@@ -182,6 +188,7 @@ function collectTags(
 	const tags: ScannedTag[] = [];
 	const matches = new Map<number, number>();
 	const stack: number[] = [];
+	let componentTagCount = 0;
 	let cursor = 0;
 	while (cursor < text.length) {
 		const next = text.indexOf('<', cursor);
@@ -196,23 +203,26 @@ function collectTags(
 			continue;
 		}
 		const tag = scanned.tag;
-		if (tags.length + 1 > MAX_MDX_COMPONENT_TAGS) {
-			complexityState.error ??= `Markdown component usage exceeds ${MAX_MDX_COMPONENT_TAGS} tags`;
-			return { tags, matches };
-		}
 		const tagIndex = tags.length;
-		if (!tag.selfClosing) {
-			if (tag.closing) {
-				const openIndex = stack.length > 0 ? stack[stack.length - 1]! : -1;
-				if (openIndex >= 0 && tags[openIndex]!.name === tag.name) {
-					stack.pop();
-					matches.set(openIndex, tagIndex);
-				}
-			} else {
-				stack.push(tagIndex);
-				if (stack.length > MAX_MDX_COMPONENT_DEPTH) {
-					complexityState.error ??= `Markdown component nesting exceeds ${MAX_MDX_COMPONENT_DEPTH} levels`;
-					return { tags, matches };
+		if (ALLOWED_TAGS.has(tag.name)) {
+			componentTagCount += 1;
+			if (componentTagCount > MAX_MDX_COMPONENT_TAGS) {
+				complexityState.error ??= `Markdown component usage exceeds ${MAX_MDX_COMPONENT_TAGS} tags`;
+				return { tags, matches };
+			}
+			if (!tag.selfClosing) {
+				if (tag.closing) {
+					const openIndex = stack.length > 0 ? stack[stack.length - 1]! : -1;
+					if (openIndex >= 0 && tags[openIndex]!.name === tag.name) {
+						stack.pop();
+						matches.set(openIndex, tagIndex);
+					}
+				} else {
+					stack.push(tagIndex);
+					if (stack.length > MAX_MDX_COMPONENT_DEPTH) {
+						complexityState.error ??= `Markdown component nesting exceeds ${MAX_MDX_COMPONENT_DEPTH} levels`;
+						return { tags, matches };
+					}
 				}
 			}
 		}
@@ -222,149 +232,16 @@ function collectTags(
 	return { tags, matches };
 }
 
-interface ProtectedRange {
-	start: number;
-	end: number;
-}
-
-function mergeProtectedRanges(ranges: ProtectedRange[]): ProtectedRange[] {
-	const sorted = ranges
-		.filter((range) => range.end > range.start)
-		.sort((left, right) => left.start - right.start || left.end - right.end);
-	const merged: ProtectedRange[] = [];
-	for (const range of sorted) {
-		const last = merged[merged.length - 1];
-		if (last && range.start <= last.end) last.end = Math.max(last.end, range.end);
-		else merged.push({ ...range });
-	}
-	return merged;
-}
-
-export interface MarkdownProtectedRange {
-	start: number;
-	end: number;
-}
+export type { MarkdownProtectedRange };
 
 export function findMarkdownProtectedRanges(rawMarkdown: string): MarkdownProtectedRange[] {
-	const length = rawMarkdown.length;
-	const indentedRanges: ProtectedRange[] = [];
-	let lineStart = 0;
-	let previousBlank = true;
-	let indentedActive = false;
-	while (lineStart <= length) {
-		const newline = rawMarkdown.indexOf('\n', lineStart);
-		const lineEnd = newline < 0 ? length : newline;
-		const lineEndWithNewline = newline < 0 ? length : newline + 1;
-		let rawBlank = true;
-		for (let index = lineStart; index < lineEnd; index += 1) {
-			if (rawMarkdown[index] !== ' ' && rawMarkdown[index] !== '\t') {
-				rawBlank = false;
-				break;
-			}
-		}
-		if (rawBlank) {
-			previousBlank = true;
-			if (newline < 0) break;
-			lineStart = newline + 1;
-			continue;
-		}
-		let columns = 0;
-		let cursor = lineStart;
-		while (cursor < lineEnd && (rawMarkdown[cursor] === ' ' || rawMarkdown[cursor] === '\t')) {
-			columns += rawMarkdown[cursor] === '\t' ? 4 : 1;
-			cursor += 1;
-		}
-		if (columns >= 4 && (previousBlank || indentedActive)) {
-			indentedRanges.push({ start: lineStart, end: lineEndWithNewline });
-			indentedActive = true;
-			previousBlank = false;
-		} else {
-			indentedActive = false;
-			previousBlank = false;
-		}
-		if (newline < 0) break;
-		lineStart = newline + 1;
-	}
-
-	const extraRanges: ProtectedRange[] = [];
-	let cursor = 0;
-	let indentedIndex = 0;
-	while (cursor < length) {
-		while (
-			indentedIndex < indentedRanges.length &&
-			indentedRanges[indentedIndex]!.end <= cursor
-		) {
-			indentedIndex += 1;
-		}
-		const indented = indentedRanges[indentedIndex];
-		if (indented && cursor >= indented.start && cursor < indented.end) {
-			cursor = indented.end;
-			continue;
-		}
-		if (rawMarkdown.startsWith('<!--', cursor)) {
-			const close = rawMarkdown.indexOf('-->', cursor + 4);
-			const end = close < 0 ? length : close + 3;
-			extraRanges.push({ start: cursor, end });
-			cursor = end;
-			continue;
-		}
-		const ch = rawMarkdown[cursor];
-		if (ch === '`' || ch === '~') {
-			let runEnd = cursor + 1;
-			while (runEnd < length && rawMarkdown[runEnd] === ch) runEnd += 1;
-			const runLength = runEnd - cursor;
-			if (runLength >= 3) {
-				let search = runEnd;
-				let closeStart = -1;
-				let closeEnd = -1;
-				while (search < length) {
-					const found = rawMarkdown.indexOf(ch, search);
-					if (found < 0) break;
-					let end = found;
-					while (end < length && rawMarkdown[end] === ch) end += 1;
-					if (end - found >= runLength) {
-						closeStart = found;
-						closeEnd = end;
-						break;
-					}
-					search = end;
-				}
-				if (closeStart >= 0) {
-					extraRanges.push({ start: cursor, end: closeEnd });
-					cursor = closeEnd;
-				} else {
-					extraRanges.push({ start: cursor, end: length });
-					cursor = length;
-				}
-				continue;
-			}
-			if (ch === '`') {
-				const run = rawMarkdown.slice(cursor, runEnd);
-				const close = rawMarkdown.indexOf(run, runEnd);
-				if (close >= 0) {
-					const end = close + runLength;
-					extraRanges.push({ start: cursor, end });
-					cursor = end;
-					continue;
-				}
-			}
-			cursor = runEnd;
-			continue;
-		}
-		cursor += 1;
-	}
-
-	return mergeProtectedRanges([...indentedRanges, ...extraRanges]);
+	return analyzeMarkdownProtected(rawMarkdown).ranges;
 }
 
-/**
- * Find code/comment regions that MDX preprocessing must leave untouched.
- * Linear scan; ranges are merged before splitting into process/skip chunks.
- */
 function splitProtectedMdxContent(
-	rawMarkdown: string
+	rawMarkdown: string,
+	ranges: readonly MarkdownProtectedRange[]
 ): Array<{ process: boolean; text: string }> {
-	const ranges = findMarkdownProtectedRanges(rawMarkdown);
 	const parts: Array<{ process: boolean; text: string }> = [];
 	let last = 0;
 	for (const range of ranges) {
@@ -626,7 +503,22 @@ export function processMdxComponents(rawMarkdown: string, initial: MdxRenderCont
 		return output;
 	};
 
-	const parts = splitProtectedMdxContent(rawMarkdown);
+	let protectedRanges: readonly MarkdownProtectedRange[];
+	if (initial.protectedRanges) {
+		protectedRanges = initial.protectedRanges;
+	} else {
+		const protectedInfo = analyzeMarkdownProtected(rawMarkdown);
+		if (protectedInfo.error) {
+			complexityState.error ??= protectedInfo.error;
+			return {
+				markdown: escapeText(rawMarkdown),
+				tokens,
+				complexityError: complexityState.error ?? protectedInfo.error
+			};
+		}
+		protectedRanges = protectedInfo.ranges;
+	}
+	const parts = splitProtectedMdxContent(rawMarkdown, protectedRanges);
 	const rendered = parts
 		.map((part) => (part.process ? processText(part.text) : part.text))
 		.join('');

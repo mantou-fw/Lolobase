@@ -1,3 +1,4 @@
+import { parseDocument } from 'htmlparser2';
 import { Marked, Renderer } from 'marked';
 import { rewriteWikiLinksToMarkdown } from '../../domain/page/page-links.js';
 import { slugifyTitle } from '../../domain/page/page-path.js';
@@ -9,11 +10,19 @@ import {
 	normalizeKrokiType,
 	renderKatexHtml
 } from './diagram.service.js';
+import {
+	analyzeMarkdownProtected,
+	createHtmlWrapperTracker,
+	type MarkdownProtectedRange
+} from './markdown-ast.js';
 import { createMdxBudget, processMdxComponents, type MdxBudget } from './markdown-components.js';
 
 export interface RenderedMarkdown {
 	html: string;
 	toc: PageTocItem[];
+	/** Present when the safe fallback renderer was returned instead of parsed HTML. */
+	complexityError?: string;
+	error?: string;
 }
 
 export interface RenderMarkdownAuditHeading {
@@ -26,7 +35,6 @@ export interface RenderMarkdownAuditHeading {
 
 export interface RenderedMarkdownWithAudit extends RenderedMarkdown {
 	headings: RenderMarkdownAuditHeading[];
-	complexityError?: string;
 }
 
 export interface RenderMarkdownOptions {
@@ -50,7 +58,6 @@ interface RenderState {
 	renderNesting?: number;
 }
 
-const CODE_FENCE_OR_INLINE_RE = /(```[\s\S]*?```|`[^`\n]+`)/g;
 const DISPLAY_MATH_RE = /\$\$([\s\S]+?)\$\$/g;
 const INLINE_MATH_RE = /(?<!\\)\$([^\n$]+?)(?<!\\)\$/g;
 
@@ -61,8 +68,30 @@ function createUniqueSlug(text: string, counts: Map<string, number>): string {
 	return seen === 0 ? base : `${base}-${seen}`;
 }
 
+interface SimpleHtmlNode {
+	type?: string;
+	data?: string;
+	children?: SimpleHtmlNode[];
+}
+
 function stripInlineTags(html: string): string {
-	return html.replace(/<[^>]+>/g, '').trim();
+	const document = parseDocument(html, {
+		decodeEntities: false
+	}) as unknown as SimpleHtmlNode;
+	const parts: string[] = [];
+	const stack = [...(document.children ?? [])].reverse();
+	while (stack.length > 0) {
+		const node = stack.pop()!;
+		if (node.type === 'text' && typeof node.data === 'string') {
+			parts.push(node.data);
+		}
+		if (node.children && node.children.length > 0) {
+			for (let index = node.children.length - 1; index >= 0; index -= 1) {
+				stack.push(node.children[index]!);
+			}
+		}
+	}
+	return parts.join('').trim();
 }
 
 function escapeHtml(text: string): string {
@@ -73,21 +102,44 @@ function escapeHtml(text: string): string {
 		.replace(/"/g, '&quot;');
 }
 
-function preprocessInlineMath(markdown: string): string {
-	const parts = markdown.split(CODE_FENCE_OR_INLINE_RE);
-	return parts
-		.map((part, index) => {
-			if (index % 2 === 1) return part;
-			return part
-				.replace(DISPLAY_MATH_RE, (_, expr: string) => {
-					return `\n<div class="wiki-katex-display my-4 overflow-x-auto">${renderKatexHtml(expr, true)}</div>\n`;
-				})
-				.replace(INLINE_MATH_RE, (_, expr: string) => {
-					if (/^\s|\s$/.test(expr)) return `$${expr}$`;
-					return `<span class="wiki-katex-inline">${renderKatexHtml(expr, false)}</span>`;
-				});
+function transformMathSegment(segment: string): string {
+	return segment
+		.replace(DISPLAY_MATH_RE, (_, expr: string) => {
+			return `\n<div class="wiki-katex-display my-4 overflow-x-auto">${renderKatexHtml(expr, true)}</div>\n`;
 		})
-		.join('');
+		.replace(INLINE_MATH_RE, (_, expr: string) => {
+			if (/^\s|\s$/.test(expr)) return `$${expr}$`;
+			return `<span class="wiki-katex-inline">${renderKatexHtml(expr, false)}</span>`;
+		});
+}
+
+function preprocessInlineMathWithRanges(
+	markdown: string,
+	protectedRanges: readonly MarkdownProtectedRange[]
+): { markdown: string; protectedRanges: MarkdownProtectedRange[] } {
+	if (protectedRanges.length === 0) {
+		return { markdown: transformMathSegment(markdown), protectedRanges: [] };
+	}
+	let output = '';
+	let cursor = 0;
+	const mapped: MarkdownProtectedRange[] = [];
+	for (const range of protectedRanges) {
+		const start = Math.max(cursor, Math.min(markdown.length, range.start));
+		const end = Math.max(start, Math.min(markdown.length, range.end));
+		if (start > cursor) {
+			output += transformMathSegment(markdown.slice(cursor, start));
+		}
+		if (end > start) {
+			const mappedStart = output.length;
+			output += markdown.slice(start, end);
+			mapped.push({ start: mappedStart, end: output.length });
+			cursor = end;
+		}
+	}
+	if (cursor < markdown.length) {
+		output += transformMathSegment(markdown.slice(cursor));
+	}
+	return { markdown: output, protectedRanges: mapped };
 }
 
 function parseEmbedUuid(raw: string, legacyPrefixes: string[]): string | null {
@@ -169,6 +221,14 @@ function renderMarkdownHtml(
 	const slugCounts = state.slugCounts;
 	const renderer = new Renderer();
 	let blockNesting = 0;
+	const rawWrapperTracker = createHtmlWrapperTracker();
+	const baseHtml = renderer.html;
+	renderer.html = function (token) {
+		const block = (token as { block?: boolean }).block === true;
+		const text = typeof token === 'string' ? token : token?.text ?? '';
+		if (block) rawWrapperTracker.write(text);
+		return baseHtml.call(this, token);
+	};
 	const baseBlockquote = renderer.blockquote;
 	renderer.blockquote = function (token) {
 		blockNesting += 1;
@@ -189,6 +249,10 @@ function renderMarkdownHtml(
 	};
 
 	renderer.heading = function ({ tokens, depth }) {
+		const topLevel =
+			blockNesting === 0 &&
+			(state.renderNesting ?? 0) === 0 &&
+			rawWrapperTracker.depth() === 0;
 		const renderedInline = this.parser.parseInline(tokens);
 		const plainText = stripInlineTags(renderedInline);
 		const id = createUniqueSlug(plainText, slugCounts);
@@ -196,7 +260,7 @@ function renderMarkdownHtml(
 			depth,
 			id,
 			text: plainText,
-			topLevel: blockNesting === 0 && (state.renderNesting ?? 0) === 0
+			topLevel
 		});
 
 		if (depth >= 2 && depth <= 4) {
@@ -224,13 +288,21 @@ function renderMarkdownHtml(
 			? `/w/${encodeURIComponent(options.workspaceSlug)}`
 			: '';
 	const withLinks = rewriteWikiLinksToMarkdown(rawMarkdown, workspacePrefix);
-	const withMath = preprocessInlineMath(withLinks);
-	const processed = processMdxComponents(withMath, {
+	const protectedAnalysis = analyzeMarkdownProtected(withLinks);
+	if (protectedAnalysis.error) {
+		throw new Error(protectedAnalysis.error);
+	}
+	const withMath = preprocessInlineMathWithRanges(
+		withLinks,
+		protectedAnalysis.ranges
+	);
+	const processed = processMdxComponents(withMath.markdown, {
 		snippets: options.snippets ?? {},
 		depth: state.depth,
 		stack: state.stack,
 		budget: state.budget,
 		complexityState: state.complexityState,
+		protectedRanges: withMath.protectedRanges,
 		renderInner: (innerMarkdown, snippets, stack, depth, budget) =>
 			renderMarkdownHtml(
 				innerMarkdown,
@@ -244,6 +316,9 @@ function renderMarkdownHtml(
 				}
 			)
 	});
+	if (processed.complexityError || state.complexityState?.error) {
+		throw new Error(processed.complexityError ?? state.complexityState?.error ?? 'Markdown complexity error');
+	}
 	const rawHtml = marked.parse(processed.markdown) as string;
 	const withComponents = rawHtml.replace(
 		/<div\s+data-mdx-placeholder="([^"]+)"\s*><\/div>/g,
@@ -256,20 +331,60 @@ function renderMarkdownHtml(
 	});
 }
 
+function safeMarkdownErrorHtml(message: string): string {
+	return `\n<div class="markdown-error" role="alert">Unable to render Markdown: ${escapeHtml(message)}</div>\n`;
+}
+
+function renderMarkdownSafely(
+	rawMarkdown: string,
+	options: RenderMarkdownOptions,
+	state: RenderState,
+	complexityState: { error: string | null }
+): string {
+	try {
+		const html = renderMarkdownHtml(rawMarkdown, options, state);
+		if (complexityState.error) throw new Error(complexityState.error);
+		return html;
+	} catch (error) {
+		const message =
+			error instanceof Error && error.message
+				? error.message
+				: 'Markdown rendering failed';
+		complexityState.error ||= message;
+		state.toc.length = 0;
+		state.slugCounts.clear();
+		if (state.headingAudit) state.headingAudit.length = 0;
+		return safeMarkdownErrorHtml(message);
+	}
+}
+
 export function renderMarkdownDocument(
 	rawMarkdown: string,
 	options: RenderMarkdownOptions = {}
 ): RenderedMarkdown {
 	const toc: PageTocItem[] = [];
-	const html = renderMarkdownHtml(rawMarkdown, options, {
+	const complexityState = { error: null as string | null };
+	const html = renderMarkdownSafely(
+		rawMarkdown,
+		options,
+		{
+			toc,
+			slugCounts: new Map<string, number>(),
+			depth: 0,
+			stack: [],
+			budget: createMdxBudget(),
+			complexityState,
+			renderNesting: 0
+		},
+		complexityState
+	);
+	return {
+		html,
 		toc,
-		slugCounts: new Map<string, number>(),
-		depth: 0,
-		stack: [],
-		budget: createMdxBudget(),
-		renderNesting: 0
-	});
-	return { html, toc };
+		...(complexityState.error
+			? { complexityError: complexityState.error, error: complexityState.error }
+			: {})
+	};
 }
 
 /** Same render pipeline as renderMarkdownDocument plus the renderer's heading audit trail. */
@@ -280,21 +395,28 @@ export function renderMarkdownDocumentWithAudit(
 	const toc: PageTocItem[] = [];
 	const headings: RenderMarkdownAuditHeading[] = [];
 	const complexityState = { error: null as string | null };
-	const html = renderMarkdownHtml(rawMarkdown, options, {
-		toc,
-		slugCounts: new Map<string, number>(),
-		depth: 0,
-		stack: [],
-		budget: createMdxBudget(),
-		headingAudit: headings,
-		complexityState,
-		renderNesting: 0
-	});
+	const html = renderMarkdownSafely(
+		rawMarkdown,
+		options,
+		{
+			toc,
+			slugCounts: new Map<string, number>(),
+			depth: 0,
+			stack: [],
+			budget: createMdxBudget(),
+			headingAudit: headings,
+			complexityState,
+			renderNesting: 0
+		},
+		complexityState
+	);
 	return {
 		html,
 		toc,
 		headings,
-		...(complexityState.error ? { complexityError: complexityState.error } : {})
+		...(complexityState.error
+			? { complexityError: complexityState.error, error: complexityState.error }
+			: {})
 	};
 }
 
