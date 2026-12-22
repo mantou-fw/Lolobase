@@ -303,6 +303,12 @@ describe('C-1 SVG/DOM hardening and Mermaid config', () => {
 				#diagram .doneText0 { fill: black!important; }
 				#diagram .safeImportant { fill: #abcdef ! IMPORTANT ; }
 				#diagram .badImportant { fill: red !evil; }
+				#diagram path:nth-of-type(2) { fill: #123456; }
+				#diagram rect:not(.skip) { stroke: #654321; }
+				#diagram svg:not(.x) { opacity: 0.9; }
+				#diagram .milestone { transform: rotate(45deg) scale(0.8,0.8); }
+				#diagram .statediagram-state rect.basic { rx: 5px; ry: 5px; }
+				#diagram .badTransform { transform: rotate(45deg) url(http://evil.example); }
 				body { display: none; }
 				html { opacity: 0.25; }
 				* { fill: red; }
@@ -316,7 +322,7 @@ describe('C-1 SVG/DOM hardening and Mermaid config', () => {
 			</style>
 			<svg style="max-width: 320px; display: block" data-look="neo" />
 			<a href="javascript:alert(1)" onclick="alert(2)"><text class="label" style="fill: #333333; stroke: #9370DB; stroke-width: 1px; background: url(http://evil.example); fill: expression(alert(1));">Click label</text></a>
-			<rect id="safe" data-look="neo" width="10" height="10" style="fill: #ECECFF; stroke: #9370DB; opacity: 0.9; position: absolute; filter: url(https://evil.example)" />
+			<rect id="safe" data-look="neo" data-edge="a->b" lighting-color="#abcdef" azimuth="45" elevation="30" width="10" height="10" style="fill: #ECECFF; stroke: #9370DB; opacity: 0.9; position: absolute; filter: url(https://evil.example)" />
 			<rect id="unsafe-style" width="1" height="1" style="fill: url(http://evil.example); stroke: javascript:alert(1)" />
 		</svg>`;
 
@@ -342,6 +348,10 @@ describe('C-1 SVG/DOM hardening and Mermaid config', () => {
 			expect(safeRect?.getAttribute('style')).not.toContain('position');
 			expect(safeRect?.getAttribute('style')).not.toContain('filter');
 			expect(safeRect?.getAttribute('data-look')).toBe('neo');
+			expect(safeRect?.getAttribute('data-edge')).toBe('a->b');
+			expect(safeRect?.getAttribute('lighting-color')).toBe('#abcdef');
+			expect(safeRect?.getAttribute('azimuth')).toBe('45');
+			expect(safeRect?.getAttribute('elevation')).toBe('30');
 			expect(root.querySelector('#unsafe-style')?.getAttribute('style')).toBeNull();
 			const nestedSvg = root.querySelector('svg');
 			expect(nestedSvg?.getAttribute('style')).toBe('max-width: 320px; display: block');
@@ -357,6 +367,13 @@ describe('C-1 SVG/DOM hardening and Mermaid config', () => {
 			expect(styleText).toContain(`#${rootId} .node > text`);
 			expect(styleText).toContain(`#${rootId} rect[data-look="neo"]`);
 			expect(styleText).toContain(`#${rootId} [id$="-arrowhead"] path`);
+			expect(styleText).toContain(`#${rootId} path:nth-of-type(2)`);
+			expect(styleText).toContain(`#${rootId} rect:not(.skip)`);
+			expect(styleText).toContain(`#${rootId} svg:not(.x)`);
+			expect(styleText).toContain('transform: rotate(45deg) scale(0.8,0.8)');
+			expect(styleText).toContain('rx: 5px');
+			expect(styleText).toContain('ry: 5px');
+			expect(styleText).not.toContain('badTransform');
 			expect(styleText).not.toContain('#diagram');
 			expect(styleText).not.toContain('#host-id');
 			expect(styleText).not.toContain('body {');

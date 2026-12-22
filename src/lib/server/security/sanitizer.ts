@@ -128,8 +128,8 @@ function hasNonHttpScheme(raw: string): boolean {
 }
 
 export function isMalformedHttpSchemeUrl(raw: string): boolean {
-	const trimmed = raw.trim();
-	return hasHttpScheme(trimmed) && !isWellFormedHttpSchemeUrl(trimmed);
+	const stripped = raw.replace(/^[\u0000-\u001f\u007f\s]+/, '').trim();
+	return hasHttpScheme(stripped) && !isWellFormedHttpSchemeUrl(stripped);
 }
 
 function normalizePublicPath(raw: string): string | null {
@@ -208,7 +208,11 @@ function isLocalReferenceUrl(raw: string, siteOrigin?: string): boolean {
 			return false;
 		}
 	}
-	return trimmed.startsWith('/') && !trimmed.startsWith('//');
+	return (
+		(trimmed.startsWith('/') && !trimmed.startsWith('//')) ||
+		trimmed.startsWith('./') ||
+		trimmed.startsWith('../')
+	);
 }
 
 export interface PublicAssetReference {
@@ -216,13 +220,14 @@ export interface PublicAssetReference {
 	suffix: string;
 }
 
-/** Parse a root-relative or same-origin absolute public asset URL, preserving query/hash. */
+/** Parse a root-relative, simple relative, or same-origin absolute public asset URL, preserving query/hash. */
 export function parsePublicAssetReference(
 	raw: string,
 	options: { siteOrigin?: string } = {}
 ): PublicAssetReference | null {
 	const trimmed = raw.trim();
 	if (!trimmed || hasNonHttpScheme(trimmed)) return null;
+	if (!isLocalReferenceUrl(trimmed, options.siteOrigin)) return null;
 	const normalizedPath = normalizePublicPath(trimmed);
 	if (!normalizedPath) return null;
 	const match = PUBLIC_ASSET_PATH_RE.exec(normalizedPath);
@@ -230,7 +235,6 @@ export function parsePublicAssetReference(
 	const assetId = normalizedPath.slice('/_api/assets/'.length);
 	let suffix = '';
 	if (hasHttpScheme(trimmed)) {
-		if (!isLocalReferenceUrl(trimmed, options.siteOrigin)) return null;
 		try {
 			const parsed = new URL(trimmed);
 			suffix = `${parsed.search}${parsed.hash}`;
@@ -238,7 +242,6 @@ export function parsePublicAssetReference(
 			return null;
 		}
 	} else {
-		if (!isLocalReferenceUrl(trimmed, options.siteOrigin)) return null;
 		try {
 			const parsed = new URL(trimmed, 'https://public.invalid');
 			suffix = `${parsed.search}${parsed.hash}`;
@@ -273,6 +276,86 @@ function decodeHtmlEntitiesOnce(value: string): string {
 		.replace(/&gt;/gi, '>');
 }
 
+interface ParsedHtmlTag {
+	tagName: string;
+	attrs: Map<string, string>;
+}
+
+/** Minimal tag/attribute tokenizer that respects quoted values and comments. */
+function tokenizeHtmlTags(html: string): ParsedHtmlTag[] {
+	const tags: ParsedHtmlTag[] = [];
+	let index = 0;
+	while (index < html.length) {
+		const lt = html.indexOf('<', index);
+		if (lt < 0) break;
+		if (html.startsWith('<!--', lt)) {
+			const commentEnd = html.indexOf('-->', lt + 4);
+			index = commentEnd < 0 ? html.length : commentEnd + 3;
+			continue;
+		}
+		if (html[lt + 1] === '!' || html[lt + 1] === '?') {
+			const declarationEnd = html.indexOf('>', lt + 2);
+			index = declarationEnd < 0 ? html.length : declarationEnd + 1;
+			continue;
+		}
+		if (html[lt + 1] === '/') {
+			const closeEnd = html.indexOf('>', lt + 2);
+			index = closeEnd < 0 ? html.length : closeEnd + 1;
+			continue;
+		}
+		let cursor = lt + 1;
+		const nameStart = cursor;
+		while (cursor < html.length && /[A-Za-z0-9:-]/.test(html[cursor]!)) cursor += 1;
+		const tagName = html.slice(nameStart, cursor).toLowerCase();
+		if (!tagName) {
+			index = lt + 1;
+			continue;
+		}
+		const attrs = new Map<string, string>();
+		while (cursor < html.length) {
+			while (cursor < html.length && /\s/.test(html[cursor]!)) cursor += 1;
+			if (cursor >= html.length) break;
+			if (html[cursor] === '>') {
+				cursor += 1;
+				break;
+			}
+			if (html[cursor] === '/') {
+				cursor += 1;
+				continue;
+			}
+			const attrNameStart = cursor;
+			while (cursor < html.length && !/[\s=/>]/.test(html[cursor]!)) cursor += 1;
+			const attrName = html.slice(attrNameStart, cursor).toLowerCase();
+			if (!attrName) {
+				cursor += 1;
+				continue;
+			}
+			while (cursor < html.length && /\s/.test(html[cursor]!)) cursor += 1;
+			let value = '';
+			if (html[cursor] === '=') {
+				cursor += 1;
+				while (cursor < html.length && /\s/.test(html[cursor]!)) cursor += 1;
+				const quote = html[cursor];
+				if (quote === '"' || quote === "'") {
+					cursor += 1;
+					const valueStart = cursor;
+					while (cursor < html.length && html[cursor] !== quote) cursor += 1;
+					value = html.slice(valueStart, cursor);
+					if (cursor < html.length) cursor += 1;
+				} else {
+					const valueStart = cursor;
+					while (cursor < html.length && !/[\s>]/.test(html[cursor]!)) cursor += 1;
+					value = html.slice(valueStart, cursor);
+				}
+			}
+			if (!attrs.has(attrName)) attrs.set(attrName, value);
+		}
+		tags.push({ tagName, attrs });
+		index = cursor;
+	}
+	return tags;
+}
+
 const REWRITTEN_ASSET_PATH_RE =
 	/^\/w\/([^/]+)\/_assets\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 
@@ -283,34 +366,29 @@ export function extractPublicAssetIdsFromRenderedHtml(
 	siteOrigin?: string
 ): Set<string> {
 	const ids = new Set<string>();
-	for (const tagMatch of html.matchAll(/<(img|a)\b[^>]*>/gi)) {
-		const tagName = tagMatch[1]!.toLowerCase();
-		const attrRe =
-			tagName === 'img'
-				? /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi
-				: /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
-		for (const attrMatch of tagMatch[0].matchAll(attrRe)) {
-			const raw = decodeHtmlEntitiesOnce(
-				attrMatch[1] ?? attrMatch[2] ?? attrMatch[3] ?? ''
-			);
-			const direct = parsePublicAssetReference(raw, { siteOrigin });
-			if (direct) {
-				ids.add(direct.assetId);
-				continue;
-			}
-			if (!isLocalReferenceUrl(raw, siteOrigin)) continue;
-			const normalizedPath = normalizePublicPath(raw);
-			if (!normalizedPath) continue;
-			const rewritten = REWRITTEN_ASSET_PATH_RE.exec(normalizedPath);
-			if (!rewritten) continue;
-			let segmentWorkspace = '';
-			try {
-				segmentWorkspace = decodeURIComponent(rewritten[1]!);
-			} catch {
-				continue;
-			}
-			if (segmentWorkspace === workspaceSlug) ids.add(rewritten[2]!);
+	for (const tag of tokenizeHtmlTags(html)) {
+		let rawValue: string | undefined;
+		if (tag.tagName === 'img') rawValue = tag.attrs.get('src');
+		else if (tag.tagName === 'a') rawValue = tag.attrs.get('href');
+		if (rawValue === undefined) continue;
+		const raw = decodeHtmlEntitiesOnce(rawValue).trim();
+		const direct = parsePublicAssetReference(raw, { siteOrigin });
+		if (direct) {
+			ids.add(direct.assetId);
+			continue;
 		}
+		if (!isLocalReferenceUrl(raw, siteOrigin)) continue;
+		const normalizedPath = normalizePublicPath(raw);
+		if (!normalizedPath) continue;
+		const rewritten = REWRITTEN_ASSET_PATH_RE.exec(normalizedPath);
+		if (!rewritten) continue;
+		let segmentWorkspace = '';
+		try {
+			segmentWorkspace = decodeURIComponent(rewritten[1]!);
+		} catch {
+			continue;
+		}
+		if (segmentWorkspace === workspaceSlug) ids.add(rewritten[2]!);
 	}
 	return ids;
 }

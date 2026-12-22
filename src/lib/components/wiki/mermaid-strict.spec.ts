@@ -14,7 +14,7 @@ const STRICT_DIAGRAMS = {
 	flowchart:
 		'flowchart LR\n  A[Hello] --> B[World]\n  classDef red fill:#ff0000,stroke:#00ff00,color:#0000ff,stroke-width:2px\n  class A red\n  style B fill:#123456,stroke:#abcdef,color:#fedcba',
 	gantt:
-		'gantt\n  title Test Gantt\n  dateFormat YYYY-MM-DD\n  section A\n  Task 1 :done, a1, 2024-01-01, 2d\n  Task 2 :active, a2, 2024-01-03, 2d\n  Task 3 :crit, done, c1, 2024-01-05, 2d\n  Task 4 :crit, active, c2, 2024-01-07, 2d\n  Task 5 : 2024-01-09, 2d',
+		'gantt\n  title Test Gantt\n  dateFormat YYYY-MM-DD\n  section A\n  Task 1 :done, a1, 2024-01-01, 2d\n  Task 2 :active, a2, 2024-01-03, 2d\n  Task 3 :crit, done, c1, 2024-01-05, 2d\n  Task 4 :crit, active, c2, 2024-01-07, 2d\n  Task 5 : 2024-01-09, 2d\n  Milestone :milestone, m1, 2024-01-11, 0d',
 	sequence:
 		'sequenceDiagram\n  actor Alice\n  participant Bob\n  Alice->>Bob: Hello\n  activate Bob\n  Bob-->>Alice: Hi\n  deactivate Bob',
 	classDiagram:
@@ -167,6 +167,9 @@ describe('Mermaid production-strict SVG hardening regressions', () => {
 				/\.doneCritText0[^{}]*\{[^{}]*fill:\s*black\s*!important/i
 			);
 			expect(gantt.styleText).toMatch(/\.taskText0[^{}]*\{[^{}]*fill:\s*white/i);
+			expect(gantt.styleText).toMatch(
+				/\.milestone[^{}]*\{[^{}]*transform:\s*rotate\(45deg\)\s+scale\(0\.8,0\.8\)/i
+			);
 
 			const flowchart = hardenFixture(window, fixtures.flowchart);
 			const flowStyles = [...flowchart.root.querySelectorAll('[style]')]
@@ -178,6 +181,7 @@ describe('Mermaid production-strict SVG hardening regressions', () => {
 			expect(flowStyles).toContain('fill: #123456 !important');
 			expect(flowStyles).toContain('stroke: #abcdef !important');
 			expect(flowchart.root.querySelector('[data-look="neo"]')).not.toBeNull();
+			expect(flowchart.styleText).toContain('path:nth-of-type(2)');
 			const flowMarkers = [...flowchart.root.querySelectorAll('marker')];
 			expect(flowMarkers.length).toBeGreaterThan(0);
 			expect(flowMarkers.some((marker) => marker.getAttribute('markerUnits') === 'userSpaceOnUse')).toBe(
@@ -215,6 +219,8 @@ describe('Mermaid production-strict SVG hardening regressions', () => {
 			const state = hardenFixture(window, fixtures.state);
 			expect(state.styleText).toContain('.statediagram-cluster');
 			expect(state.styleText).toContain('fill:');
+			expect(state.styleText).toMatch(/rx:\s*5px/i);
+			expect(state.styleText).toMatch(/ry:\s*5px/i);
 
 			const pie = hardenFixture(window, fixtures.pie);
 			expect(pie.styleText).toContain('.slice');
@@ -297,17 +303,18 @@ const pick = (root, selector) => {
   const el = root.querySelector(selector);
   if (!el) return null;
   const cs = getComputedStyle(el);
-  return { tag: el.tagName, fill: cs.fill, stroke: cs.stroke, color: cs.color, display: cs.display, opacity: cs.opacity };
+  return { tag: el.tagName, fill: cs.fill, stroke: cs.stroke, color: cs.color, display: cs.display, opacity: cs.opacity, transform: cs.transform, rx: cs.rx, ry: cs.ry };
 };
 const pickEl = (el) => {
   if (!el) return null;
   const cs = getComputedStyle(el);
-  return { tag: el.tagName, fill: cs.fill, stroke: cs.stroke, color: cs.color, display: cs.display, opacity: cs.opacity };
+  return { tag: el.tagName, fill: cs.fill, stroke: cs.stroke, color: cs.color, display: cs.display, opacity: cs.opacity, transform: cs.transform, rx: cs.rx, ry: cs.ry };
 };
 const gantt = document.getElementById('gantt-host');
 const flow = document.getElementById('flowchart-host');
 const seq = document.getElementById('sequence-host');
 const cls = document.getElementById('classDiagram-host');
+const stateHost = document.getElementById('state-host');
 const pie = document.getElementById('pie-host');
 const flowNodes = flow.querySelectorAll('g.node');
 const results = {
@@ -318,7 +325,8 @@ const results = {
     activeCritText: pick(gantt, '[class~="activeCritText0"]'),
     doneRect: pick(gantt, 'rect.done0'),
     activeRect: pick(gantt, 'rect.active0'),
-    doneCritRect: pick(gantt, 'rect.doneCrit0')
+    doneCritRect: pick(gantt, 'rect.doneCrit0'),
+    milestone: pick(gantt, '.milestone')
   },
   flowchart: {
     redRect: pick(flow, '.red rect'),
@@ -334,6 +342,7 @@ const results = {
     extensionUnits: cls.querySelector('marker[id$="extensionStart"]')?.getAttribute('markerUnits') ?? null
   },
   pie: { slice: pick(pie, '.slice') },
+  state: { basicRect: pick(stateHost, '.statediagram-state rect.basic') },
   host: pick(document, '#host-probe')
 };
 document.getElementById('result').textContent = JSON.stringify({ ok: true, results });
@@ -343,7 +352,23 @@ document.getElementById('result').textContent = JSON.stringify({ ok: true, resul
 				results: Record<string, Record<string, { fill?: string; stroke?: string; color?: string; display?: string; opacity?: string } | null>>;
 			};
 			expect(probeResult.ok).toBe(true);
-			const { gantt, flowchart, sequence, classDiagram, pie, host } = probeResult.results;
+			const { gantt, flowchart, sequence, classDiagram, pie, state, host } =
+				probeResult.results as Record<
+					string,
+					Record<
+						string,
+						{
+							fill?: string;
+							stroke?: string;
+							color?: string;
+							display?: string;
+							opacity?: string;
+							transform?: string;
+							rx?: string;
+							ry?: string;
+						} | null
+					>
+				>;
 			for (const key of ['doneText', 'activeText', 'doneCritText', 'activeCritText']) {
 				expect(gantt[key]?.fill, `gantt ${key}`).toBe('rgb(0, 0, 0)');
 			}
@@ -362,6 +387,9 @@ document.getElementById('result').textContent = JSON.stringify({ ok: true, resul
 			expect(classDiagram.markerCount).toBeGreaterThan(0);
 			expect(classDiagram.extensionUnits).toBe('userSpaceOnUse');
 			expect(pie.slice?.fill).toBe('rgb(51, 51, 51)');
+			expect(gantt.milestone?.transform).not.toBe('none');
+			expect(state.basicRect?.rx).toBe('5px');
+			expect(state.basicRect?.ry).toBe('5px');
 			expect(host?.display).not.toBe('none');
 			expect(host?.opacity).toBe('1');
 		},

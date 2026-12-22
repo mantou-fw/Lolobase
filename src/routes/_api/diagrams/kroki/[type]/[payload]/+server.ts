@@ -1,50 +1,19 @@
-import { fetchKrokiSvg } from '#lib/server/services/diagram.service.js';
+import { fetchKrokiSvg, normalizeKrokiType } from '#lib/server/services/diagram.service.js';
+import { BoundedLruCache } from '#lib/server/security/cache.js';
+import { krokiRateLimiter } from '#lib/server/security/route-limits.js';
 import type { RequestHandler } from './$types';
 
-const RATE_WINDOW_MS = 60_000;
-const MAX_REQUESTS_PER_WINDOW = 60;
-const MAX_RATE_BUCKETS = 500;
-const MAX_CACHE_ENTRIES = 100;
 const CACHE_TTL_MS = 5 * 60_000;
+const MAX_CACHE_ENTRIES = 100;
+const MAX_CACHE_BYTES = 16 * 1024 * 1024;
+const MAX_CACHE_ENTRY_BYTES = 2 * 1024 * 1024;
 const MAX_CONCURRENT_FETCHES = 4;
-const rateBuckets = new Map<string, number[]>();
-const responseCache = new Map<string, { svg: string; expiresAt: number }>();
+const responseCache = new BoundedLruCache<string, { svg: string; expiresAt: number }>(
+	MAX_CACHE_ENTRIES,
+	MAX_CACHE_BYTES,
+	(entry) => Buffer.byteLength(entry.svg, 'utf8')
+);
 let activeFetches = 0;
-
-function pruneRateBuckets(now: number): void {
-	for (const [key, hits] of rateBuckets) {
-		if (hits.every((hit) => now - hit >= RATE_WINDOW_MS)) rateBuckets.delete(key);
-	}
-	while (rateBuckets.size > MAX_RATE_BUCKETS) {
-		const oldest = rateBuckets.keys().next().value;
-		if (oldest === undefined) break;
-		rateBuckets.delete(oldest);
-	}
-}
-
-function consumeRateSlot(rawKey: string): boolean {
-	const now = Date.now();
-	pruneRateBuckets(now);
-	const hits = (rateBuckets.get(rawKey) ?? []).filter((hit) => now - hit < RATE_WINDOW_MS);
-	if (hits.length >= MAX_REQUESTS_PER_WINDOW) {
-		rateBuckets.set(rawKey, hits);
-		return false;
-	}
-	hits.push(now);
-	rateBuckets.set(rawKey, hits);
-	return true;
-}
-
-function pruneResponseCache(now: number): void {
-	for (const [key, entry] of responseCache) {
-		if (entry.expiresAt <= now) responseCache.delete(key);
-	}
-	while (responseCache.size > MAX_CACHE_ENTRIES) {
-		const oldest = responseCache.keys().next().value;
-		if (oldest === undefined) break;
-		responseCache.delete(oldest);
-	}
-}
 
 function createFallbackSvg(diagramType: string, reason: string): string {
 	const safeType = diagramType.replace(/[^a-z0-9_-]/gi, '');
@@ -86,15 +55,22 @@ function createPlainErrorResponse(message: string, status: number, retryAfter?: 
 export const GET: RequestHandler = async ({ params, getClientAddress }) => {
 	let clientKey = '';
 	try {
-		clientKey = getClientAddress()?.trim() || '';
+		clientKey = typeof getClientAddress === 'function' ? getClientAddress()?.trim() || '' : '';
 	} catch {
 		clientKey = '';
 	}
-	if (!consumeRateSlot(clientKey || 'shared')) {
-		return createPlainErrorResponse('Too many diagram render requests', 429, '60');
+	const rate = krokiRateLimiter.consume(clientKey || 'shared');
+	if (!rate.allowed) {
+		return createPlainErrorResponse(
+			'Too many diagram render requests',
+			429,
+			String(rate.retryAfterSeconds)
+		);
 	}
-	const cacheKey = `${params.type}:${params.payload}`;
+	const normalizedType = normalizeKrokiType(params.type) ?? params.type;
+	const cacheKey = `${normalizedType}:${params.payload}`;
 	const now = Date.now();
+	responseCache.prune((entry) => entry.expiresAt <= now);
 	const cached = responseCache.get(cacheKey);
 	if (cached && cached.expiresAt > now) {
 		return new Response(cached.svg, {
@@ -110,8 +86,9 @@ export const GET: RequestHandler = async ({ params, getClientAddress }) => {
 	activeFetches += 1;
 	try {
 		const svg = await fetchKrokiSvg(params.type, params.payload);
-		pruneResponseCache(now);
-		responseCache.set(cacheKey, { svg, expiresAt: now + CACHE_TTL_MS });
+		if (Buffer.byteLength(svg, 'utf8') <= MAX_CACHE_ENTRY_BYTES) {
+			responseCache.set(cacheKey, { svg, expiresAt: now + CACHE_TTL_MS });
+		}
 		return new Response(svg, {
 			headers: {
 				...SVG_RESPONSE_HEADERS,
@@ -119,6 +96,7 @@ export const GET: RequestHandler = async ({ params, getClientAddress }) => {
 			}
 		});
 	} catch {
+		responseCache.prune((entry) => entry.expiresAt <= Date.now());
 		return new Response(createFallbackSvg(params.type, 'Diagram renderer unavailable'), {
 			status: 200,
 			headers: {

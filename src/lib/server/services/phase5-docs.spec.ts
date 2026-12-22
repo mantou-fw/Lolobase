@@ -53,7 +53,7 @@ import {
 	renderOpenApiDocumentHtml,
 	validateOpenApiTryItOutTarget
 } from './openapi.service.js';
-import { sanitizeRenderedHtml } from '../security/sanitizer.js';
+import { sanitizeRenderedHtml, extractPublicAssetIdsFromRenderedHtml } from '../security/sanitizer.js';
 import { getPageDetailByPath } from './page.service.js';
 import {
 	consumeOpenApiTryCoarseSlot,
@@ -88,7 +88,12 @@ import { GET as getRawMarkdown } from '../../../routes/w/[workspace]/[...path].m
 import { load as loadDocsPage } from '../../../routes/w/[workspace]/[...path]/+page.server.js';
 import { load as loadHomeDocsPage } from '../../../routes/w/[workspace]/+page.server.js';
 import { GET as getPublicAsset } from '../../../routes/w/[workspace]/_assets/[id]/+server.js';
-import { readPublicAssetBinary } from './public-asset.service.js';
+import {
+	clearPublicAssetReferenceCaches,
+	readPublicAssetBinary
+} from './public-asset.service.js';
+import { resetRouteRateLimitsForTests } from '../security/route-limits.js';
+import * as markdownService from './markdown.service.js';
 
 loadTestEnv();
 
@@ -455,6 +460,32 @@ describe('Phase 5 domain: manifest validation + MDX component whitelist + OpenAP
 			(rewrittenAssets.match(new RegExp(`/w/docs-ws/_assets/${assetId}`, 'g')) ?? []).length
 		).toBe(6);
 
+		const relativeAssets = sanitizeRenderedHtml(
+			[
+				`<img src="./_api/assets/${assetId}?v=1" alt="rel">`,
+				`<a href="../_api/assets/${assetId}#frag">rel link</a>`
+			].join(''),
+			{ publicDocs: true, workspaceSlug: 'docs-ws' }
+		);
+		expect(relativeAssets).toContain(`src="/w/docs-ws/_assets/${assetId}?v=1"`);
+		expect(relativeAssets).toContain(`href="/w/docs-ws/_assets/${assetId}#frag"`);
+
+		const inertAssetId = '33333333-3333-4333-8333-333333333333';
+		const extractedAssetIds = extractPublicAssetIdsFromRenderedHtml(
+			[
+				`<a href="https://example.com" title="x href=/_api/assets/${inertAssetId}">link</a>`,
+				`<img src="/safe.png" alt="src=/_api/assets/${inertAssetId}" class="href=/_api/assets/${inertAssetId}">`,
+				`<img src="/_api/assets/${assetId}" alt="ok" title="src=/_api/assets/${inertAssetId}">`,
+				`<a href="/w/docs-ws/_assets/${assetId}?v=2#frag" title="href=/_api/assets/${inertAssetId}">ok</a>`,
+				`<img src="https://evil.example/_api/assets/${inertAssetId}">`,
+				`<a href="./_api/assets/${assetId}">relative ok</a>`
+			].join(''),
+			'docs-ws',
+			'https://docs.example'
+		);
+		expect([...extractedAssetIds]).toEqual([assetId]);
+		expect(extractedAssetIds.has(inertAssetId)).toBe(false);
+
 		for (const href of [
 			'https:/_edit',
 			'http:/_tokens',
@@ -474,7 +505,9 @@ describe('Phase 5 domain: manifest validation + MDX component whitelist + OpenAP
 			expect(malformedScheme, href).not.toContain('_edit');
 			expect(malformedScheme, href).not.toContain('_tokens');
 		}
-		const nonPublicMalformed = sanitizeRenderedHtml('<a href="https:/_edit">bad</a>');
+		const nonPublicMalformed = sanitizeRenderedHtml(
+			'<a href="https:/_edit">bad</a><a href="\u0001https:/_tokens">bad2</a>'
+		);
 		expect(nonPublicMalformed).not.toContain('href=');
 
 		const bypassAttempts = sanitizeRenderedHtml(
@@ -918,6 +951,12 @@ describe('Phase 5 domain: manifest validation + MDX component whitelist + OpenAP
 		}
 		expect(isPrivateOrReservedAddress('2606:4700:4700::1111')).toBe(false);
 		expect(isPrivateOrReservedAddress('::ffff:8.8.8.8')).toBe(false);
+		expect(isPrivateOrReservedAddress('8.8.8.8.nip.io')).toBe(false);
+		expect(isPrivateOrReservedAddress('1.2.3.4.example.com')).toBe(false);
+		expect(
+			validateOpenApiTryItOutTarget('https://8.8.8.8.nip.io/', ['https://8.8.8.8.nip.io'])
+				.ok
+		).toBe(true);
 		expect(
 			validateOpenApiTryItOutTarget('http://[::ffff:127.0.0.1]/latest/meta-data', [
 				'http://[::ffff:127.0.0.1]'
@@ -1151,6 +1190,10 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 	let proseMentionAssetId = '';
 	let brandAssetId = '';
 	let brandFaviconAssetId = '';
+	let inertAttrAssetId = '';
+	let cachePageAssetId = '';
+	let cacheSnippetAssetId = '';
+	let cacheBrandAssetId = '';
 
 	beforeAll(async () => {
 		await resetTestDatabase();
@@ -1492,7 +1535,11 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 				'comment-mention.png',
 				'prose-mention.png',
 				'brand-asset.png',
-				'brand-favicon.png'
+				'brand-favicon.png',
+				'inert-attr.png',
+				'cache-page.png',
+				'cache-snippet.png',
+				'cache-brand.png'
 			].map((name) =>
 				insertAsset({
 					workspaceId: 'default',
@@ -1519,6 +1566,10 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 		proseMentionAssetId = extraAssets[6]!.id;
 		brandAssetId = extraAssets[7]!.id;
 		brandFaviconAssetId = extraAssets[8]!.id;
+		inertAttrAssetId = extraAssets[9]!.id;
+		cachePageAssetId = extraAssets[10]!.id;
+		cacheSnippetAssetId = extraAssets[11]!.id;
+		cacheBrandAssetId = extraAssets[12]!.id;
 		for (const name of [
 			'public-asset.png',
 			'unreferenced.png',
@@ -1533,7 +1584,11 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 			'comment-mention.png',
 			'prose-mention.png',
 			'brand-asset.png',
-			'brand-favicon.png'
+			'brand-favicon.png',
+			'inert-attr.png',
+			'cache-page.png',
+			'cache-snippet.png',
+			'cache-brand.png'
 		]) {
 			await writeFile(path.join(assetsTempDir, name), publicAssetBytes);
 		}
@@ -1671,6 +1726,26 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 				`<!-- /_api/assets/${commentMentionAssetId} -->`,
 				'',
 				`Prose mention /_api/assets/${proseMentionAssetId} here.`
+			].join('\n'),
+			tags: [],
+			publishState: 'published',
+			outboundTargets: [],
+			now,
+			visibility: 'public'
+		});
+		await insertPage({
+			workspaceId: 'default',
+			path: 'docs/asset-inert-attributes',
+			title: 'Inert Asset Attributes Page',
+			description: 'Asset-looking text inside inert attributes must not authorize',
+			icon: '',
+			content: [
+				'# Inert attributes',
+				'',
+				`<a href="https://example.com" title="href=/_api/assets/${inertAttrAssetId}">link</a>`,
+				`<img src="/safe.png" alt="src=/_api/assets/${inertAttrAssetId}" class="src=/_api/assets/${inertAttrAssetId}">`,
+				`[markdown link](https://example.com "src=/_api/assets/${inertAttrAssetId}")`,
+				`[markdown title](https://example.com "href=/_api/assets/${inertAttrAssetId}")`
 			].join('\n'),
 			tags: [],
 			publishState: 'published',
@@ -1967,7 +2042,12 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 			`src="/w/default/_assets/${queryAssetId}?v=2#frag"`
 		);
 
-		for (const hiddenId of [codeMentionAssetId, commentMentionAssetId, proseMentionAssetId]) {
+		for (const hiddenId of [
+			codeMentionAssetId,
+			commentMentionAssetId,
+			proseMentionAssetId,
+			inertAttrAssetId
+		]) {
 			expect(await readPublicAssetBinary('default', hiddenId), hiddenId).toBeNull();
 		}
 
@@ -1995,6 +2075,177 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 				'default',
 				importedManifest as unknown as Record<string, unknown>
 			);
+		}
+	});
+
+	it('caches rendered public asset references and invalidates on page/snippet/manifest changes', async () => {
+		clearPublicAssetReferenceCaches();
+		const originalSnippet = `![Snippet asset](/_api/assets/${snippetAssetId})`;
+		const mentionsResult = await getPool().query<{ content: string }>(
+			`SELECT content FROM pages WHERE workspace_id = (SELECT id FROM workspaces WHERE slug = 'default') AND slug = 'docs/asset-mentions'`
+		);
+		const originalMentions = mentionsResult.rows[0]!.content;
+		const renderSpy = vi.spyOn(markdownService, 'renderPublicMarkdownDocument');
+		try {
+			expect(await readPublicAssetBinary('default', cachePageAssetId)).toBeNull();
+			const initialCalls = renderSpy.mock.calls.length;
+			expect(initialCalls).toBeGreaterThan(0);
+			expect(await readPublicAssetBinary('default', publicAssetId)).not.toBeNull();
+			expect(await readPublicAssetBinary('default', cachePageAssetId)).toBeNull();
+			expect(renderSpy.mock.calls.length).toBe(initialCalls);
+
+			await getPool().query(
+				`UPDATE pages SET content = $1 WHERE workspace_id = (SELECT id FROM workspaces WHERE slug = 'default') AND slug = 'docs/asset-mentions'`,
+				[`![Cache page](/_api/assets/${cachePageAssetId})`]
+			);
+			expect(await readPublicAssetBinary('default', cachePageAssetId)).not.toBeNull();
+			expect(renderSpy.mock.calls.length).toBe(initialCalls + 1);
+
+			await saveWorkspaceDocsSnippet(
+				{
+					name: 'asset-snippet',
+					title: 'Asset snippet',
+					content: `![Snippet cache](/_api/assets/${cacheSnippetAssetId})`
+				},
+				'default'
+			);
+			expect(await readPublicAssetBinary('default', cacheSnippetAssetId)).not.toBeNull();
+			await saveWorkspaceDocsSnippet(
+				{ name: 'asset-snippet', title: 'Asset snippet', content: originalSnippet },
+				'default'
+			);
+			expect(await readPublicAssetBinary('default', cacheSnippetAssetId)).toBeNull();
+
+			const brandedManifest = {
+				...importedManifest,
+				branding: {
+					...(importedManifest.branding ?? {}),
+					name: 'Acme Docs',
+					logo: `/_api/assets/${cacheBrandAssetId}`
+				}
+			};
+			await updateWorkspaceDocsManifest(
+				'default',
+				brandedManifest as unknown as Record<string, unknown>
+			);
+			expect(await readPublicAssetBinary('default', cacheBrandAssetId)).not.toBeNull();
+			await updateWorkspaceDocsManifest(
+				'default',
+				importedManifest as unknown as Record<string, unknown>
+			);
+			expect(await readPublicAssetBinary('default', cacheBrandAssetId)).toBeNull();
+		} finally {
+			renderSpy.mockRestore();
+			await getPool().query(
+				`UPDATE pages SET content = $1 WHERE workspace_id = (SELECT id FROM workspaces WHERE slug = 'default') AND slug = 'docs/asset-mentions'`,
+				[originalMentions]
+			);
+			await saveWorkspaceDocsSnippet(
+				{ name: 'asset-snippet', title: 'Asset snippet', content: originalSnippet },
+				'default'
+			);
+			await updateWorkspaceDocsManifest(
+				'default',
+				importedManifest as unknown as Record<string, unknown>
+			);
+			clearPublicAssetReferenceCaches();
+		}
+	});
+
+	it('fails closed on render errors, rate limits asset route, and rewrites absolute same-origin branding', async () => {
+		clearPublicAssetReferenceCaches();
+		const renderFailure = vi
+			.spyOn(markdownService, 'renderPublicMarkdownDocument')
+			.mockImplementation(() => {
+				throw new Error('render failure');
+			});
+		const handler = getPublicAsset as unknown as (event: {
+			params: { workspace: string; id: string };
+			url?: URL;
+			getClientAddress?: () => string;
+		}) => Promise<Response>;
+		try {
+			expect(await readPublicAssetBinary('default', publicAssetId)).toBeNull();
+			const failedRoute = await handler({
+				params: { workspace: 'default', id: publicAssetId },
+				url: new URL('https://docs.example/w/default/docs/assets'),
+				getClientAddress: () => '198.51.100.8'
+			});
+			expect(failedRoute.status).toBe(404);
+		} finally {
+			renderFailure.mockRestore();
+			clearPublicAssetReferenceCaches();
+		}
+
+		resetRouteRateLimitsForTests();
+		try {
+			const params = { workspace: 'default', id: publicAssetId };
+			for (let index = 0; index < 60; index += 1) {
+				const response = await handler({
+					params,
+					url: new URL('https://docs.example/w/default/docs/assets'),
+					getClientAddress: () => '198.51.100.99'
+				});
+				expect(response.status).toBe(200);
+				await response.arrayBuffer();
+			}
+			const limited = await handler({
+				params,
+				url: new URL('https://docs.example/w/default/docs/assets'),
+				getClientAddress: () => '198.51.100.99'
+			});
+			expect(limited.status).toBe(429);
+			expect(limited.headers.get('content-type')).toContain('text/plain');
+			expect(limited.headers.get('content-disposition')).toBeNull();
+			expect(limited.headers.get('cache-control')).toBe('no-store');
+			expect(Number(limited.headers.get('retry-after'))).toBeGreaterThan(0);
+		} finally {
+			resetRouteRateLimitsForTests();
+		}
+
+		const previousSiteUrl = process.env.PUBLIC_SITE_URL;
+		const previousOrigin = process.env.ORIGIN;
+		delete process.env.PUBLIC_SITE_URL;
+		delete process.env.ORIGIN;
+		try {
+			const absoluteBranded = {
+				...importedManifest,
+				branding: {
+					...(importedManifest.branding ?? {}),
+					name: 'Acme Docs',
+					logo: `https://docs.example/_api/assets/${brandAssetId}`,
+					favicon: `https://docs.example/_api/assets/${brandFaviconAssetId}`
+				}
+			};
+			await updateWorkspaceDocsManifest(
+				'default',
+				absoluteBranded as unknown as Record<string, unknown>
+			);
+			const shell = await getPublicDocsShell('default', 'https://docs.example');
+			expect(shell?.branding.logo).toBe(`/w/default/_assets/${brandAssetId}`);
+			expect(shell?.branding.favicon).toBe(`/w/default/_assets/${brandFaviconAssetId}`);
+			expect(
+				await readPublicAssetBinary('default', brandAssetId, {
+					requestOrigin: 'https://docs.example'
+				})
+			).not.toBeNull();
+			const loaded = await loadPublicDocsPage('default', 'docs/public-guide', {
+				origin: 'https://docs.example'
+			});
+			expect(loaded?.page?.shell.branding.logo).toBe(`/w/default/_assets/${brandAssetId}`);
+			expect(loaded?.page?.shell.branding.favicon).toBe(
+				`/w/default/_assets/${brandFaviconAssetId}`
+			);
+		} finally {
+			if (previousSiteUrl === undefined) delete process.env.PUBLIC_SITE_URL;
+			else process.env.PUBLIC_SITE_URL = previousSiteUrl;
+			if (previousOrigin === undefined) delete process.env.ORIGIN;
+			else process.env.ORIGIN = previousOrigin;
+			await updateWorkspaceDocsManifest(
+				'default',
+				importedManifest as unknown as Record<string, unknown>
+			);
+			clearPublicAssetReferenceCaches();
 		}
 	});
 

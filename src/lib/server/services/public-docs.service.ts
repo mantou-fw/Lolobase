@@ -320,7 +320,8 @@ export async function getPublicDocsHomePath(workspaceSlug: string): Promise<stri
 }
 
 export async function getPublicDocsShell(
-	workspaceSlug: string
+	workspaceSlug: string,
+	requestOrigin?: string
 ): Promise<PublicDocsShell | null> {
 	const context = await loadPublicManifestContext(workspaceSlug);
 	if (!context) return null;
@@ -360,7 +361,9 @@ export async function getPublicDocsShell(
 	const rawBranding = resolveManifestBranding(manifest, workspace.name || workspace.slug);
 	const rewriteBrandingAsset = (raw: string): string => {
 		if (!raw) return raw;
-		const reference = parsePublicAssetReference(raw, { siteOrigin: getPublicSiteOrigin() });
+		const reference = parsePublicAssetReference(raw, {
+			siteOrigin: getPublicSiteOrigin(requestOrigin)
+		});
 		if (!reference) return raw;
 		return buildPublicAssetPath(workspace.slug, reference.assetId, reference.suffix);
 	};
@@ -483,10 +486,10 @@ export async function loadPublicDocsPage(
 		if (!safeFinalTarget) return null;
 		return { redirectTo: buildPublicDocsPagePath(workspace.slug, safeFinalTarget) };
 	}
-	const shell = await getPublicDocsShell(workspace.slug);
+	const siteOrigin = getPublicSiteOrigin(options.origin);
+	const shell = await getPublicDocsShell(workspace.slug, options.origin);
 	if (!shell) return null;
 	const snippets = await getWorkspaceDocsSnippetMap(workspace.slug);
-	const siteOrigin = getPublicSiteOrigin(options.origin);
 	const rendered = renderPublicMarkdownDocument(page.content, workspace.slug, snippets, siteOrigin);
 	const openapi = resolveOpenApiHtmlForPage(page, manifest);
 	const branding = shell.branding;

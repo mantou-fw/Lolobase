@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fetchKrokiSvg, sanitizeKrokiSvg } from './diagram.service.js';
 import { GET as getKrokiSvg } from '../../../routes/_api/diagrams/kroki/[type]/[payload]/+server.js';
+import { resetRouteRateLimitsForTests } from '../security/route-limits.js';
 
 describe('Kroki server-side SVG sanitizer and route', () => {
 	it('removes dangerous SVG elements, attributes, SMIL and CSS payloads', () => {
@@ -96,8 +97,8 @@ describe('Kroki server-side SVG sanitizer and route', () => {
 				<linearGradient id="lg" gradientUnits="userSpaceOnUse" gradientTransform="rotate(45)" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fff" /></linearGradient>
 				<radialGradient id="rg" gradientUnits="objectBoundingBox" spreadMethod="pad"><stop offset="1" stop-color="#000" /></radialGradient>
 				<clipPath id="cp" clipPathUnits="userSpaceOnUse"><rect x="0" y="0" width="50" height="50" /></clipPath>
-				<marker id="mk" markerUnits="userSpaceOnUse" markerWidth="6" markerHeight="6" refX="3" refY="3" orient="auto"><path d="M0 0 L6 3 L0 6 z" /></marker>
-				<filter id="fl" filterUnits="userSpaceOnUse"><feDropShadow dx="1" dy="2" stdDeviation="2" flood-color="#000000" /></filter>
+				<marker id="mk" markerUnits="userSpaceOnUse" markerWidth="6" markerHeight="6" refX="3" refY="3" orient="auto" data-edge="a->b"><path d="M0 0 L6 3 L0 6 z" /></marker>
+				<filter id="fl" filterUnits="userSpaceOnUse"><feDropShadow dx="1" dy="2" stdDeviation="2" flood-color="#000000" lighting-color="#abcdef" azimuth="45" elevation="30" /></filter>
 				<pattern id="pt" patternUnits="userSpaceOnUse" patternTransform="rotate(10)" width="4" height="4" />
 			</defs>
 			<style>
@@ -134,6 +135,10 @@ describe('Kroki server-side SVG sanitizer and route', () => {
 			'filterUnits="userSpaceOnUse"',
 			'stdDeviation="2"',
 			'flood-color="#000000"',
+			'lighting-color="#abcdef"',
+			'azimuth="45"',
+			'elevation="30"',
+			'data-edge="a-&gt;b"',
 			'fill="url(#lg)"',
 			'filter="url(#fl)"',
 			'clip-path="url(#cp)"'
@@ -274,6 +279,124 @@ describe('Kroki server-side SVG sanitizer and route', () => {
 			expect(limited.headers.get('retry-after')).toBe('60');
 		} finally {
 			fetchSpy.mockRestore();
+			resetRouteRateLimitsForTests();
+		}
+	});
+
+	it('caches by normalized Kroki type and reprocesses expired cache entries', async () => {
+		resetRouteRateLimitsForTests();
+		const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+			new Response('<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1" /></svg>', {
+				status: 200,
+				headers: { 'content-type': 'image/svg+xml' }
+			})
+		);
+		const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(5_000_000);
+		try {
+			const handler = getKrokiSvg as unknown as (event: {
+				params: { type: string; payload: string };
+				getClientAddress: () => string;
+			}) => Promise<Response>;
+			const viaAlias = await handler({
+				params: { type: 'dot', payload: 'alias123' },
+				getClientAddress: () => '203.0.113.20'
+			});
+			expect(viaAlias.status).toBe(200);
+			const firstBody = await viaAlias.text();
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+			const viaCanonical = await handler({
+				params: { type: 'graphviz', payload: 'alias123' },
+				getClientAddress: () => '203.0.113.21'
+			});
+			expect(viaCanonical.status).toBe(200);
+			expect(await viaCanonical.text()).toBe(firstBody);
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+			nowSpy.mockReturnValue(5_000_000 + 5 * 60_000 + 1);
+			const afterExpiry = await handler({
+				params: { type: 'graphviz', payload: 'alias123' },
+				getClientAddress: () => '203.0.113.22'
+			});
+			expect(afterExpiry.status).toBe(200);
+			expect(fetchSpy).toHaveBeenCalledTimes(2);
+		} finally {
+			nowSpy.mockRestore();
+			fetchSpy.mockRestore();
+			resetRouteRateLimitsForTests();
+		}
+	});
+
+	it('sets Retry-After to the remaining window seconds', async () => {
+		resetRouteRateLimitsForTests();
+		const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+			new Response('<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1" /></svg>', {
+				status: 200,
+				headers: { 'content-type': 'image/svg+xml' }
+			})
+		);
+		const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(10_000_000);
+		try {
+			const handler = getKrokiSvg as unknown as (event: {
+				params: { type: string; payload: string };
+				getClientAddress: () => string;
+			}) => Promise<Response>;
+			for (let index = 0; index < 60; index += 1) {
+				const response = await handler({
+					params: { type: 'graphviz', payload: 'retry123' },
+					getClientAddress: () => '203.0.113.30'
+				});
+				expect(response.status).toBe(200);
+			}
+			nowSpy.mockReturnValue(10_000_000 + 30_000);
+			const limited = await handler({
+				params: { type: 'graphviz', payload: 'retry123' },
+				getClientAddress: () => '203.0.113.30'
+			});
+			expect(limited.status).toBe(429);
+			expect(limited.headers.get('retry-after')).toBe('30');
+		} finally {
+			nowSpy.mockRestore();
+			fetchSpy.mockRestore();
+			resetRouteRateLimitsForTests();
+		}
+	});
+
+	it('keeps active client rate-limit buckets when many distinct clients arrive', async () => {
+		resetRouteRateLimitsForTests();
+		const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+			new Response('<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1" /></svg>', {
+				status: 200,
+				headers: { 'content-type': 'image/svg+xml' }
+			})
+		);
+		try {
+			const handler = getKrokiSvg as unknown as (event: {
+				params: { type: string; payload: string };
+				getClientAddress: () => string;
+			}) => Promise<Response>;
+			for (let index = 0; index < 60; index += 1) {
+				const response = await handler({
+					params: { type: 'graphviz', payload: 'lru123' },
+					getClientAddress: () => '10.0.0.1'
+				});
+				expect(response.status).toBe(200);
+			}
+			for (let index = 0; index < 600; index += 1) {
+				await handler({
+					params: { type: 'graphviz', payload: 'lru123' },
+					getClientAddress: () =>
+						`10.1.${Math.floor(index / 250)}.${(index % 250) + 1}`
+				});
+			}
+			const active = await handler({
+				params: { type: 'graphviz', payload: 'lru123' },
+				getClientAddress: () => '10.0.0.1'
+			});
+			expect(active.status).toBe(429);
+			expect(active.headers.get('content-disposition')).toBeNull();
+		} finally {
+			fetchSpy.mockRestore();
+			resetRouteRateLimitsForTests();
 		}
 	});
 });

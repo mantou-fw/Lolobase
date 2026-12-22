@@ -62,20 +62,26 @@ describe('client-path safety', () => {
 			path.resolve('src/lib/components'),
 			path.resolve('src/lib/remote')
 		];
-		const violations: string[] = [];
+		const files: string[] = [];
 		for (const root of roots) {
 			if (!existsSync(root)) continue;
-			for (const file of await collectFiles(root, ['.ts', '.svelte'])) {
-				if (/\.(?:spec|test)\.ts$/.test(file)) continue;
-				const source = await readFile(file, 'utf8');
-				if (
-					/\bBuffer\./.test(source) ||
-					/\bprocess\./.test(source) ||
-					/(?:from|import\()\s*['"]node:/.test(source) ||
-					/\brequire\s*\(/.test(source)
-				) {
-					violations.push(path.relative(process.cwd(), file));
-				}
+			files.push(...(await collectFiles(root, ['.ts', '.svelte'])));
+		}
+		for (const singleFile of ['src/lib/index.ts', 'src/lib/utils.ts']) {
+			const resolved = path.resolve(singleFile);
+			if (existsSync(resolved)) files.push(resolved);
+		}
+		const violations: string[] = [];
+		for (const file of files) {
+			if (/\.(?:spec|test)\.ts$/.test(file)) continue;
+			const source = await readFile(file, 'utf8');
+			if (
+				/\bBuffer\./.test(source) ||
+				/\bprocess\./.test(source) ||
+				/(?:from\s+|import\s*\(?\s*)['"]node:/.test(source) ||
+				/\brequire\s*\(/.test(source)
+			) {
+				violations.push(path.relative(process.cwd(), file));
 			}
 		}
 		expect(violations).toEqual([]);
@@ -86,9 +92,11 @@ describe('client-path safety', () => {
 
 	it('does not ship bare Buffer.byteLength in built client chunks when build exists', async () => {
 		const clientDir = path.resolve('.svelte-kit/output/client');
-		const offending = await scanClientChunks(clientDir);
-		expect(existsSync(clientDir) || offending.length === 0).toBe(true);
-		expect(offending).toEqual([]);
+		if (!existsSync(clientDir)) {
+			expect(existsSync(clientDir)).toBe(false);
+			return;
+		}
+		expect(await scanClientChunks(clientDir)).toEqual([]);
 	});
 
 	it('handles a clean checkout without a built client directory', async () => {

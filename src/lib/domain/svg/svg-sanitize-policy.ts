@@ -153,6 +153,9 @@ export const SAFE_SVG_ATTRIBUTES = new Set([
 	'stop-color',
 	'stop-opacity',
 	'offset',
+	'lighting-color',
+	'azimuth',
+	'elevation',
 	'gradientunits',
 	'gradienttransform',
 	'patternunits',
@@ -263,7 +266,7 @@ export const SAFE_SVG_CAMEL_ATTRIBUTES = [
 ];
 
 const SAFE_ID_RE = /^[A-Za-z0-9_:-]{1,128}$/;
-const SAFE_DATA_VALUE_RE = /^[A-Za-z0-9 _.:/+=,@#%-]{0,1024}$/;
+const SAFE_DATA_VALUE_RE = /^[A-Za-z0-9 _.:/+=,@#%>-]{0,1024}$/;
 const CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const SAFE_ID_URL_RE = /^url\(\s*#[A-Za-z0-9_:-]+\s*\)$/i;
 const SAFE_PAINT_RE =
@@ -372,7 +375,11 @@ const SAFE_CSS_PROPERTIES = new Set([
 	'vector-effect',
 	'paint-order',
 	'max-width',
-	'max-height'
+	'max-height',
+	'transform',
+	'transform-origin',
+	'rx',
+	'ry'
 ]);
 
 function splitImportant(rawValue: string): { value: string; important: boolean } | null {
@@ -447,6 +454,57 @@ function isSafeFontFamily(value: string): boolean {
 	);
 }
 
+const SAFE_TRANSFORM_FUNCTIONS = new Set([
+	'translate',
+	'translatex',
+	'translatey',
+	'translatez',
+	'translate3d',
+	'scale',
+	'scalex',
+	'scaley',
+	'scalez',
+	'scale3d',
+	'rotate',
+	'rotatex',
+	'rotatey',
+	'rotatez',
+	'rotate3d',
+	'skew',
+	'skewx',
+	'skewy',
+	'matrix',
+	'matrix3d'
+]);
+const SAFE_TRANSFORM_ARG_RE =
+	/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:px|em|rem|%|deg|rad|grad|turn)?$/i;
+
+function isSafeCssTransform(value: string): boolean {
+	let rest = value.trim();
+	let count = 0;
+	while (rest) {
+		const match = /^([a-z][a-z0-9]*)\(\s*([^()]*)\s*\)\s*/i.exec(rest);
+		if (!match) return false;
+		const fn = match[1]!.toLowerCase();
+		if (!SAFE_TRANSFORM_FUNCTIONS.has(fn)) return false;
+		const args = (match[2] ?? '').split(/[\s,]+/).filter(Boolean);
+		if (args.length === 0 || args.length > 16) return false;
+		if (!args.every((arg) => SAFE_TRANSFORM_ARG_RE.test(arg))) return false;
+		rest = rest.slice(match[0].length);
+		count += 1;
+		if (count > 16) return false;
+	}
+	return count > 0;
+}
+
+function isSafeTransformOrigin(value: string): boolean {
+	const parts = value.split(/[\s,]+/).filter(Boolean);
+	if (parts.length === 0 || parts.length > 3) return false;
+	return parts.every(
+		(part) => /^(?:center|top|bottom|left|right)$/i.test(part) || isSafeCssLength(part)
+	);
+}
+
 function isSafeCssValue(property: string, rawValue: string): boolean {
 	const value = rejectUnsafeCssValue(rawValue);
 	if (value === null) return false;
@@ -510,6 +568,11 @@ function isSafeCssValue(property: string, rawValue: string): boolean {
 	if (property === 'vector-effect') return /^(?:none|non-scaling-stroke)$/i.test(value);
 	if (property === 'paint-order') {
 		return /^(?:normal|fill|stroke|markers)(?:\s+(?:fill|stroke|markers))*$/i.test(value);
+	}
+	if (property === 'transform') return isSafeCssTransform(value);
+	if (property === 'transform-origin') return isSafeTransformOrigin(value);
+	if (property === 'rx' || property === 'ry') {
+		return /^auto$/i.test(value) || isSafeCssLength(value);
 	}
 	return false;
 }
@@ -686,7 +749,7 @@ function readCompoundSelector(
 		typeName = '*';
 		index += 1;
 	} else if (input[index] && isIdentStart(input[index]!)) {
-		const type = readIdentifier(input, index, true);
+		const type = readIdentifier(input, index, false);
 		if (!type) return null;
 		typeName = type.value;
 		index = type.end;
