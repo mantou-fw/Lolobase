@@ -60,7 +60,7 @@ describe('security guards', () => {
 			path.resolve('src/lib/domain'),
 			path.resolve('src/routes')
 		];
-		const forbiddenPattern = /(#lib\/server|\$lib\/server|\$app\/env\/private|@surrealdb\/node)/;
+		const forbiddenPattern = /(#lib\/server|\$lib\/server|\$app\/env\/private)/;
 		const violations: string[] = [];
 
 		for (const dir of clientDirs) {

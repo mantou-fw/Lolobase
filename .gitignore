@@ -26,11 +26,9 @@ Thumbs.db
 id_rsa
 id_rsa.pub
 
-# Local SurrealDB database and uploaded assets (always keep repo brand-new)
+# Local uploaded assets and local test data (always keep repo brand-new)
 /data
 data/
-*.surrealkv
-*.surrealkv/
 *.db
 *.sqlite
 *.sqlite3

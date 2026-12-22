@@ -1,13 +1,13 @@
 export const MCP_AGENT_GUIDE_URI = 'wiki://_guide/agent-instructions';
 
 export const MCP_SERVER_INSTRUCTIONS = [
-	'You are connected to a local Wiki KB (SvelteKit + embedded SurrealDB) via Streamable HTTP MCP.',
+	'You are connected to a local Wiki KB (SvelteKit + PostgreSQL) via Streamable HTTP MCP.',
 	'Always inspect existing pages first (`list_pages`, `search_pages`, `get_knowledge_graph`) before creating or updating content to avoid duplicate paths and to link related articles.',
 	'Page paths MUST be lowercase slash-separated slugs without a leading slash (e.g. "architecture/auth-flow", "guides/deployment").',
 	'Connect related pages in the Obsidian-style Knowledge Graph using `[[path/to/page]]` or `[[path/to/page|Display Title]]` wikilinks.',
 	'Supported rich Markdown blocks: Mermaid (```mermaid), KaTeX math ($...$ / $$...$$), PlantUML (```plantuml), Kroki diagrams (```graphviz, ```d2, ```erd, ```kroki:<type>), Excalidraw embeds (```excalidraw), Kanban embeds (```kanban), and Note embeds (```note).',
 	'Workspace also supports lightweight Notes (`list_notes`, `create_note`, `update_note`) and multi-board Kanban task tracking (`list_kanban_boards`, `get_kanban_board`, `create_kanban_task`, `move_kanban_task`).',
-	'When modifying sensitive or review-gated pages (or if your token lacks `pages:write`), use `submit_edit_proposal` so a human reviewer can approve your diff in /_approvals.',
+	'When modifying sensitive or review-gated pages (or if your token lacks `pages:write`), use `submit_edit_proposal` so a human reviewer can approve your diff in /_reviews.',
 	'Call `get_agent_guide` or read resource `wiki://_guide/agent-instructions` for the complete authoring playbook.'
 ].join('\n');
 
@@ -117,7 +117,7 @@ export const MCP_PROMPTS: McpPromptDefinition[] = [
 						'Follow this workflow:',
 						`1. Call \`get_page\` with path "${args.path || 'home'}" and \`get_page_comments\` to see existing context and open review notes.`,
 						'2. Preserve existing valid `[[wikilinks]]`, tags, and diagrams unless the goal specifically changes them.',
-						'3. Submit the revision via `submit_edit_proposal` with a concise `changeSummary` so reviewers can approve the diff in /_approvals.'
+						'3. Submit the revision via `submit_edit_proposal` with a concise `changeSummary` so reviewers can approve the diff in /_reviews.'
 					].join('\n')
 				}
 			}
@@ -142,26 +142,26 @@ Endpoint: \`${endpointUrl}\` (Streamable HTTP JSON-RPC 2.0, Bearer token auth).
 3. **Check Graph & Tags**: Call \`get_knowledge_graph\` and \`list_tags\` to reuse canonical tags and link related articles.
 4. **Respect Review Policy**:
    - Use \`create_page\` / \`update_page\` for direct edits when your token holds \`mcp:write\` + \`pages:write\`.
-   - Use \`submit_edit_proposal\` (requires \`mcp:write\` + \`approvals:submit\`) when proposing changes for human review in \`/_approvals\`.
+   - Use \`submit_edit_proposal\` (requires \`mcp:write\` + \`approvals:submit\`) when proposing changes for human review in \`/_reviews\`.
    - Use \`add_comment\` (supports optional \`selectedText\` for inline annotations) to leave feedback without modifying page content.
 
 ## 2. Path & Structure Conventions
 
 - Paths MUST be lowercase, slash-separated slugs with **no leading slash** and **no file extension**:
-  - Good: \`architecture/surrealdb\`, \`guides/proxmox-deploy\`, \`runbooks/incident-response\`
+  - Good: \`architecture/postgresql\`, \`guides/proxmox-deploy\`, \`runbooks/incident-response\`
   - Bad: \`/Guides/Deploy.md\`, \`my page\`
 - Always include:
   - Concise \`title\`
   - Short 1-sentence \`description\` (shown in search & listings)
-  - 2–5 lowercase \`tags\` (e.g. \`["architecture", "surrealdb", "mcp"]\`)
+  - 2–5 lowercase \`tags\` (e.g. \`["architecture", "postgresql", "mcp"]\`)
   - Clear H2/H3 Markdown headings (automatically powers the right-hand Table of Contents)
 
 ## 3. Connecting the Knowledge Graph (\`[[wikilinks]]\`)
 
-The Wiki KB automatically indexes \`[[...]]\` links into SurrealDB \`links_to\` graph edges for \`/_graph\`:
+The Wiki KB automatically indexes \`[[...]]\` links into PostgreSQL \`page_links\` rows for \`/_graph\`:
 
-- Link by exact path: \`[[architecture/surrealdb]]\`
-- Link with custom label: \`[[architecture/surrealdb|SurrealDB Storage Architecture]]\`
+- Link by exact path: \`[[architecture/postgresql]]\`
+- Link with custom label: \`[[architecture/postgresql|PostgreSQL Storage Architecture]]\`
 - Whenever creating a new page, link at least 1–2 related existing pages (e.g. inline or in a \`## Related Pages\` section) so it does not become an orphan node.
 
 ## 4. Rich Diagrams, Math & Canvas Syntax

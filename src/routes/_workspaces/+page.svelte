@@ -24,7 +24,7 @@
 				Workspaces
 			</h1>
 			<p class="text-sm text-muted-foreground">
-				Organize completely separate local knowledge bases inside one embedded SurrealDB database
+				Organize completely separate local knowledge bases inside one PostgreSQL database
 			</p>
 		</div>
 

@@ -7,9 +7,6 @@ export default defineConfig({
 	server: {
 		host: '127.0.0.1'
 	},
-	ssr: {
-		external: ['@surrealdb/node', '@surrealdb/node-native']
-	},
 	plugins: [
 		tailwindcss(),
 		sveltekit({

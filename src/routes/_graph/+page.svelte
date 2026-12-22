@@ -17,7 +17,7 @@
 	<div class="space-y-1">
 		<h1 class="text-2xl font-bold tracking-tight">Knowledge Graph</h1>
 		<p class="text-sm text-muted-foreground">
-			Powered by SurrealDB native <code class="font-mono text-xs">links_to</code> graph relations — click any node to open its page
+			Powered by PostgreSQL <code class="font-mono text-xs">page_links</code> relations — click any node to open its page
 		</p>
 	</div>
 

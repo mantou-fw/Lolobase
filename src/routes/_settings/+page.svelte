@@ -23,7 +23,7 @@
 	<div class="space-y-1">
 		<h1 class="text-2xl font-bold tracking-tight">General &amp; Backups</h1>
 		<p class="text-sm text-muted-foreground">
-			Configure your local SvelteKit + SurrealDB knowledge base and export portable backups
+			Configure your local SvelteKit + PostgreSQL knowledge base and export portable backups
 		</p>
 	</div>
 
@@ -103,7 +103,7 @@
 				<Card.Header>
 					<Card.Title class="flex items-center gap-2 text-base">
 						<Database class="size-4 text-muted-foreground" />
-						Local SurrealDB Backup
+						Local PostgreSQL Backup
 					</Card.Title>
 					<Card.Description>
 						Export all pages, version history, and settings as a portable JSON archive

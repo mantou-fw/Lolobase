@@ -59,7 +59,7 @@
 			insertion: {
 				prefix: '\n```mermaid\nflowchart LR\n  ',
 				suffix: '\n```\n',
-				placeholder: 'A[Client] --> B[SvelteKit] --> C[(SurrealDB)]'
+				placeholder: 'A[Client] --> B[SvelteKit] --> C[(PostgreSQL)]'
 			}
 		},
 		{

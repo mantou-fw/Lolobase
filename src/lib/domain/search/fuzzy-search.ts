@@ -338,7 +338,7 @@ export function scoreHybridSearchDocument(
 	const matchedCount = exactHits + fuzzyHits;
 	const coverageRatio = matchedCount / tokens.length;
 
-	// Combine SurrealDB native BM25 score cleanly
+	// Combine PostgreSQL full-text BM25 score cleanly
 	const normalizedBm25 = bm25Score > 0 ? Math.min(bm25Score * 12, 35) : 0;
 
 	if (matchedCount === 0 && subsequenceScore < 6 && normalizedBm25 <= 0) {

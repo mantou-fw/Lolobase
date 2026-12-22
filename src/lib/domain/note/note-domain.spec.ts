@@ -13,7 +13,7 @@ describe('note domain checklists and schemas', () => {
 		const markdown = [
 			'# Sprint Scratchpad',
 			'- [ ] Draft API contract',
-			'- [x] Set up SurrealDB schema',
+			'- [x] Set up PostgreSQL schema',
 			'```md',
 			'- [ ] Ignore this code sample',
 			'```',

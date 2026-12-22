@@ -33,7 +33,7 @@
 	<Card.Header>
 		<Card.Title class="text-base">General Workspace Settings</Card.Title>
 		<Card.Description>
-			Persisted in your embedded SurrealDB instance using SvelteKit remote forms
+			Persisted in PostgreSQL using Drizzle ORM and SvelteKit remote forms
 		</Card.Description>
 	</Card.Header>
 	<Card.Content>

@@ -97,11 +97,61 @@ variable "ct_mac_address" {
 variable "ct_tags" {
   type        = list(string)
   description = "Proxmox tags for the LXC container"
-  default     = ["surrealdb", "sveltekit", "wiki"]
+  default     = ["postgresql", "sveltekit", "lolobase"]
 }
 
 variable "ct_ssh_public_keys" {
   type        = list(string)
   description = "Optional SSH public keys injected on fresh container creation"
   default     = []
+}
+
+variable "ct_ssh_user" {
+  type        = string
+  description = "SSH user used by the PostgreSQL provisioning provisioner"
+  default     = "root"
+}
+
+variable "ct_ssh_private_key_path" {
+  type        = string
+  description = "Optional SSH private key path for remote-exec provisioning (empty uses the local SSH agent)"
+  default     = ""
+}
+
+variable "provision_postgres" {
+  type        = bool
+  description = "Run the PostgreSQL + pgvector provisioning script against the container"
+  default     = true
+}
+
+variable "postgres_db_name" {
+  type        = string
+  description = "PostgreSQL database name created for Lolobase"
+  default     = "lolobase"
+}
+
+variable "postgres_db_user" {
+  type        = string
+  description = "PostgreSQL role name created for Lolobase"
+  default     = "lolobase"
+}
+
+variable "postgres_db_password" {
+  type        = string
+  description = "PostgreSQL role password (sensitive; supply via gitignored terraform.tfvars or TF_VAR_ env; URL-safe characters only)"
+  sensitive   = true
+  default     = ""
+  validation {
+    condition = (
+      !var.provision_postgres ||
+      (length(var.postgres_db_password) >= 12 && can(regex("^[A-Za-z0-9._~-]+$", var.postgres_db_password)))
+    )
+    error_message = "When provision_postgres is true, postgres_db_password must be at least 12 URL-safe characters (A-Z a-z 0-9 . _ ~ -)."
+  }
+}
+
+variable "postgres_backup_retention_days" {
+  type        = number
+  description = "Number of days to keep compressed nightly pg_dump backups"
+  default     = 14
 }

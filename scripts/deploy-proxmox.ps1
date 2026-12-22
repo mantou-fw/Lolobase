@@ -58,6 +58,14 @@ try {
 		Write-Host "`n==> Skipping local CI checks (-SkipChecks)" -ForegroundColor Yellow
 	}
 
+	Invoke-Step 'Validate PostgreSQL + pgvector provisioning scripts' {
+		$pgScript = Join-Path $RepoRoot 'scripts\provision-postgres.sh'
+		$installScript = Join-Path $RepoRoot 'scripts\remote-install.sh'
+		if (-not (Test-Path $pgScript)) { throw "Missing PostgreSQL provisioning script: $pgScript" }
+		if (-not (Test-Path $installScript)) { throw "Missing remote install script: $installScript" }
+		Write-Host '  scripts/provision-postgres.sh and scripts/remote-install.sh present'
+	}
+
 	if ($ApplyInfra) {
 		if (-not (Get-Command terraform -ErrorAction SilentlyContinue)) {
 			throw 'Terraform CLI not found. Install it with: winget install Hashicorp.Terraform'
@@ -87,7 +95,9 @@ try {
 		}
 	}
 
-	Write-Host "`n==> Atomic stage, swap, and restart wiki-kb in CT $CtId" -ForegroundColor Cyan
+	Write-Host "`n==> Atomic stage, PostgreSQL + pgvector provisioning, swap, and restart wiki-kb in CT $CtId" -ForegroundColor Cyan
+	# remote-install.sh runs scripts/provision-postgres.sh (installs PostgreSQL + pgvector, creates DB/role/extensions,
+	# writes DATABASE_URL/PG_* into /etc/wiki-kb/env, and installs the compressed pg_dump cron).
 	$remoteCmd = "pct push $CtId /tmp/wiki-kb-deploy.tar.gz /tmp/wiki-kb-deploy.tar.gz && rm -f /tmp/wiki-kb-deploy.tar.gz && pct exec $CtId -- bash -c 'rm -rf /opt/wiki-kb-staging && mkdir -p /opt/wiki-kb-staging && tar -xzf /tmp/wiki-kb-deploy.tar.gz -C /opt/wiki-kb-staging && rm -f /tmp/wiki-kb-deploy.tar.gz && sed -i s/\x0d$// /opt/wiki-kb-staging/scripts/remote-install.sh && bash /opt/wiki-kb-staging/scripts/remote-install.sh'"
 	$remoteOutput = ssh -o BatchMode=yes $ProxmoxHost $remoteCmd
 	$remoteExit = $LASTEXITCODE
@@ -95,6 +105,13 @@ try {
 	if ($remoteExit -ne 0) {
 		throw "Remote atomic deploy failed with exit code $remoteExit"
 	}
+
+	Write-Host "`n==> Verify PostgreSQL service in CT $CtId" -ForegroundColor Cyan
+	$pgStatus = ssh -o BatchMode=yes $ProxmoxHost "pct exec $CtId -- systemctl is-active postgresql"
+	if ($LASTEXITCODE -ne 0 -or (($pgStatus -join '').Trim() -ne 'active')) {
+		throw 'PostgreSQL service is not active in the target container'
+	}
+	Write-Host '  PostgreSQL service: active'
 
 	$ctIpLine = $remoteOutput | Where-Object { $_ -match '^DEPLOY_CT_IP=' } | Select-Object -Last 1
 	$ctIp = if ($ctIpLine) { ($ctIpLine -split '=', 2)[1].Trim() } else { '' }

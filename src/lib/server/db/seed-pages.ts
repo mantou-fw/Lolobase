@@ -12,19 +12,19 @@ export const INITIAL_SEED_PAGES: SeedPageDefinition[] = [
 	{
 		path: 'home',
 		title: 'Welcome to Your Local Wiki KB',
-		description: 'A fast, local-first knowledge base powered by SvelteKit, SurrealDB, and shadcn-svelte.',
+		description: 'A fast, local-first knowledge base powered by SvelteKit, PostgreSQL, and shadcn-svelte.',
 		icon: '📚',
 		tags: ['welcome', 'guide'],
 		isPinned: true,
 		content: `# Welcome to Your Local Wiki KB
 
-This is your **local-first Knowledge Base**, redesigned from Wiki.js on top of **SvelteKit Fullstack**, **embedded SurrealDB**, and **shadcn-svelte**.
+This is your **local-first Knowledge Base**, redesigned from Wiki.js on top of **SvelteKit Fullstack**, **PostgreSQL + pgvector**, and **shadcn-svelte**.
 
 ## Key Capabilities
 
-- **Path-Routed Pages** — Organize docs naturally with URLs like \`/guides/getting-started\` or \`/architecture/surrealdb\`.
-- **Embedded Local SurrealDB** — Zero external database server required. All pages, versions, tags, and graph edges persist locally via SurrealKV.
-- **Knowledge Graph & Backlinks** — Use \`[[guides/getting-started]]\` or standard Markdown links like \`[Architecture](/architecture/overview)\` to automatically connect pages in SurrealDB's graph engine.
+- **Path-Routed Pages** — Organize docs naturally with URLs like \`/guides/getting-started\` or \`/architecture/postgresql\`.
+- **PostgreSQL Storage** — Pages, versions, tags, graph links, notes, tasks, and analytics persist in PostgreSQL via Drizzle ORM.
+- **Knowledge Graph & Backlinks** — Use \`[[guides/getting-started]]\` or standard Markdown links like \`[Architecture](/architecture/overview)\` to automatically connect pages through indexed link relations.
 - **Full Version History** — Every edit records an immutable snapshot with line-by-line diffs and one-click restore.
 - **Instant Command Palette** — Press \`Ctrl+K\` (or \`Cmd+K\`) anywhere to jump to pages or trigger actions.
 
@@ -32,8 +32,8 @@ This is your **local-first Knowledge Base**, redesigned from Wiki.js on top of *
 
 1. [[guides/getting-started|Getting Started Guide]] — Learn how to organize paths, tags, and links.
 2. [[guides/markdown-reference|Markdown & WikiLinks Reference]] — Formatting syntax, tables, and code blocks.
-3. [[architecture/overview|System Architecture]] — How SvelteKit Remote Functions, Async Components, and SurrealDB fit together.
-4. [[architecture/surrealdb|Embedded SurrealDB Storage]] — Local persistence, schema, and graph relations.
+3. [[architecture/overview|System Architecture]] — How SvelteKit Remote Functions, Async Components, and PostgreSQL fit together.
+4. [[architecture/postgresql|PostgreSQL Storage & Search]] — Local persistence, schema migrations, and full-text search.
 
 > Tip: Click **Edit** in the top bar to modify this page, or click **New Page** in the sidebar to start documenting your own notes.
 `
@@ -66,7 +66,7 @@ Connect related pages using either syntax:
 - WikiLink syntax: \`[[architecture/overview]]\` or \`[[architecture/overview|Custom Label]]\`
 - Standard root-relative Markdown link: \`[Markdown Reference](/guides/markdown-reference)\`
 
-Saving a page automatically updates SurrealDB \`links_to\` graph edges. Visit the [Knowledge Graph](/_graph) to visualize connections and spot broken links or orphan pages.
+Saving a page automatically updates PostgreSQL page link records. Visit the [Knowledge Graph](/_graph) to visualize connections and spot broken links or orphan pages.
 
 ## Back to Home
 
@@ -101,10 +101,10 @@ export const getPageByPath = query(pagePathSchema, async (path) => {
 
 | Feature | Route | Storage |
 | --- | --- | --- |
-| Wiki Pages | \`/<any/path>\` | SurrealDB \`page\` table |
-| Version History | \`/_history/<path>\` | SurrealDB \`page_version\` table |
-| Knowledge Graph | \`/_graph\` | SurrealDB \`links_to\` edges |
-| Local Assets | \`/_assets\` | Local disk + SurrealDB \`asset\` |
+| Wiki Pages | \`/<any/path>\` | PostgreSQL \`pages\` table |
+| Version History | \`/_history/<path>\` | PostgreSQL \`page_versions\` table |
+| Knowledge Graph | \`/_graph\` | PostgreSQL \`page_links\` relation |
+| Local Assets | \`/_assets\` | Local disk + PostgreSQL \`assets\` |
 
 ## Blockquotes & Lists
 
@@ -131,39 +131,44 @@ This application strictly separates concerns across four clean layers so busines
 ## Layered Boundaries
 
 1. **Domain Layer (\`src/lib/domain/\`)** — Pure TypeScript types, Zod validation schemas, path normalization, tree builder, link parser, and line diff algorithm. Zero I/O and zero server imports.
-2. **Database & Repository Layer (\`src/lib/server/db/\`, \`src/lib/server/repositories/\`)** — Embedded SurrealDB client, SCHEMAFULL schema definitions, and atomic single-query repository functions.
-3. **Service & Security Layer (\`src/lib/server/services/\`, \`src/lib/server/security/\`)** — Business workflows, markdown rendering + HTML sanitization, session signing, and backup export/import.
+2. **Database & Repository Layer (\`src/lib/server/db/\`, \`src/lib/server/repositories/\`)** — PostgreSQL connection pooling with Drizzle ORM, SQL migrations, and workspace-scoped repository functions.
+3. **Service & Security Layer (\`src/lib/server/services/\`, \`src/lib/server/security/\`)** — Business workflows, markdown rendering + HTML sanitization, session signing, search analytics, and backup export.
 4. **Remote Functions & UI (\`src/lib/remote/\`, \`src/lib/components/\`, \`src/routes/\`)** — SvelteKit Remote Functions (\`query\`, \`form\`, \`command\`) consumed with Svelte 5 async \`await\` expressions and modular shadcn-svelte components.
 
 ## Security Guarantees
 
-- All secrets and DB configuration live strictly in \`src/lib/server/config/env.ts\` via \`$env/dynamic/private\`.
+- All secrets and DB configuration live strictly in \`src/lib/server/config/env.ts\` via \`$app/env/private\`.
 - No internal secret, hash, or server-only module is ever exposed to client bundles.
 - Rendered HTML passes through a strict allowlist sanitizer on the server.
 
-Related: [[architecture/surrealdb|Embedded SurrealDB Storage]] and [[home|Home]].
+Related: [[architecture/postgresql|PostgreSQL Storage & Search]] and [[home|Home]].
 `
 	},
 	{
-		path: 'architecture/surrealdb',
-		title: 'Embedded SurrealDB Storage',
-		description: 'How SurrealKV persists documents, versions, and graph relations locally.',
-		icon: '🗄️',
-		tags: ['architecture', 'surrealdb', 'database'],
+		path: 'architecture/postgresql',
+		title: 'PostgreSQL Storage & Search',
+		description: 'How PostgreSQL, Drizzle ORM, pg_trgm, and pgvector persist documents, versions, graph links, and search.',
+		icon: '🐘',
+		tags: ['architecture', 'postgresql', 'database'],
 		isPinned: false,
-		content: `# Embedded SurrealDB Storage
+		content: `# PostgreSQL Storage & Search
 
-SurrealDB runs **embedded directly inside the Node.js server process** via \`@surrealdb/node\` and \`surrealkv://\`.
+Lolobase uses **PostgreSQL** through **Drizzle ORM** with workspace-scoped relational tables and JSONB for flexible document fields.
 
-## Why Embedded SurrealDB?
+## Core Tables
 
-- **Zero Setup** — No Docker containers or external PostgreSQL service to maintain locally.
-- **Multi-Model Native** — Stores structured documents (\`page\`, \`page_version\`, \`asset\`, \`workspace_settings\`) alongside native graph edges (\`RELATE $from->links_to->$to\`) in one engine.
-- **Fast Automated Tests** — Unit and integration tests run against \`mem://\` in milliseconds with full schema parity.
+- **Pages & versions** — \`pages\` stores path slugs, status, visibility, frontmatter, and a generated \`tsvector\` search vector; \`page_versions\` keeps immutable snapshots.
+- **Graph links** — \`page_links\` uses foreign keys for resolved targets and keeps broken targets queryable by slug.
+- **Collaboration** — comments, approvals, notes, Kanban boards/columns/tasks, and assets are all scoped by \`workspace_id\`.
+- **Search & AI** — \`search_analytics\`, \`mcp_tokens\`, and optional pgvector \`doc_chunks\` support hybrid search and MCP agents.
+
+## Migrations & Tests
+
+Run \`bootstrapDb()\` (or the app's first repository call) to create required extensions (\`pgcrypto\`, \`pg_trgm\`, \`vector\`) and apply Drizzle migrations from \`drizzle/\`. Tests use a dedicated \`lolobase_test\` database via \`DATABASE_URL\`.
 
 ## Backup & Portability
 
-Visit [Settings](/_settings) anytime to export your entire Knowledge Base (pages, versions, and workspace settings) to a clean JSON backup file, or inspect the [Knowledge Graph](/_graph).
+Visit [Settings](/_settings) anytime to export your Knowledge Base as JSON, or use standard PostgreSQL tools such as \`pg_dump\` for full database backups.
 
 See also: [[architecture/overview]] and [[home]].
 `

@@ -198,7 +198,7 @@
 				reason: reason.trim() || 'Proposed edit'
 			});
 			toast.success('Edit submitted for approval');
-			await goto('/_approvals');
+			await goto('/_reviews');
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : 'Unable to submit edit proposal');
 		} finally {

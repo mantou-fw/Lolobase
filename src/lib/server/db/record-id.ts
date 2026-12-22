@@ -26,15 +26,3 @@ export function assertValidUuid(value: unknown, label = 'id'): string {
 	}
 	return value;
 }
-
-/**
- * Detects legacy SurrealDB record IDs such as `page:abc123` or `page:⟨abc123⟩`
- * without parsing or decomposing them. Used only for diagnostics/migration
- * guards; the PostgreSQL layer never derives IDs from `table:key` strings.
- */
-const LEGACY_SURREAL_RECORD_ID_PATTERN =
-	/^[A-Za-z_][A-Za-z0-9_]*:(?:⟨[^⟩]+⟩|`[^`]+`|[^\s]+)$/;
-
-export function isLegacySurrealRecordId(value: unknown): value is string {
-	return typeof value === 'string' && LEGACY_SURREAL_RECORD_ID_PATTERN.test(value);
-}

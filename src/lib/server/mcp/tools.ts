@@ -178,7 +178,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 	},
 	{
 		name: 'get_knowledge_graph',
-		description: 'Return the SurrealDB knowledge graph (nodes, links_to edges, orphans, broken links).',
+		description: 'Return the Wiki KB knowledge graph (nodes, page_links edges, orphans, broken links).',
 		readOnly: true,
 		requiredScopes: ['mcp:read', 'pages:read'],
 		requiredPermissions: ['pages:read'],

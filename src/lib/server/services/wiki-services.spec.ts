@@ -109,51 +109,51 @@ describe('PostgreSQL wiki services integration', () => {
 
 	it('creates, updates, versions, diffs, restores, moves, and deletes pages cleanly', async () => {
 		const created = await createPage({
-			path: 'notes/testing-surreal',
-			title: 'Testing SurrealDB',
+			path: 'notes/testing-postgresql',
+			title: 'Testing PostgreSQL',
 			description: 'Integration test note',
 			icon: '🧪',
 			content: '# Testing\n\nLinks to [[home]] and [[notes/missing-page]].',
-			tags: ['testing', 'surrealdb'],
+			tags: ['testing', 'postgresql'],
 			publishState: 'published',
 			reason: 'Initial test'
 		});
 
-		expect(created.path).toBe('notes/testing-surreal');
+		expect(created.path).toBe('notes/testing-postgresql');
 		expect(created.versionCount).toBe(1);
 		expect(created.outboundLinks.some((ref) => ref.path === 'home')).toBe(true);
 
 		const graphWithBroken = await buildKnowledgeGraph();
 		expect(
 			graphWithBroken.brokenLinks.some(
-				(link) => link.sourcePath === 'notes/testing-surreal' && link.targetPath === 'notes/missing-page'
+				(link) => link.sourcePath === 'notes/testing-postgresql' && link.targetPath === 'notes/missing-page'
 			)
 		).toBe(true);
 
 		const updated = await updatePage({
-			currentPath: 'notes/testing-surreal',
-			path: 'notes/testing-surreal',
-			title: 'Testing SurrealDB v2',
+			currentPath: 'notes/testing-postgresql',
+			path: 'notes/testing-postgresql',
+			title: 'Testing PostgreSQL v2',
 			description: 'Updated description',
 			icon: '🧪',
 			content: '# Testing v2\n\nUpdated body referencing [[home]].',
-			tags: ['testing', 'surrealdb'],
+			tags: ['testing', 'postgresql'],
 			publishState: 'published',
 			reason: 'Refined content'
 		});
 		expect(updated.versionCount).toBe(2);
 
-		const history = await getPageVersionHistory('notes/testing-surreal');
+		const history = await getPageVersionHistory('notes/testing-postgresql');
 		expect(history?.versions.length).toBe(2);
 		const v1 = history?.versions.find((v) => v.versionNumber === 1);
 		expect(v1).toBeDefined();
 
-		const restored = await restorePageVersion('notes/testing-surreal', v1!.id);
+		const restored = await restorePageVersion('notes/testing-postgresql', v1!.id);
 		expect(restored.newVersionNumber).toBe(3);
 
-		const moved = await movePagePath('notes/testing-surreal', 'notes/archived-test');
+		const moved = await movePagePath('notes/testing-postgresql', 'notes/archived-test');
 		expect(moved.path).toBe('notes/archived-test');
-		expect(await getPageDetailByPath('notes/testing-surreal')).toBeNull();
+		expect(await getPageDetailByPath('notes/testing-postgresql')).toBeNull();
 
 		await togglePagePinned('notes/archived-test', true);
 		await togglePageLocked('notes/archived-test', true);
@@ -166,29 +166,29 @@ describe('PostgreSQL wiki services integration', () => {
 
 	it('searches pages, manages tags, updates settings, and exports secret-free backups', async () => {
 		const results = await searchPages({
-			query: 'SurrealKV',
+			query: 'PostgreSQL',
 			tags: [],
 			publishState: 'published',
 			limit: 10
 		});
-		expect(results.some((r) => r.path === 'architecture/surrealdb')).toBe(true);
+		expect(results.some((r) => r.path === 'architecture/postgresql')).toBe(true);
 
-		// Hybrid fuzzy typo tolerance + SurrealDB BM25 edge-ngram prefix matching
+		// Hybrid fuzzy typo tolerance + PostgreSQL full-text search ranking
 		const typoResults = await searchPages({
-			query: 'surealkv',
+			query: 'Postgressql',
 			tags: [],
 			publishState: 'published',
 			limit: 10
 		});
-		expect(typoResults.some((r) => r.path === 'architecture/surrealdb')).toBe(true);
+		expect(typoResults.some((r) => r.path === 'architecture/postgresql')).toBe(true);
 
 		const prefixResults = await searchPages({
-			query: 'surre',
+			query: 'Postgre',
 			tags: [],
 			publishState: 'published',
 			limit: 10
 		});
-		expect(prefixResults.some((r) => r.path === 'architecture/surrealdb')).toBe(true);
+		expect(prefixResults.some((r) => r.path === 'architecture/postgresql')).toBe(true);
 
 		await renameTagAcrossPages('workflow', 'getting-started');
 		const tagsAfterRename = await listTagsWithCounts();
@@ -403,7 +403,7 @@ describe('PostgreSQL wiki services integration', () => {
 			{
 				pagePath: 'home',
 				body: 'Should we clarify this bullet?',
-				quoteText: 'Embedded Local SurrealDB',
+				quoteText: 'PostgreSQL + pgvector',
 				parentId: '',
 				sectionId: ''
 			},
@@ -422,7 +422,7 @@ describe('PostgreSQL wiki services integration', () => {
 
 		const threads = await getPageCommentThreads('home');
 		expect(threads.length).toBe(1);
-		expect(threads[0].root.quoteText).toBe('Embedded Local SurrealDB');
+		expect(threads[0].root.quoteText).toBe('PostgreSQL + pgvector');
 		expect(threads[0].replies.length).toBe(1);
 
 		await toggleCommentResolved(annotation.id, true);
@@ -440,7 +440,7 @@ describe('PostgreSQL wiki services integration', () => {
 				content: `${homeBefore!.content}\n\nApproved paragraph.`,
 				tags: homeBefore!.tags,
 				publishState: 'published',
-				reason: 'Clarified SurrealDB details'
+				reason: 'Clarified PostgreSQL details'
 			},
 			actor
 		);
@@ -496,11 +496,11 @@ describe('PostgreSQL wiki services integration', () => {
 		expect(filteredTree.some((node) => node.path === 'guides')).toBe(true);
 
 		const filteredSearch = await searchPages(
-			{ query: 'SurrealKV', tags: [], publishState: 'all', limit: 20 },
+			{ query: 'PostgreSQL', tags: [], publishState: 'all', limit: 20 },
 			'default',
 			updated
 		);
-		expect(filteredSearch.some((r) => r.path === 'architecture/surrealdb')).toBe(false);
+		expect(filteredSearch.some((r) => r.path === 'architecture/postgresql')).toBe(false);
 
 		const bob = await loginUser({ email: 'bob@local.kb', password: 'password456' });
 		const reassigned = await changeUserRole(bob.user.id, 'docs-guest');
@@ -704,7 +704,7 @@ describe('PostgreSQL wiki services integration', () => {
 		const created = await createNote(
 			{
 				title: 'Release Checklist',
-				content: '# Release\n- [ ] Verify SurrealKV backup\n- [ ] Smoke test Kanban',
+				content: '# Release\n- [ ] Verify PostgreSQL backup\n- [ ] Smoke test Kanban',
 				tags: ['release', 'ops'],
 				color: 'amber',
 				isPinned: false,
@@ -718,7 +718,7 @@ describe('PostgreSQL wiki services integration', () => {
 
 		const toggled = await toggleNoteChecklistItem(created.id, 1, 'default');
 		expect(toggled.checklist.completed).toBe(1);
-		expect(toggled.content).toContain('- [x] Verify SurrealKV backup');
+		expect(toggled.content).toContain('- [x] Verify PostgreSQL backup');
 
 		const pinned = await toggleNotePin(created.id, true, 'default');
 		expect(pinned.isPinned).toBe(true);

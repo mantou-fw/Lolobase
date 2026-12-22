@@ -11,12 +11,6 @@ importers:
       '@lucide/svelte':
         specifier: ^1.88.0
         version: 1.88.0(svelte@5.60.2)
-      '@surrealdb/node':
-        specifier: ^3.2.0
-        version: 3.2.0(@surrealdb/node-native@4.0.2)(surrealdb@2.2.2(tslib@2.9.1)(typescript@6.0.3))
-      '@surrealdb/node-native':
-        specifier: ^4.0.2
-        version: 4.0.2
       drizzle-orm:
         specifier: ^0.45.4
         version: 0.45.4(@types/pg@8.23.1)(pg@8.23.1)
@@ -38,9 +32,6 @@ importers:
       sanitize-html:
         specifier: ^2.18.2
         version: 2.18.2
-      surrealdb:
-        specifier: ^2.2.2
-        version: 2.2.2(tslib@2.9.1)(typescript@6.0.3)
       zod:
         specifier: ^4.6.7
         version: 4.6.7
@@ -754,69 +745,6 @@ packages:
 
   '@standard-schema/spec@1.1.0':
     resolution: {integrity: sha512-l2aFy5jALhniG5HgqrD6jXLi/rUWrKvqN/qJx6yoJsgKhblVd+iqqU4RCXavm/jPityDo5TCvKMnpjKnOriy0w==}
-
-  '@surrealdb/cbor@2.0.0-alpha.4':
-    resolution: {integrity: sha512-l/hNZ3ZCOJq8rzwx1y5ZV/8b2bYCWdhGqRVY33Pu50NAHyAW5qLsMn3ZBkZow77mAKwNCsbDsRGnyYEuU95mjw==}
-    engines: {node: '>=18.0.0'}
-
-  '@surrealdb/node-native-darwin-arm64@4.0.2':
-    resolution: {integrity: sha512-j7DrdAf1zdGxnUKJlu6z5JnJ/zJHELyFgy5i8heasPpPEiMjH2LYG/deYgcJWh9LEXH16grrKQyVBHCHFKwIkA==}
-    cpu: [arm64]
-    os: [darwin]
-
-  '@surrealdb/node-native-darwin-x64@4.0.2':
-    resolution: {integrity: sha512-qfx+vTm98HaRvN989OeJGmriN84eFZrpYSRBtfGWafUy9w6mDMt55WVTK18WneRnOgVSM242GVPdk0GovgE/DA==}
-    cpu: [x64]
-    os: [darwin]
-
-  '@surrealdb/node-native-linux-arm64-gnu@4.0.2':
-    resolution: {integrity: sha512-DndD0WJcd2AYHPV3vS97hDfMSLCjTl881KUt8mx21hs3oNsp5hY4aI3TYlWIaJmwvpwOq8vtPqTy+B5bBCWkTA==}
-    cpu: [arm64]
-    os: [linux]
-    libc: [glibc]
-
-  '@surrealdb/node-native-linux-arm64-musl@4.0.2':
-    resolution: {integrity: sha512-738NC6SYJ6+QSWqFj4m8LyO2uPX12T7Uz46ES3Dqz9gQCVoqJcIhSILkvbjmtHhNuQkL1CyuWMIBr7wHhWrfog==}
-    cpu: [arm64]
-    os: [linux]
-    libc: [musl]
-
-  '@surrealdb/node-native-linux-x64-gnu@4.0.2':
-    resolution: {integrity: sha512-pUMpla2BAQX5XPIViH0BrIJRxOj1FkYur494mcsZ+YprKQC63pTBwjdVZ2IDU1TByjm7etzIMVsZtzq4f3RKjA==}
-    cpu: [x64]
-    os: [linux]
-    libc: [glibc]
-
-  '@surrealdb/node-native-linux-x64-musl@4.0.2':
-    resolution: {integrity: sha512-lmdf9xIEoR4GKreTEDONgg3jGlpFZWCowBnqzBTjPwQQ/bsqKs3HS07Emh3S7sLHACn0m2K3TzpMcq0P6XmWcQ==}
-    cpu: [x64]
-    os: [linux]
-    libc: [musl]
-
-  '@surrealdb/node-native-win32-arm64-msvc@4.0.2':
-    resolution: {integrity: sha512-7uikSKvLxuU8ET9PP5WLZ6t3q9jf0YgTtefpq7WoiQ/WwOue+FI1VhzjWXfwy2/EHhTExY4zhBEUsHecNrVu9g==}
-    cpu: [arm64]
-    os: [win32]
-
-  '@surrealdb/node-native-win32-x64-msvc@4.0.2':
-    resolution: {integrity: sha512-JDP0nuKbdZ/M5/SWXiDFTEK05bedb4c6jHwq5bS78jTW/XgEZffxdkRshtjp1igdFizlrsF+kIwcBqqDCtSPmQ==}
-    cpu: [x64]
-    os: [win32]
-
-  '@surrealdb/node-native@4.0.2':
-    resolution: {integrity: sha512-/WUr1r9tLF4psSqBWuNRiuv1feDxNA790pmlDlPg3/L/1dMFbjJyGHGlbKhu1dfPRIJJm5jmjLXty2EMPLdMqw==}
-
-  '@surrealdb/node@3.2.0':
-    resolution: {integrity: sha512-ha8pr6rrDtfTuWYeb9WveAZmHMAbGJkFBwpKrKUFOv+3EmiCH/16TFXiQFOrmKu+JWXwbmva6Nd8QMP+jOlZEQ==}
-    peerDependencies:
-      '@surrealdb/node-native': ^3.3.0-beta.3 || ^4.0.0
-      surrealdb: ^2.0.1
-
-  '@surrealdb/sqon@0.2.1':
-    resolution: {integrity: sha512-syLKHRHMoyzbimUAOni3Jn8oeEIGXpsHJjIOaZ5qJ17BQHXQvlvlhqRL5/r83YKWz7ptgt2lVNyoU857lOfvAQ==}
-    peerDependencies:
-      tslib: ^2.6.3
-      typescript: ^5.0.0
 
   '@sveltejs/acorn-typescript@1.0.13':
     resolution: {integrity: sha512-wgKggnhZVL9Bfx1OaKKTrYY9BFRk6C8UAkQNUcIv1+llzYrIqy+RZm5HPKzn0NpEBvTVhTqB4kQyllZywsRBRQ==}
@@ -1903,12 +1831,6 @@ packages:
   stylis@4.4.0:
     resolution: {integrity: sha512-5Z9ZpRzfuH6l/UAvCPAPUo3665Nk2wLaZU3x+TLHKVzIz33+sbJqbtrYoC3KD4/uVOr2Zp+L0LySezP9OHV9yA==}
 
-  surrealdb@2.2.2:
-    resolution: {integrity: sha512-AYgr3NlNAeTO0HHe4TIVTXJbTEOJUeEuffMuHzq7VmHdcwy5YKWizADpM+R7rQODNYJXEOaGTx92nsaAXOL29Q==}
-    peerDependencies:
-      tslib: ^2.6.3
-      typescript: ^5.0.0 || ^6.0.0
-
   svelte-check@4.7.9:
     resolution: {integrity: sha512-hr1mKIZOdY9JSBt1KC7GoWMJbZr6x95wzdFxMOObACSf+Z8tBEr6dp+xpPuAQm3/YwTXQULUVMKDyyWqR7aPBw==}
     engines: {node: '>= 18.0.0'}
@@ -1980,9 +1902,6 @@ packages:
     resolution: {integrity: sha512-JfJeIHke7y2egdGGgRAvpCwYFUsHlM2gPcrVOxFkznt/4uzQ7HFmvE63iFHVLBJNDuyDOQgijDK/tXH/f6Msjg==}
     engines: {node: '>=6.10'}
 
-  tslib@2.9.1:
-    resolution: {integrity: sha512-a4Ux9VKuIMHsOS7ENbEq6hK2ZGYIT27Rtl0E4eD9KqwxhKiQeMZE/9xb3IdYwWaSOyIBQLExhQgXDTYoiCxnWA==}
-
   tsx@4.23.16:
     resolution: {integrity: sha512-AdAQF29QXfohymtFo7DAJVTfkiWrfPNVxlfs0vrS9Sly/FZfPBJRG308k51LNHY6lxPCdjIlxKwCGVY2kyqmKA==}
     engines: {node: '>=18.0.0'}
@@ -2001,10 +1920,6 @@ packages:
 
   util-deprecate@1.0.2:
     resolution: {integrity: sha512-EPD5q1uXyFxJpCrLnCc1nHnq3gOa6DZBocAIiI2TaSCA7VCJ1UJDMagCzIkXNsUYfD1daK//LTEQ8xiIbrHtcw==}
-
-  uuidv7@1.2.1:
-    resolution: {integrity: sha512-4kPkK3/XTQW9Hbm4CaqfICn+kY9LJtDVEOfgsRRra/+n2Ofg4NqzRFceAkxvQ/Ud/6BpHOPzj8cirqM7TzTN5Q==}
-    hasBin: true
 
   vite@8.4.1:
     resolution: {integrity: sha512-2bl8n3+GkKBKQQR8CZC+t+3NvjWCBNh9S0Dbfu7hr7+Jjeg71jcZk7uKF6mo8GZXjIws+Nl6jhvAfHUO320VuQ==}
@@ -2480,55 +2395,6 @@ snapshots:
   '@rolldown/pluginutils@1.1.1': {}
 
   '@standard-schema/spec@1.1.0': {}
-
-  '@surrealdb/cbor@2.0.0-alpha.4': {}
-
-  '@surrealdb/node-native-darwin-arm64@4.0.2':
-    optional: true
-
-  '@surrealdb/node-native-darwin-x64@4.0.2':
-    optional: true
-
-  '@surrealdb/node-native-linux-arm64-gnu@4.0.2':
-    optional: true
-
-  '@surrealdb/node-native-linux-arm64-musl@4.0.2':
-    optional: true
-
-  '@surrealdb/node-native-linux-x64-gnu@4.0.2':
-    optional: true
-
-  '@surrealdb/node-native-linux-x64-musl@4.0.2':
-    optional: true
-
-  '@surrealdb/node-native-win32-arm64-msvc@4.0.2':
-    optional: true
-
-  '@surrealdb/node-native-win32-x64-msvc@4.0.2':
-    optional: true
-
-  '@surrealdb/node-native@4.0.2':
-    optionalDependencies:
-      '@surrealdb/node-native-darwin-arm64': 4.0.2
-      '@surrealdb/node-native-darwin-x64': 4.0.2
-      '@surrealdb/node-native-linux-arm64-gnu': 4.0.2
-      '@surrealdb/node-native-linux-arm64-musl': 4.0.2
-      '@surrealdb/node-native-linux-x64-gnu': 4.0.2
-      '@surrealdb/node-native-linux-x64-musl': 4.0.2
-      '@surrealdb/node-native-win32-arm64-msvc': 4.0.2
-      '@surrealdb/node-native-win32-x64-msvc': 4.0.2
-
-  '@surrealdb/node@3.2.0(@surrealdb/node-native@4.0.2)(surrealdb@2.2.2(tslib@2.9.1)(typescript@6.0.3))':
-    dependencies:
-      '@surrealdb/node-native': 4.0.2
-      surrealdb: 2.2.2(tslib@2.9.1)(typescript@6.0.3)
-
-  '@surrealdb/sqon@0.2.1(tslib@2.9.1)(typescript@6.0.3)':
-    dependencies:
-      '@surrealdb/cbor': 2.0.0-alpha.4
-      tslib: 2.9.1
-      typescript: 6.0.3
-      uuidv7: 1.2.1
 
   '@sveltejs/acorn-typescript@1.0.13(acorn@8.19.0)':
     dependencies:
@@ -3561,12 +3427,6 @@ snapshots:
 
   stylis@4.4.0: {}
 
-  surrealdb@2.2.2(tslib@2.9.1)(typescript@6.0.3):
-    dependencies:
-      '@surrealdb/sqon': 0.2.1(tslib@2.9.1)(typescript@6.0.3)
-      tslib: 2.9.1
-      typescript: 6.0.3
-
   svelte-check@4.7.9(picomatch@4.0.7)(svelte@5.60.2)(typescript@6.0.3):
     dependencies:
       '@jridgewell/trace-mapping': 0.3.31
@@ -3643,8 +3503,6 @@ snapshots:
 
   ts-dedent@2.3.0: {}
 
-  tslib@2.9.1: {}
-
   tsx@4.23.16:
     dependencies:
       esbuild: 0.28.2
@@ -3658,8 +3516,6 @@ snapshots:
   undici-types@8.9.0: {}
 
   util-deprecate@1.0.2: {}
-
-  uuidv7@1.2.1: {}
 
   vite@8.4.1(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16):
     dependencies:

@@ -57,22 +57,46 @@ NODE_ENV=production
 HOST=0.0.0.0
 PORT=3000
 ORIGIN=http://${CT_IP}:3000
-WIKI_DB_URL=surrealkv://${DATA_DIR}/wiki.surrealkv
-WIKI_DB_NAMESPACE=wiki
-WIKI_DB_DATABASE=kb
 WIKI_ASSETS_DIR=${DATA_DIR}/assets
 WIKI_SESSION_SECRET=${SECRET}
 WIKI_KROKI_URL=https://kroki.io
 EOF
-  chown root:wiki "$ENV_FILE"
-  chmod 640 "$ENV_FILE"
 fi
+
+# PostgreSQL + pgvector provisioning (install/update role, DB, extensions, DATABASE_URL, backup cron)
+if [ -n "${POSTGRES_PASSWORD_FILE:-}" ] && [ -f "$POSTGRES_PASSWORD_FILE" ] && [ -z "${POSTGRES_PASSWORD:-}" ]; then
+  POSTGRES_PASSWORD="$(tr -d '\r\n' < "$POSTGRES_PASSWORD_FILE")"
+fi
+EXISTING_DB_URL="$(grep -E '^DATABASE_URL=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- || true)"
+if [ -n "${POSTGRES_PASSWORD:-}" ]; then
+  PG_DB_PASSWORD="$POSTGRES_PASSWORD"
+elif [ -n "$EXISTING_DB_URL" ]; then
+  PG_DB_PASSWORD="$(node -e "try{const u=new URL(process.argv[1]); process.stdout.write(decodeURIComponent(u.password))}catch{}" "$EXISTING_DB_URL")"
+else
+  PG_DB_PASSWORD="$(node -e "console.log(require('crypto').randomBytes(24).toString('hex'))")"
+fi
+if [ -z "$PG_DB_PASSWORD" ]; then
+  echo "[remote] Could not resolve PostgreSQL password; set POSTGRES_PASSWORD or POSTGRES_PASSWORD_FILE." >&2
+  exit 1
+fi
+PG_DB_NAME="${POSTGRES_DB:-lolobase}"
+PG_DB_USER="${POSTGRES_USER:-lolobase}"
+if [ ! -f "$APP_DIR/scripts/provision-postgres.sh" ]; then
+  echo "[remote] Missing PostgreSQL provisioning script: $APP_DIR/scripts/provision-postgres.sh" >&2
+  exit 1
+fi
+echo "[remote] Provisioning PostgreSQL + pgvector and database ${PG_DB_NAME}..."
+PG_DB_NAME="$PG_DB_NAME" PG_DB_USER="$PG_DB_USER" PG_DB_PASSWORD="$PG_DB_PASSWORD" \
+  PG_ENV_FILE="$ENV_FILE" PG_BACKUP_RETENTION_DAYS="${PG_BACKUP_RETENTION_DAYS:-14}" \
+  bash "$APP_DIR/scripts/provision-postgres.sh"
+if id wiki >/dev/null 2>&1; then chown root:wiki "$ENV_FILE"; fi
+chmod 640 "$ENV_FILE"
 
 cat > /etc/systemd/system/wiki-kb.service <<'EOF'
 [Unit]
-Description=Local Wiki KB (SvelteKit + Embedded SurrealDB)
-After=network-online.target
-Wants=network-online.target
+Description=Lolobase (SvelteKit + PostgreSQL + MCP)
+After=network-online.target postgresql.service
+Wants=network-online.target postgresql.service
 
 [Service]
 Type=simple

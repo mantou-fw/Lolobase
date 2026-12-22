@@ -27,3 +27,23 @@ output "mcp_endpoint" {
   description = "MCP Streamable HTTP endpoint URL"
   value       = try("http://${proxmox_virtual_environment_container.wiki_kb.ipv4["eth0"]}:3000/_mcp", null)
 }
+
+output "postgres_host" {
+  description = "PostgreSQL host address inside the managed container"
+  value       = "127.0.0.1"
+}
+
+output "postgres_db_name" {
+  description = "PostgreSQL database name provisioned for Lolobase"
+  value       = var.postgres_db_name
+}
+
+output "postgres_db_user" {
+  description = "PostgreSQL role name provisioned for Lolobase"
+  value       = var.postgres_db_user
+}
+
+output "postgres_provisioning_enabled" {
+  description = "Whether the Terraform PostgreSQL provisioning provisioner is enabled"
+  value       = var.provision_postgres
+}

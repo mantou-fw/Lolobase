@@ -21,3 +21,14 @@ ct_template_id = "local:vztmpl/debian-12-standard_12.12-1_amd64.tar.zst"
 ct_ipv4_address = "dhcp"
 ct_ipv4_gateway = "192.168.1.1"
 ct_mac_address  = ""
+
+# PostgreSQL + pgvector provisioning inside the LXC container
+# Fill postgres_db_password with a URL-safe secret (>= 12 chars), or override via
+# TF_VAR_postgres_db_password / your secret manager. Never commit terraform.tfvars.
+provision_postgres             = true
+postgres_db_name               = "lolobase"
+postgres_db_user               = "lolobase"
+postgres_db_password           = "REPLACE_WITH_URL_SAFE_SECRET_AT_LEAST_12_CHARS"
+postgres_backup_retention_days = 14
+ct_ssh_user                    = "root"
+ct_ssh_private_key_path        = ""

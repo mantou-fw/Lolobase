@@ -1,11 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import {
-	assertValidUuid,
-	generateId,
-	isLegacySurrealRecordId,
-	isValidUuid,
-	newId
-} from './record-id.js';
+import { assertValidUuid, generateId, isValidUuid, newId } from './record-id.js';
 
 describe('PostgreSQL record id helpers', () => {
 	it('generates canonical UUID v4 values for both aliases', () => {
@@ -19,7 +13,7 @@ describe('PostgreSQL record id helpers', () => {
 		);
 	});
 
-	it('rejects legacy table:id identifiers and malformed values', () => {
+	it('references use opaque UUID ids rather than table-prefixed record ids', () => {
 		expect(isValidUuid('page:abc123')).toBe(false);
 		expect(isValidUuid('123e4567-e89b-12d3-a456-426614174000')).toBe(false);
 		expect(isValidUuid('')).toBe(false);
@@ -33,12 +27,10 @@ describe('PostgreSQL record id helpers', () => {
 		expect(() => assertValidUuid('page:abc123')).toThrow(/UUID v4/);
 	});
 
-	it('detects legacy SurrealDB record ids without decomposing them', () => {
-		expect(isLegacySurrealRecordId('page:abc123')).toBe(true);
-		expect(isLegacySurrealRecordId('workspace:⟨default⟩')).toBe(true);
-		expect(isLegacySurrealRecordId('user:`alice`')).toBe(true);
-		expect(isLegacySurrealRecordId(generateId())).toBe(false);
-		expect(isLegacySurrealRecordId('plain-id')).toBe(false);
-		expect(isLegacySurrealRecordId(null)).toBe(false);
+	it('treats UUID v4 values as the canonical id format', () => {
+		const id = generateId();
+		expect(isValidUuid(id)).toBe(true);
+		expect(isValidUuid('plain-id')).toBe(false);
+		expect(isValidUuid(null)).toBe(false);
 	});
 });

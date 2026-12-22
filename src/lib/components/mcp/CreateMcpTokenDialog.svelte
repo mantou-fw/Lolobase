@@ -169,7 +169,7 @@
 					<span>Token Created: {createdResult.token.name}</span>
 				</Dialog.Title>
 				<Dialog.Description>
-					Save this token now. Only its SHA-256 hash is stored in SurrealDB — it cannot be retrieved again.
+					Save this token now. Only its SHA-256 hash is stored in PostgreSQL — it cannot be retrieved again.
 				</Dialog.Description>
 			</Dialog.Header>
 

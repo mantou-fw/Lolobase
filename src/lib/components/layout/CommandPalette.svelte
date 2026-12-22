@@ -196,7 +196,7 @@
 				<PenTool class="mr-2 size-4" />
 				<span>Canvas &amp; Excalidraw Studio</span>
 			</Command.Item>
-			<Command.Item value="action-approvals" onSelect={() => navigateTo('/_approvals')}>
+			<Command.Item value="action-approvals" onSelect={() => navigateTo('/_reviews')}>
 				<GitPullRequest class="mr-2 size-4" />
 				<span>Pending Approvals</span>
 			</Command.Item>

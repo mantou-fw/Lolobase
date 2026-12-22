@@ -27,21 +27,6 @@ const optionalPgSslMode = (fallback: (typeof PG_SSL_MODES)[number]) => (value: s
 };
 
 export const variables = defineEnvVars({
-	WIKI_DB_URL: {
-		public: false,
-		schema: optionalString('surrealkv://./data/wiki.surrealkv'),
-		description: 'Embedded local SurrealDB connection string (surrealkv:// or mem://)'
-	},
-	WIKI_DB_NAMESPACE: {
-		public: false,
-		schema: optionalString('wiki'),
-		description: 'SurrealDB namespace'
-	},
-	WIKI_DB_DATABASE: {
-		public: false,
-		schema: optionalString('kb'),
-		description: 'SurrealDB database name'
-	},
 	WIKI_ASSETS_DIR: {
 		public: false,
 		schema: optionalString('data/assets'),
