@@ -6,8 +6,8 @@ import {
 	countUsers,
 	findPublicUserByEmail,
 	listPublicUsers,
+	registerNativeUser,
 	signinNativeUser,
-	signupNativeUser,
 	updateUserRoleRecord,
 	type NativeAuthResult
 } from '../repositories/user.repo.js';
@@ -32,14 +32,10 @@ export async function registerUser(input: SignUpInput): Promise<NativeAuthResult
 		throw new Error('An account with this email already exists');
 	}
 
-	const existingCount = await countUsers();
-	const role: UserRole = existingCount === 0 ? 'admin' : 'editor';
-
-	return signupNativeUser({
+	return registerNativeUser({
 		email: input.email,
 		name: input.name,
 		password: input.password,
-		role,
 		avatarColor: pickAvatarColor(input.email)
 	});
 }

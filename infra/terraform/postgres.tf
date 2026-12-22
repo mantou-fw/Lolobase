@@ -9,6 +9,8 @@ resource "terraform_data" "postgres_provision" {
     var.postgres_db_name,
     var.postgres_db_user,
     var.postgres_backup_retention_days,
+    var.postgres_backup_offhost_dir,
+    var.postgres_ssl_mode,
     sha256(var.postgres_db_password)
   ]
 
@@ -23,14 +25,27 @@ resource "terraform_data" "postgres_provision" {
 
   provisioner "file" {
     source      = "${path.module}/../../scripts/provision-postgres.sh"
-    destination = "/tmp/provision-postgres.sh"
+    destination = "/tmp/wiki-kb-provision-postgres.sh"
+  }
+
+  # Password is uploaded as a root-only file and passed by file path; it never
+  # appears in remote-exec arguments, process argv, or shell history.
+  provisioner "file" {
+    content     = var.postgres_db_password
+    destination = "/tmp/wiki-kb-pg-password"
   }
 
   provisioner "remote-exec" {
     inline = [
-      "chmod +x /tmp/provision-postgres.sh",
-      "PG_DB_NAME='${var.postgres_db_name}' PG_DB_USER='${var.postgres_db_user}' PG_DB_PASSWORD='${var.postgres_db_password}' PG_BACKUP_RETENTION_DAYS='${var.postgres_backup_retention_days}' bash /tmp/provision-postgres.sh",
-      "rm -f /tmp/provision-postgres.sh"
+      "trap 'rm -f /tmp/wiki-kb-provision-postgres.sh /tmp/wiki-kb-pg-password' EXIT",
+      "chmod 700 /tmp/wiki-kb-provision-postgres.sh",
+      "chmod 600 /tmp/wiki-kb-pg-password",
+      "PG_DB_NAME='${var.postgres_db_name}' PG_DB_USER='${var.postgres_db_user}' PG_DB_PASSWORD_FILE='/tmp/wiki-kb-pg-password' PG_BACKUP_RETENTION_DAYS='${var.postgres_backup_retention_days}' PG_BACKUP_OFFHOST_DIR='${var.postgres_backup_offhost_dir}' PG_SSL_MODE='${var.postgres_ssl_mode}' bash /tmp/wiki-kb-provision-postgres.sh"
     ]
   }
+
+  depends_on = [
+    proxmox_virtual_environment_container.wiki_kb,
+    terraform_data.app_bootstrap
+  ]
 }

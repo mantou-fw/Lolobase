@@ -47,3 +47,18 @@ output "postgres_provisioning_enabled" {
   description = "Whether the Terraform PostgreSQL provisioning provisioner is enabled"
   value       = var.provision_postgres
 }
+
+output "backup_offhost_dir" {
+  description = "Configured optional off-host backup copy directory inside the LXC (empty when local-only)"
+  value       = var.postgres_backup_offhost_dir
+}
+
+output "postgres_ssl_mode_default" {
+  description = "Default PG_SSL_MODE applied only when the env file does not already define one"
+  value       = var.postgres_ssl_mode
+}
+
+output "wiki_port" {
+  description = "Configured HTTP/MCP application port"
+  value       = var.wiki_port
+}

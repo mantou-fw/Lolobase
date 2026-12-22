@@ -77,12 +77,24 @@ export async function insertComment(input: {
 	if (!page) throw new Error('Page not found');
 
 	const now = new Date(input.now);
+	let parentId = toNullableUuid(input.parentId);
+	if (parentId) {
+		const [parent] = await db
+			.select({ id: comments.id, pageId: comments.pageId })
+			.from(comments)
+			.where(and(eq(comments.workspaceId, wsUuid), eq(comments.id, parentId)))
+			.limit(1);
+		if (!parent || parent.pageId !== input.pageId) {
+			throw new Error('Parent comment not found in the same workspace/page');
+		}
+		parentId = parent.id;
+	}
 	const [created] = await db
 		.insert(comments)
 		.values({
 			workspaceId: wsUuid,
 			pageId: input.pageId,
-			parentId: toNullableUuid(input.parentId),
+			parentId,
 			authorId: toNullableUuid(input.authorId),
 			authorName: input.authorName,
 			body: input.body,

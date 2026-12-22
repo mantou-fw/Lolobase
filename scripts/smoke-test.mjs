@@ -1,0 +1,547 @@
+#!/usr/bin/env node
+// End-to-end smoke test for Lolobase using a temporary dev server and lolobase_test.
+// Re-runnable: truncates test DB before, seeds through bootstrap, cleans up, then
+// resets the test DB back to the seeded baseline (via phase1-live spec).
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parse, stringify } from 'devalue';
+import pg from 'pg';
+
+const { Pool } = pg;
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const isWindows = process.platform === 'win32';
+const pnpmCommand = isWindows ? 'pnpm.cmd' : 'pnpm';
+
+try {
+  process.loadEnvFile(path.join(ROOT, '.env'));
+} catch {
+  // Allow DATABASE_URL from the caller environment.
+}
+
+const databaseUrl = process.env.DATABASE_URL?.trim();
+if (!databaseUrl) {
+  console.error('SMOKE_FAIL: DATABASE_URL is required (use lolobase_test).');
+  process.exit(1);
+}
+const dbName = decodeURIComponent(new URL(databaseUrl).pathname.replace(/^\/+/, ''));
+if (!/test/i.test(dbName)) {
+  console.error(`SMOKE_FAIL: refusing to run smoke tests against non-test database "${dbName}".`);
+  process.exit(1);
+}
+
+const checks = [];
+let authCookie = '';
+let lastAuthCookieHeader = '';
+let serverProcess = null;
+let serverLogs = '';
+let assetsDir = '';
+
+function log(message) {
+  console.log(`[smoke] ${message}`);
+}
+
+function pass(name) {
+  checks.push({ name, ok: true });
+  log(`PASS ${name}`);
+}
+
+function fail(name, error) {
+  const message = error instanceof Error ? error.message : String(error);
+  checks.push({ name, ok: false, error: message });
+  log(`FAIL ${name}: ${message}`);
+}
+
+async function check(name, fn) {
+  try {
+    await fn();
+    pass(name);
+  } catch (error) {
+    fail(name, error);
+  }
+}
+
+function assert(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+async function truncatePublicTables() {
+  const pool = new Pool({ connectionString: databaseUrl });
+  try {
+    const tables = await pool.query(
+      `SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`
+    );
+    if (tables.rows.length > 0) {
+      const quoted = tables.rows
+        .map((row) => `"public"."${String(row.tablename).replaceAll('"', '""')}"`)
+        .join(', ');
+      await pool.query(`TRUNCATE TABLE ${quoted} RESTART IDENTITY CASCADE`);
+    }
+  } finally {
+    await pool.end();
+  }
+}
+
+async function getFreePort() {
+  return await new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.unref();
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      server.close(() => resolve(address.port));
+    });
+  });
+}
+
+async function waitForServer(baseUrl, timeoutMs = 60000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (serverProcess && serverProcess.exitCode !== null) {
+      throw new Error(`Dev server exited early with code ${serverProcess.exitCode}\n${serverLogs}`);
+    }
+    try {
+      const response = await fetch(`${baseUrl}/_auth?mode=signup`);
+      if (response.status === 200) return;
+    } catch {
+      // Server not ready yet.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  throw new Error(`Timed out waiting for dev server\n${serverLogs}`);
+}
+
+function stopServer() {
+  if (!serverProcess) return;
+  if (isWindows) {
+    spawnSync('taskkill', ['/pid', String(serverProcess.pid), '/T', '/F'], { stdio: 'ignore' });
+  } else {
+    serverProcess.kill('SIGTERM');
+  }
+  serverProcess = null;
+}
+
+function updateCookieFromResponse(response) {
+  const cookies =
+    typeof response.headers.getSetCookie === 'function'
+      ? response.headers.getSetCookie()
+      : (response.headers.get('set-cookie') ? [response.headers.get('set-cookie')] : []);
+  for (const raw of cookies) {
+    const first = raw.split(';')[0] || '';
+    if (!first.startsWith('wiki_kb_auth_token=')) continue;
+    const value = first.slice('wiki_kb_auth_token='.length);
+    if (!value || /max-age=0/i.test(raw)) {
+      authCookie = '';
+      lastAuthCookieHeader = '';
+    } else {
+      authCookie = first;
+      lastAuthCookieHeader = raw;
+    }
+  }
+  return cookies;
+}
+
+function encodeRemoteArg(value) {
+  return Buffer.from(stringify(value), 'utf8').toString('base64url');
+}
+
+async function main() {
+  await truncatePublicTables();
+  assetsDir = await mkdtemp(path.join(os.tmpdir(), 'lolobase-smoke-assets-'));
+  const port = await getFreePort();
+  const base = `http://127.0.0.1:${port}`;
+  const env = {
+    ...process.env,
+    DATABASE_URL: databaseUrl,
+    WIKI_ASSETS_DIR: assetsDir,
+    HOST: '127.0.0.1',
+    PORT: String(port),
+    ORIGIN: base,
+    PGHOST: '127.0.0.1'
+  };
+
+  serverProcess = spawn(pnpmCommand, ['dev', '--port', String(port)], {
+    cwd: ROOT,
+    env,
+    shell: isWindows,
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  serverProcess.stdout?.on('data', (chunk) => {
+    serverLogs += chunk.toString();
+  });
+  serverProcess.stderr?.on('data', (chunk) => {
+    serverLogs += chunk.toString();
+  });
+
+  await waitForServer(base);
+  log(`Dev server ready at ${base} (database=${dbName})`);
+
+  const remoteMaps = new Map();
+  async function remoteMap(moduleName) {
+    if (remoteMaps.has(moduleName)) return remoteMaps.get(moduleName);
+    const source = await (
+      await fetch(`${base}/src/lib/remote/${moduleName}.remote.ts`)
+    ).text();
+    const map = {};
+    for (const match of source.matchAll(
+      /export const (\w+) = __remote\.(command|query)\('([^']+)'\)/g
+    )) {
+      map[match[1]] = { id: match[3], kind: match[2] };
+    }
+    if (Object.keys(map).length === 0) {
+      throw new Error(`Could not discover remote IDs for ${moduleName}.remote.ts`);
+    }
+    remoteMaps.set(moduleName, map);
+    return map;
+  }
+
+  async function callRemote(moduleName, exportName, arg) {
+    const map = await remoteMap(moduleName);
+    const entry = map[exportName];
+    if (!entry) throw new Error(`Remote export not found: ${moduleName}/${exportName}`);
+    const url = `${base}/_app/remote/${entry.id}`;
+    const headers = {
+      'x-sveltekit-pathname': '/_auth',
+      'x-sveltekit-search': ''
+    };
+    if (authCookie) headers.Cookie = authCookie;
+    let response;
+    if (entry.kind === 'command') {
+      headers['Content-Type'] = 'application/json';
+      response = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ payload: encodeRemoteArg(arg), refreshes: [] })
+      });
+    } else {
+      response = await fetch(`${url}?payload=${encodeRemoteArg(arg)}`, {
+        method: 'GET',
+        headers
+      });
+    }
+    updateCookieFromResponse(response);
+    const rawText = await response.text();
+    if (!response.ok) {
+      throw new Error(`${moduleName}/${exportName} HTTP ${response.status}: ${rawText.slice(0, 300)}`);
+    }
+    const json = JSON.parse(rawText);
+    if (json.type === 'error') {
+      throw new Error(`${moduleName}/${exportName} error: ${JSON.stringify(json.error)}`);
+    }
+    const decoded = parse(json.data);
+    return decoded?._;
+  }
+
+  async function get(pathname, options = {}) {
+    const headers = { ...(options.headers || {}) };
+    if (options.cookie !== false && authCookie) headers.Cookie = authCookie;
+    return await fetch(`${base}${pathname}`, {
+      method: options.method || 'GET',
+      headers,
+      body: options.body,
+      redirect: options.redirect || 'manual'
+    });
+  }
+
+  const email = `smoke-${Date.now()}@example.com`;
+  const password = 'SmokeTestPass123!';
+
+  // 1. Auth: signup / logout / login, cookie flags, route protection.
+  let signedUpUser = null;
+  await check('signup/login/logout + session cookie', async () => {
+    const anonHome = await fetch(`${base}/`, { redirect: 'manual' });
+    assert(anonHome.status === 303, `anonymous / expected 303, got ${anonHome.status}`);
+    const signupResponse = await callRemote('auth', 'signUpCommand', {
+      name: 'Smoke Admin',
+      email,
+      password
+    });
+    signedUpUser = signupResponse;
+    assert(signedUpUser?.email === email, 'signup did not return user');
+    assert(authCookie.startsWith('wiki_kb_auth_token='), 'signup did not set auth cookie');
+    assert(/HttpOnly/i.test(lastAuthCookieHeader), 'auth cookie must be HttpOnly');
+    const homeAuthed = await get('/home');
+    assert(homeAuthed.status === 200, `authenticated /home expected 200, got ${homeAuthed.status}`);
+
+    await callRemote('auth', 'signOutUserCommand', undefined);
+    assert(!authCookie, 'signout did not clear auth cookie');
+    const homeAfterSignOut = await get('/home', { cookie: false });
+    assert(
+      homeAfterSignOut.status === 303,
+      `signed-out /home expected 303, got ${homeAfterSignOut.status}`
+    );
+
+    const signInUser = await callRemote('auth', 'signInCommand', { email, password });
+    assert(signInUser?.email === email, 'login did not return user');
+    assert(authCookie.startsWith('wiki_kb_auth_token='), 'login did not set auth cookie');
+    assert(/HttpOnly/i.test(lastAuthCookieHeader), 'login auth cookie must be HttpOnly');
+    const homeAgain = await get('/home');
+    assert(homeAgain.status === 200, `re-login /home expected 200, got ${homeAgain.status}`);
+    assert(signedUpUser.role === 'admin', `first user expected admin, got ${signedUpUser.role}`);
+  });
+
+  // 2. Page create + edit.
+  await check('create/edit page', async () => {
+    const created = await callRemote('pages', 'createPageCommand', {
+      path: 'smoke/postgresql',
+      title: 'Smoke PostgreSQL',
+      description: 'Smoke test page',
+      icon: '',
+      content: '# Smoke\n\nCreated by smoke-test.',
+      tags: ['smoke', 'postgres'],
+      publishState: 'published',
+      reason: 'Smoke create'
+    });
+    assert(created?.path === 'smoke/postgresql', 'createPage did not return expected path');
+    assert(created?.versionCount === 1, `expected versionCount 1, got ${created?.versionCount}`);
+
+    const updated = await callRemote('pages', 'updatePageCommand', {
+      currentPath: 'smoke/postgresql',
+      path: 'smoke/postgresql',
+      title: 'Smoke PostgreSQL Updated',
+      description: 'Edited by smoke test',
+      icon: '',
+      content: '# Smoke Updated\n\nEdited by smoke-test.',
+      tags: ['smoke'],
+      publishState: 'published',
+      reason: 'Smoke edit'
+    });
+    assert(updated?.title === 'Smoke PostgreSQL Updated', 'updatePage did not update title');
+    assert(updated?.versionCount === 2, `expected versionCount 2, got ${updated?.versionCount}`);
+    const fetched = await callRemote('pages', 'fetchPageByPath', 'smoke/postgresql');
+    assert(fetched?.title === 'Smoke PostgreSQL Updated', 'fetchPageByPath lost update');
+  });
+
+  // 3. Version history + diff.
+  await check('version history/diff', async () => {
+    const history = await callRemote('versions', 'fetchPageHistory', 'smoke/postgresql');
+    const versions = history?.versions || [];
+    assert(versions.length === 2, `expected 2 versions, got ${versions.length}`);
+    const v1 = versions.find((v) => v.versionNumber === 1);
+    const v2 = versions.find((v) => v.versionNumber === 2);
+    assert(v1 && v2, 'expected version 1 and 2');
+    const diff = await callRemote('versions', 'fetchVersionDiff', {
+      fromVersionId: v1.id,
+      toVersionId: v2.id
+    });
+    assert(diff, 'version diff returned empty result');
+  });
+
+  // 4. Kanban move via service-backed remote command.
+  await check('kanban task move', async () => {
+    const boards = await callRemote('kanban', 'fetchKanbanBoards', undefined);
+    assert(Array.isArray(boards) && boards.length > 0, 'no Kanban boards returned');
+    const board = boards[0];
+    assert(board.columns.length >= 2, 'default board needs at least 2 columns');
+    const fromColumn = board.columns[0].id;
+    const toColumn = board.columns[1].id;
+    const task = await callRemote('kanban', 'createKanbanTaskCommand', {
+      boardId: board.id,
+      columnId: fromColumn,
+      title: 'Smoke Kanban Task',
+      description: 'Move me',
+      priority: 'medium',
+      dueDate: '',
+      tags: [],
+      assigneeId: '',
+      assigneeName: '',
+      checklist: [],
+      linkedPagePath: '',
+      linkedNoteId: ''
+    });
+    assert(task?.id, 'create task returned no id');
+    const moved = await callRemote('kanban', 'moveKanbanTaskCommand', {
+      id: task.id,
+      targetColumnId: toColumn,
+      targetIndex: 0
+    });
+    const movedTask = (moved?.tasks || []).find((item) => item.id === task.id);
+    assert(movedTask?.columnId === toColumn, 'task was not moved to target column');
+  });
+
+  // 5. Asset multipart upload + secured download headers.
+  let uploadedAsset = null;
+  await check('asset multipart upload/download headers', async () => {
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+      0x89
+    ]);
+    const form = new FormData();
+    form.append('file', new Blob([pngBytes], { type: 'image/png' }), 'smoke.png');
+    const uploadResponse = await fetch(`${base}/_api/assets`, {
+      method: 'POST',
+      headers: { Cookie: authCookie },
+      body: form
+    });
+    assert(uploadResponse.status === 201, `asset upload expected 201, got ${uploadResponse.status}`);
+    uploadedAsset = await uploadResponse.json();
+    assert(uploadedAsset.id && uploadedAsset.mimeType === 'image/png', 'unexpected asset response');
+
+    const download = await fetch(`${base}${uploadedAsset.url}`, {
+      headers: { Cookie: authCookie }
+    });
+    assert(download.status === 200, `asset download expected 200, got ${download.status}`);
+    assert(
+      download.headers.get('content-security-policy') === "default-src 'none'; sandbox",
+      'asset CSP header missing'
+    );
+    assert(download.headers.get('x-content-type-options') === 'nosniff', 'nosniff missing');
+    assert(/^inline;/i.test(download.headers.get('content-disposition') || ''), 'safe image should inline');
+    const downloaded = Buffer.from(await download.arrayBuffer());
+    assert(downloaded.equals(pngBytes), 'downloaded bytes differ from upload');
+
+    const svgForm = new FormData();
+    svgForm.append(
+      'file',
+      new Blob(['<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'], {
+        type: 'image/svg+xml'
+      }),
+      'evil.svg'
+    );
+    const svgResponse = await fetch(`${base}/_api/assets`, {
+      method: 'POST',
+      headers: { Cookie: authCookie },
+      body: svgForm
+    });
+    assert(svgResponse.status === 400, `SVG upload expected 400, got ${svgResponse.status}`);
+  });
+
+  // 6. Backup export.
+  await check('backup export', async () => {
+    const response = await get('/_api/backup');
+    assert(response.status === 200, `backup expected 200, got ${response.status}`);
+    const backup = await response.json();
+    assert(backup.formatVersion === 3, `unexpected backup formatVersion ${backup.formatVersion}`);
+    assert(backup.workspaceSlug === 'default', 'unexpected backup workspaceSlug');
+    assert(
+      backup.pages.some((page) => page.path === 'smoke/postgresql'),
+      'backup missing smoke page'
+    );
+    const serialized = JSON.stringify(backup);
+    assert(!/passwordHash|password_hash|WIKI_SESSION_SECRET|WIKI_ADMIN_PASSPHRASE/.test(serialized), 'backup leaked sensitive fields');
+  });
+
+  // 7. MCP token issue + tools/list + tools/call.
+  await check('MCP token + tools/list + tools/call', async () => {
+    const issued = await callRemote('mcp', 'createMcpTokenCommand', {
+      name: 'Smoke Agent',
+      workspaceId: 'default',
+      scopes: ['mcp:read', 'mcp:write', 'pages:read', 'pages:write'],
+      expirationPreset: '1h',
+      customExpiresAt: ''
+    });
+    assert(issued?.plaintextToken?.startsWith('wkb_'), 'MCP token not issued');
+    const headers = {
+      Authorization: `Bearer ${issued.plaintextToken}`,
+      'Content-Type': 'application/json'
+    };
+    const anonMcp = await fetch(`${base}/_mcp`);
+    assert(anonMcp.status === 401, `anonymous /_mcp expected 401, got ${anonMcp.status}`);
+    const listResponse = await fetch(`${base}/_mcp`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+    });
+    assert(listResponse.status === 200, `MCP tools/list expected 200, got ${listResponse.status}`);
+    const listJson = await listResponse.json();
+    const toolNames = (listJson.result?.tools || []).map((tool) => tool.name);
+    assert(toolNames.includes('get_agent_guide'), 'MCP tool list missing get_agent_guide');
+    assert(toolNames.includes('list_pages'), 'MCP tool list missing list_pages');
+    assert(toolNames.includes('get_page'), 'MCP tool list missing get_page');
+
+    const callResponse = await fetch(`${base}/_mcp`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'get_page', arguments: { path: 'smoke/postgresql' } }
+      })
+    });
+    assert(callResponse.status === 200, `MCP tools/call expected 200, got ${callResponse.status}`);
+    const callJson = await callResponse.json();
+    assert(!callJson.result?.isError, `MCP get_page failed: ${JSON.stringify(callJson.result)}`);
+    const toolText = callJson.result?.content?.[0]?.text || '';
+    assert(toolText.includes('Smoke PostgreSQL Updated'), 'MCP get_page did not return edited page');
+    assert(toolText.includes('Edited by smoke-test.'), 'MCP get_page missing page content');
+  });
+
+  // 8. UI route reachability + clear manual items (no Playwright installed).
+  await check('core UI routes reachable', async () => {
+    for (const route of ['/', '/home', '/_auth?mode=signup', '/_draw', '/_kanban', '/_reviews', '/_tokens', '/_settings']) {
+      const response = await get(route);
+      assert(
+        response.status === 200,
+        `authenticated ${route} expected 200, got ${response.status}`
+      );
+    }
+  });
+
+  await check('signout at end clears session', async () => {
+    await callRemote('auth', 'signOutUserCommand', undefined);
+    assert(!authCookie, 'final signout did not clear cookie');
+    const response = await get('/home', { cookie: false });
+    assert(response.status === 303, `post-logout /home expected 303, got ${response.status}`);
+  });
+
+  const packageJson = JSON.parse(
+    await (await import('node:fs/promises')).readFile(path.join(ROOT, 'package.json'), 'utf8')
+  );
+  const hasPlaywright = JSON.stringify({ ...packageJson.dependencies, ...packageJson.devDependencies }).includes(
+    'playwright'
+  );
+  log('Manual/browser-only items (no Playwright dependency installed; cannot be verified headless by this script):');
+  log('  - Excalidraw canvas draw/drag/import/export UI and visual Kroki/PlantUML network rendering.');
+  log('  - Real browser drag-and-drop Kanban UI/WIP badge/task detail sheet.');
+  log('  - Browser file-drop asset UI and download button UX.');
+  log('  - External MCP client connection using the generated token snippet.');
+  if (hasPlaywright) log('  NOTE: Playwright is present in package.json; consider adding headless UI specs.');
+}
+
+let exitCode = 0;
+try {
+  await main();
+} catch (error) {
+  fail('smoke bootstrap', error);
+} finally {
+  stopServer();
+  if (assetsDir) {
+    await rm(assetsDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+  try {
+    // Reset lolobase_test back to the seeded baseline and verify schema again.
+    log('Resetting lolobase_test to seeded baseline...');
+    const reset = spawnSync(
+      pnpmCommand,
+      ['exec', 'vitest', 'run', 'src/lib/server/db/phase1-live.spec.ts', '--reporter=dot'],
+      {
+        cwd: ROOT,
+        env: { ...process.env, DATABASE_URL: databaseUrl },
+        shell: isWindows,
+        stdio: 'inherit'
+      }
+    );
+    if (reset.status !== 0) {
+      fail('post-smoke test DB reset', new Error(`phase1-live reset exited ${reset.status}`));
+    } else {
+      log('Test DB reset to seeded baseline.');
+    }
+  } catch (error) {
+    fail('post-smoke test DB reset', error);
+  }
+}
+
+const failed = checks.filter((item) => !item.ok);
+console.log('');
+console.log(`Smoke summary: ${checks.length - failed.length}/${checks.length} checks passed.`);
+if (failed.length > 0) {
+  console.error('Failed checks:');
+  for (const item of failed) console.error(` - ${item.name}: ${item.error}`);
+  exitCode = 1;
+}
+process.exit(exitCode);

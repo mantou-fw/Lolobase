@@ -1,66 +1,100 @@
 # Smoke Test Checklist
 
 Date: 2026-12-22
-Environment: Windows local PostgreSQL 17.12 (`127.0.0.1:5432`), `lolobase_test` for automated smoke, dev server via `pnpm dev --port 5173`.
+Environment: Windows local PostgreSQL 17 (`127.0.0.1:5432`), `lolobase_test` for automated smoke, temporary `pnpm dev` server managed by the script.
 
-## Automated Result Summary
+## Automated Smoke Command (Repeatable)
 
-- `lolobase_test` was dropped (public tables + `drizzle` schema) and rebuilt from zero via `bootstrapDb()`: **23 tables**, migrations **0000 → 0002** applied, extensions `pgcrypto` / `pg_trgm` / `vector` detected, seed baseline present.
-- `lolobase_dev` was checked non-destructively via `bootstrapDb()`: **23 tables**, **3 migrations**, extensions and seed present; no reset/truncate was run against dev.
-- Smoke session/MCP token was inserted only into `lolobase_test` via SQL (SHA-256 token hashes, no secrets committed).
-- Static auth/session checks use `Cookie: wiki_kb_auth_token=smoke_access_token_2026` on the local dev server; MCP checks use `Authorization: Bearer wkb_smoke_test_token_2026`.
+Run from the repository root:
 
-### HTTP smoke matrix (actual results)
+```powershell
+pnpm smoke
+```
 
-| Request | Result |
+`scripts/smoke-test.mjs`:
+
+- Refuses to run unless `DATABASE_URL` points to a database whose name contains `test` (local `.env` supplies `lolobase_test`).
+- Truncates public test tables, starts a temporary dev server on a free localhost port with a temporary `WIKI_ASSETS_DIR`, then lets bootstrap migrate/seed the baseline.
+- Uses the SvelteKit dev remote-function protocol and real HTTP endpoints; never prints or commits real credentials.
+- Stops the dev server, deletes temporary upload files, and resets `lolobase_test` to the seeded baseline via `src/lib/server/db/phase1-live.spec.ts`.
+- Prints a per-check PASS/FAIL summary and exits non-zero on any failure.
+
+Last local run result: **9/9 checks passed** (automated evidence below).
+
+### Automated result matrix (actual `pnpm smoke` output)
+
+| Check | Automated result |
 | --- | --- |
-| `GET /` anonymous | `303` redirect to auth |
-| `GET /_auth?mode=signup` anonymous | `200` |
-| `GET /_mcp` anonymous | `401` |
-| `GET /` authenticated | `200` |
-| `GET /home` authenticated | `200` |
-| `GET /w/default/home` authenticated | `200` |
-| `GET /_new`, `/_graph`, `/_search`, `/_history/home`, `/_draw`, `/_kanban`, `/_notes`, `/_assets`, `/_reviews`, `/_rbac`, `/_settings`, `/_tokens`, `/_workspaces`, `/_tags` authenticated | all `200` |
-| `GET /_api/backup` authenticated | `200`, JSON `formatVersion=3`, `workspaceSlug=default`, `pages=5`, `versions=5`, secret scan clean |
-| `POST /_mcp` with Bearer `tools/list` | `200`, 6 tools, includes `get_agent_guide` |
-| `POST /_mcp` with Bearer `tools/call` `list_pages` | `200`, `isError` absent, 5 pages returned |
+| 1. Auth signup / logout / login / session cookie | PASS — anonymous `/` → `303`, signup issues `wiki_kb_auth_token` cookie, authenticated `/home` → `200`, sign-out clears cookie and `/home` → `303`, sign-in restores session and `/home` → `200`; first account receives `admin` role |
+| 2. Create / edit page | PASS — `createPageCommand` creates `smoke/postgresql` v1; `updatePageCommand` updates title/content to v2; `fetchPageByPath` returns updated title |
+| 3. Version history / diff | PASS — `fetchPageHistory` returns 2 versions; `fetchVersionDiff` succeeds for v1→v2 |
+| 4. Kanban move (API/service level) | PASS — default board/task created via remote command, `moveKanbanTaskCommand` moves task to target column |
+| 5. Asset multipart upload + download headers | PASS — PNG multipart upload → `201`; download → `200` with `Content-Security-Policy: default-src 'none'; sandbox`, `X-Content-Type-Options: nosniff`, safe `inline` disposition, byte-for-byte match; SVG upload → `400` |
+| 6. Backup export | PASS — `GET /_api/backup` → `200`, `formatVersion=3`, `workspaceSlug=default`, includes smoke page, no password/secret fields |
+| 7. MCP token + tools/list + tools/call | PASS — `createMcpTokenCommand` issues `wkb_...`; anonymous `/_mcp` → `401`; Bearer `tools/list` → `200` includes `get_agent_guide`, `list_pages`, `get_page`; `tools/call get_page` returns edited smoke page content |
+| 8. Core UI route reachability | PASS — authenticated `/`, `/home`, `/_auth?mode=signup`, `/_draw`, `/_kanban`, `/_reviews`, `/_tokens`, `/_settings` → `200` |
+| 9. Final sign-out | PASS — cookie cleared and `/home` → `303` |
 
-> **Bug found and fixed during smoke:** the old `/_approvals` route returned 404 because SvelteKit reserves the `/_app` path prefix (`/_approvals` starts with `/_app`). The route was renamed to `/_reviews`; sidebar, command palette, editor redirect, MCP guide, and README references were updated and verified `200`.
+After smoke, `lolobase_test` was reset to the seeded baseline (phase1-live spec: 3 tests passed). `lolobase_dev` was not touched.
 
-## 8 Smoke Test Items
+## Remaining Manual / Browser-Only Items
 
-### 1. 登入 / RBAC
-- **Automated (passed):** anonymous `/` redirects to auth (`303`), `/_auth?mode=signup` renders (`200`), anonymous `/_mcp` rejects (`401`); authenticated cookie accesses `/`, `/home`, `/_rbac`, `/_tokens` (`200`); integration tests for signup/login/token verification/role assignment/path rules pass.
-- **Manual pending:** browser signup/login form, logout, provisioning a real session via form, changing a user role in `/_rbac` UI and observing path-rule filtering in the browser.
+Playwright is **not** installed in `package.json`, so these are explicitly manual (the smoke script lists them too):
 
-### 2. 建立與編輯 Page
-- **Automated (passed):** integration tests cover create/update/move/delete pages, tags, links, versions, and workspace isolation; `/_new` and `/home` return `200` on dev server.
-- **Manual pending:** create and edit a page through the browser editor form, verify rich Markdown/toolbar interactions and redirects.
+1. **Excalidraw canvas UI and external Kroki/PlantUML rendering**: draw/drag elements in `/_draw`, import/export `.excalidraw`/SVG, and verify live external Kroki rendering over the network (service-level rendering and URL generation are covered by Vitest).
+2. **Kanban real drag-and-drop UI**: drag cards across columns in `/_kanban`, verify Order/WIP badges and task detail sheet behavior (move API/service logic is covered by smoke + Vitest).
+3. **Browser asset drop UX**: drag-and-drop upload in `/_assets`, verify previews/list refresh and download button UX (multipart upload/download headers are covered by smoke).
+4. **External MCP client**: copy the one-time token snippet from `/_tokens` (never commit it) and connect from a real external MCP client (MCP JSON-RPC auth/tools are covered by smoke + Vitest).
+5. **RBAC visual UI**: sign in as a second user in a browser, change role in `/_rbac`, and observe sidebar/page-rule filtering (service/guard/MCP policy is covered by Vitest).
 
-### 3. 版本 Diff
-- **Automated (passed):** integration tests cover page version history, line diff, restore, and version numbering; `/_history/home` returns `200`.
-- **Manual pending:** open `/_history/home` in browser, inspect visual diff highlighting, and click restore.
+## Copy-Paste Acceptance Checklist
 
-### 4. Excalidraw 畫圖與 Kroki 圖表
-- **Automated (passed):** service tests cover Excalidraw scene create/update/delete, server-side SVG rendering, markdown embed recognition, Mermaid/KaTeX rendering, and Kroki URL generation; `/_draw` returns `200`.
-- **Manual pending:** draw/drag elements in the Excalidraw canvas, import/export `.excalidraw`/SVG, and verify external Kroki/PlantUML rendering over the network (not automated; depends on network/Kroki availability).
+```powershell
+# 0) Ensure .env has DATABASE_URL pointing to lolobase_test (never production/dev).
+pnpm install
+pnpm run check
+pnpm exec drizzle-kit check
+pnpm test
+pnpm run build
+pnpm smoke
 
-### 5. Kanban 拖拉
-- **Automated (passed):** repo tests cover fractional ordering, in-column/cross-column moves, automatic rebalance on precision exhaustion, transaction rollback, column key migration and workspace isolation; integration tests cover board/task CRUD, column removal reassignment, unified search, and note extraction; `/_kanban` returns `200`.
-- **Manual pending:** real browser drag-and-drop across columns/reordering, WIP badge display, and task detail sheet editing.
+# 1) Manual browser spot-check (optional, start server separately):
+pnpm dev --port 5173
+#   - Open http://127.0.0.1:5173/_auth?mode=signup
+#   - Sign up, sign out, sign in, change a role in /_rbac
+#   - Create/edit a page and inspect /_history/<path> diff
+#   - Try /_draw canvas + import/export; optionally verify Kroki rendering with network
+#   - Drag a task in /_kanban and inspect task details
+#   - Upload a PNG and an SVG in /_assets (PNG accepted, SVG rejected 400)
+#   - Download /_settings backup JSON
+#   - Create a short-lived token in /_tokens and call /_mcp from an external client
 
-### 6. `_assets` 上傳
-- **Automated (passed):** asset repo tests cover create/list/count/find/delete and workspace isolation; `/_assets` returns `200`.
-- **Manual pending:** drop/upload image & document files in browser, verify disk persistence under `WIKI_ASSETS_DIR`, and download through `/_api/assets/<id>` (live multipart upload was not automated).
+# 2) Credential hygiene when testing manually:
+#   - Use environment variables or your password manager; never paste real tokens into docs/commits.
+#   - Example environment placeholders:
+#     $env:SMOKE_SESSION_TOKEN = '<paste session cookie value>'
+#     $env:SMOKE_MCP_TOKEN = '<paste wkb_... token>'
+#   - Use a throwaway test database/user for manual sessions and revoke tokens after testing.
+```
 
-### 7. `_backup` 匯出
-- **Automated (passed):** `GET /_api/backup` with authenticated session returned `200` valid JSON (`formatVersion=3`, `workspaceSlug=default`, 5 pages, 5 versions) with no secret/password fields; integration test `createWorkspaceBackup` passes.
-- **Manual pending:** click the download button in `/_settings` and inspect the downloaded file in a browser.
+## Infrastructure Checks (Non-Destructive Local)
 
-### 8. `_mcp` 工具呼叫
-- **Automated (passed):** anonymous `/_mcp` → `401`; Bearer `tools/list` → `200` with 6 tools (including `get_agent_guide`); Bearer `tools/call` `list_pages` → `200` with 5 pages and no `isError`; integration tests cover expiring/revoked/scoped tokens, RBAC path filtering, JSON-RPC initialize/prompts/resources/tools.
-- **Manual pending:** create a token in `/_tokens` UI, copy the generated client snippet, and connect from a real external MCP client.
+```powershell
+# PowerShell parser
+$errors = $null; $tokens = $null
+[System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts\deploy-proxmox.ps1'), [ref]$tokens, [ref]$errors) | Out-Null
+if ($errors.Count -gt 0) { $errors | ForEach-Object { $_.Message }; exit 1 }
 
-## Notes
-- For manual items, restart with `pnpm dev`, sign in as a local user (or create a fresh account on a reset test database), and use `lolobase_test` via `.env`.
-- Live test data inserted for this smoke run lives only in `lolobase_test`; `lolobase_dev` was not reset or polluted with smoke users/tokens.
+# Bash syntax (Git Bash on Windows)
+& 'C:\Program Files\Git\bin\bash.exe' -n scripts/remote-install.sh
+& 'C:\Program Files\Git\bin\bash.exe' -n scripts/provision-postgres.sh
+& 'C:\Program Files\Git\bin\bash.exe' -n scripts/provision-app-host.sh
+
+# Terraform (requires Terraform CLI; not installed on this Windows workstation at batch B time)
+terraform -chdir=infra/terraform init
+terraform -chdir=infra/terraform validate
+terraform -chdir=infra/terraform fmt -check
+terraform -chdir=infra/terraform plan
+```
+
+Terraform apply/remote deploy and live backup/restore drills are **not** run automatically; see `infra/terraform/README.md` for required validation, restore drill (`pg_restore`), off-host backup, firewall/TLS/encryption notes.

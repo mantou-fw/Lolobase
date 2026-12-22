@@ -29,6 +29,9 @@ type UserExecutor = Database | DbTransaction;
 
 const ACCESS_TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 7;
 const PASSWORD_KEY_LENGTH = 64;
+const REGISTRATION_LOCK_KEY = 20261223;
+// Valid scrypt-shaped dummy hash used to equalize sign-in timing for unknown emails.
+const DUMMY_PASSWORD_HASH = `scrypt$${'0'.repeat(32)}$${'0'.repeat(PASSWORD_KEY_LENGTH * 2)}`;
 
 const scryptAsync = promisify(scryptCallback) as (
 	password: string | Buffer,
@@ -281,6 +284,70 @@ export async function signupNativeUser(input: {
 	}
 }
 
+/**
+ * First-user-safe registration: an xact advisory lock serializes concurrent
+ * signups so only one first account can be auto-promoted to admin.
+ */
+export async function registerNativeUser(input: {
+	email: string;
+	name: string;
+	password: string;
+	avatarColor: string;
+}): Promise<NativeAuthResult> {
+	const email = normalizeEmail(input.email);
+	const passwordHash = await hashNativePassword(input.password);
+	const now = new Date();
+	await getDb();
+
+	try {
+		return await withTx(async (tx) => {
+			await tx.execute(sql`SELECT pg_advisory_xact_lock(${REGISTRATION_LOCK_KEY})`);
+			const [countRow] = await tx
+				.select({ count: sql<number>`count(*)::int` })
+				.from(users);
+			const role: UserRole = Number(countRow?.count ?? 0) === 0 ? 'admin' : 'editor';
+			const workspaceId = await requireWorkspaceIdBySlug(tx, DEFAULT_WORKSPACE_SLUG);
+			const [created] = await tx
+				.insert(users)
+				.values({
+					email,
+					name: input.name,
+					role,
+					passwordHash,
+					avatarColor: input.avatarColor,
+					createdAt: now,
+					updatedAt: now
+				})
+				.returning();
+			if (!created) throw new Error('Failed to register user');
+
+			const roleId = await resolveRoleIdBySlug(tx, role, workspaceId);
+			await tx
+				.insert(workspaceMembers)
+				.values({
+					workspaceId,
+					userId: created.id,
+					roleId,
+					joinedAt: now,
+					createdAt: now,
+					updatedAt: now
+				})
+				.onConflictDoUpdate({
+					target: [workspaceMembers.workspaceId, workspaceMembers.userId],
+					set: { roleId, updatedAt: now }
+				});
+
+			const accessToken = await insertSessionToken(tx, created.id, workspaceId, now);
+			return { accessToken, user: toPublicUser(created) };
+		});
+	} catch (error) {
+		if (isUniqueViolation(error)) {
+			throw new Error('An account with this email already exists');
+		}
+		throw error;
+	}
+}
+
 export async function signinNativeUser(
 	email: string,
 	password: string
@@ -294,6 +361,12 @@ export async function signinNativeUser(
 		.limit(1);
 
 	if (!row) {
+		// Perform the same scrypt work for unknown emails to avoid a user-enumeration timing oracle.
+		await verifyNativePassword(password, DUMMY_PASSWORD_HASH);
+		throw new Error('Invalid email or password');
+	}
+	if (!row.passwordHash) {
+		await verifyNativePassword(password, DUMMY_PASSWORD_HASH);
 		throw new Error('Invalid email or password');
 	}
 	const passwordValid = await verifyNativePassword(password, row.passwordHash);

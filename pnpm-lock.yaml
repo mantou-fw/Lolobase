@@ -75,6 +75,9 @@ importers:
       cn:
         specifier: ^0.5.2
         version: 0.5.2
+      devalue:
+        specifier: 6.0.4
+        version: 6.0.4
       drizzle-kit:
         specifier: ^0.31.11
         version: 0.31.11

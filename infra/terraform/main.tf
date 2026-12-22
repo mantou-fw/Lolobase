@@ -69,5 +69,9 @@ resource "proxmox_virtual_environment_container" "wiki_kb" {
       operating_system,
       initialization[0].user_account
     ]
+    precondition {
+      condition     = !var.enforce_encrypted_storage || var.ct_datastore_encrypted
+      error_message = "Encrypted storage is enforced but ct_datastore_encrypted is false. Put the LXC disk on LUKS/encrypted ZFS storage and attest ct_datastore_encrypted = true, or disable enforce_encrypted_storage for non-production labs."
+    }
   }
 }

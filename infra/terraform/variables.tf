@@ -6,8 +6,8 @@ variable "proxmox_endpoint" {
 
 variable "proxmox_insecure" {
   type        = bool
-  description = "Allow self-signed TLS certificate on local Proxmox VE"
-  default     = true
+  description = "Allow self-signed TLS certificate on local Proxmox VE (insecure; prefer a trusted certificate and keep false)"
+  default     = false
 }
 
 variable "proxmox_api_token" {
@@ -122,6 +122,72 @@ variable "provision_postgres" {
   type        = bool
   description = "Run the PostgreSQL + pgvector provisioning script against the container"
   default     = true
+}
+
+variable "wiki_node_major" {
+  type        = number
+  description = "Node.js major version installed on the host (must satisfy package.json engines >=22)"
+  default     = 22
+  validation {
+    condition     = var.wiki_node_major >= 22
+    error_message = "wiki_node_major must be at least 22 to match package.json engines."
+  }
+}
+
+variable "wiki_port" {
+  type        = number
+  description = "HTTP/MCP application port exposed by the LXC firewall"
+  default     = 3000
+  validation {
+    condition     = var.wiki_port >= 1 && var.wiki_port <= 65535
+    error_message = "wiki_port must be a valid TCP port."
+  }
+}
+
+variable "postgres_ssl_mode" {
+  type        = string
+  description = "Default PG_SSL_MODE written only when /etc/wiki-kb/env has no PG_SSL_MODE yet; set require/verify-full for remote databases"
+  default     = "disable"
+  validation {
+    condition     = contains(["disable", "prefer", "require", "verify-full"], var.postgres_ssl_mode)
+    error_message = "postgres_ssl_mode must be one of disable, prefer, require, verify-full."
+  }
+}
+
+variable "postgres_backup_offhost_dir" {
+  type        = string
+  description = "Optional mounted off-host directory for an additional backup copy (e.g. NFS/SMB mount inside the LXC). Empty = local LXC backups only."
+  default     = ""
+}
+
+variable "ssh_allowed_source" {
+  type        = string
+  description = "Source CIDR allowed to reach SSH (22/tcp) on the LXC"
+  default     = "0.0.0.0/0"
+}
+
+variable "app_allowed_source" {
+  type        = string
+  description = "Source CIDR allowed to reach the Lolobase HTTP/MCP port"
+  default     = "0.0.0.0/0"
+}
+
+variable "postgres_allowed_source" {
+  type        = string
+  description = "Optional source CIDR allowed to reach PostgreSQL 5432 (only needed for a separate app host). Empty blocks external 5432; the local app uses loopback."
+  default     = ""
+}
+
+variable "ct_datastore_encrypted" {
+  type        = bool
+  description = "Operator attestation that ct_datastore is backed by encrypted storage (LUKS or encrypted ZFS). Enforced when enforce_encrypted_storage=true."
+  default     = false
+}
+
+variable "enforce_encrypted_storage" {
+  type        = bool
+  description = "Fail plan unless ct_datastore_encrypted is true (recommended for production)"
+  default     = false
 }
 
 variable "postgres_db_name" {

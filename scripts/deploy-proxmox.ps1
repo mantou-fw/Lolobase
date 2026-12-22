@@ -15,9 +15,15 @@ function Invoke-Step {
 		[scriptblock]$Action
 	)
 	Write-Host "`n==> $Label" -ForegroundColor Cyan
+	# Reset before invoking so pure PowerShell scriptblocks do not inherit a
+	# previous native exit code (or $null) and fail falsely.
+	$global:LASTEXITCODE = 0
+	$stepSucceeded = $true
 	& $Action
-	if ($LASTEXITCODE -ne 0) {
-		throw "Step failed with exit code ${LASTEXITCODE}: $Label"
+	if (-not $?) { $stepSucceeded = $false }
+	$exitCode = $global:LASTEXITCODE
+	if (-not $stepSucceeded -or ($null -ne $exitCode -and $exitCode -ne 0)) {
+		throw "Step failed (exit code ${exitCode}): $Label"
 	}
 }
 
@@ -58,12 +64,14 @@ try {
 		Write-Host "`n==> Skipping local CI checks (-SkipChecks)" -ForegroundColor Yellow
 	}
 
-	Invoke-Step 'Validate PostgreSQL + pgvector provisioning scripts' {
+	Invoke-Step 'Validate PostgreSQL + pgvector and host bootstrap scripts' {
 		$pgScript = Join-Path $RepoRoot 'scripts\provision-postgres.sh'
+		$hostScript = Join-Path $RepoRoot 'scripts\provision-app-host.sh'
 		$installScript = Join-Path $RepoRoot 'scripts\remote-install.sh'
 		if (-not (Test-Path $pgScript)) { throw "Missing PostgreSQL provisioning script: $pgScript" }
+		if (-not (Test-Path $hostScript)) { throw "Missing host bootstrap script: $hostScript" }
 		if (-not (Test-Path $installScript)) { throw "Missing remote install script: $installScript" }
-		Write-Host '  scripts/provision-postgres.sh and scripts/remote-install.sh present'
+		Write-Host '  scripts/provision-postgres.sh, provision-app-host.sh, and remote-install.sh present'
 	}
 
 	if ($ApplyInfra) {
@@ -95,10 +103,10 @@ try {
 		}
 	}
 
-	Write-Host "`n==> Atomic stage, PostgreSQL + pgvector provisioning, swap, and restart wiki-kb in CT $CtId" -ForegroundColor Cyan
-	# remote-install.sh runs scripts/provision-postgres.sh (installs PostgreSQL + pgvector, creates DB/role/extensions,
-	# writes DATABASE_URL/PG_* into /etc/wiki-kb/env, and installs the compressed pg_dump cron).
-	$remoteCmd = "pct push $CtId /tmp/wiki-kb-deploy.tar.gz /tmp/wiki-kb-deploy.tar.gz && rm -f /tmp/wiki-kb-deploy.tar.gz && pct exec $CtId -- bash -c 'rm -rf /opt/wiki-kb-staging && mkdir -p /opt/wiki-kb-staging && tar -xzf /tmp/wiki-kb-deploy.tar.gz -C /opt/wiki-kb-staging && rm -f /tmp/wiki-kb-deploy.tar.gz && sed -i s/\x0d$// /opt/wiki-kb-staging/scripts/remote-install.sh && bash /opt/wiki-kb-staging/scripts/remote-install.sh'"
+	Write-Host "`n==> Stage release, provision PostgreSQL + pgvector, swap with rollback, restart wiki-kb in CT $CtId" -ForegroundColor Cyan
+	# remote-install.sh runs the root-owned copy of provision-postgres.sh, keeps app scripts root-owned,
+	# writes safe /etc/wiki-kb/env values, and rolls back build/scripts on failed local health checks.
+	$remoteCmd = "pct push $CtId /tmp/wiki-kb-deploy.tar.gz /tmp/wiki-kb-deploy.tar.gz && rm -f /tmp/wiki-kb-deploy.tar.gz && pct exec $CtId -- bash -c 'rm -rf /opt/wiki-kb-staging && mkdir -p /opt/wiki-kb-staging && tar -xzf /tmp/wiki-kb-deploy.tar.gz -C /opt/wiki-kb-staging && rm -f /tmp/wiki-kb-deploy.tar.gz && chown -R root:root /opt/wiki-kb-staging && chmod -R go-w /opt/wiki-kb-staging && sed -i s/\x0d$// /opt/wiki-kb-staging/scripts/remote-install.sh && WIKI_PORT=$Port bash /opt/wiki-kb-staging/scripts/remote-install.sh'"
 	$remoteOutput = ssh -o BatchMode=yes $ProxmoxHost $remoteCmd
 	$remoteExit = $LASTEXITCODE
 	$remoteOutput | ForEach-Object { Write-Host $_ }
@@ -135,9 +143,10 @@ try {
 		throw "Health check failed (root=$rootCode, auth=$authCode, mcp=$mcpCode)"
 	}
 
-	Write-Host "`nZero-downtime deploy succeeded!" -ForegroundColor Green
+	Write-Host "`nRolling deploy succeeded!" -ForegroundColor Green
 	Write-Host "  Web URL:      $baseUrl"
 	Write-Host "  MCP Endpoint: $baseUrl/_mcp"
+	Write-Host '  Note: service restart causes a brief interruption; remote-install rolls back on failed health checks.'
 } finally {
 	Pop-Location
 }

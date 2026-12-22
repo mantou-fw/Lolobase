@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { sql } from 'drizzle-orm';
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { ExtractTablesWithRelations } from 'drizzle-orm';
 import type { PgTransaction } from 'drizzle-orm/pg-core';
@@ -135,12 +137,47 @@ export const db: Database = new Proxy({} as Database, {
 	}
 });
 
+interface TransactionContext {
+	tx: DbTransaction;
+	savepointCounter: { value: number };
+}
+
+const transactionStorage = new AsyncLocalStorage<TransactionContext>();
+
 /**
  * Runs `fn` inside a PostgreSQL transaction. Drizzle issues BEGIN on entry,
  * COMMIT when the callback resolves, and ROLLBACK if it throws or rejects.
+ *
+ * Nested calls reuse the active transaction and are isolated with SAVEPOINTs
+ * instead of opening a second pooled connection (which can deadlock).
  */
 export async function withTx<T>(fn: (tx: DbTransaction) => Promise<T>): Promise<T> {
-	return getDb().transaction(async (tx) => fn(tx as DbTransaction));
+	const existing = transactionStorage.getStore();
+	if (existing) {
+		const savepoint = `lolobase_sp_${++existing.savepointCounter.value}`;
+		await existing.tx.execute(sql.raw(`SAVEPOINT ${savepoint}`));
+		try {
+			const result = await fn(existing.tx);
+			await existing.tx.execute(sql.raw(`RELEASE SAVEPOINT ${savepoint}`));
+			return result;
+		} catch (error) {
+			try {
+				await existing.tx.execute(sql.raw(`ROLLBACK TO SAVEPOINT ${savepoint}`));
+				await existing.tx.execute(sql.raw(`RELEASE SAVEPOINT ${savepoint}`));
+			} catch {
+				// Preserve the original nested error; outer transaction can still roll back.
+			}
+			throw error;
+		}
+	}
+	return getDb().transaction(async (tx) => {
+		const txTyped = tx as DbTransaction;
+		const context: TransactionContext = {
+			tx: txTyped,
+			savepointCounter: { value: 0 }
+		};
+		return transactionStorage.run(context, () => fn(txTyped));
+	});
 }
 
 /** Opens a trivial query and returns the PostgreSQL server version string. */

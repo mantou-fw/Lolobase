@@ -160,15 +160,22 @@ export async function saveUploadedAsset(
 
 	await fs.writeFile(targetPath, bytes);
 
-	const created = await insertAsset({
-		workspaceId,
-		fileName: cleanFileName,
-		storedName,
-		mimeType,
-		kind: classifyAssetKind(mimeType),
-		sizeBytes: bytes.byteLength,
-		createdAt: new Date().toISOString()
-	});
+	let created;
+	try {
+		created = await insertAsset({
+			workspaceId,
+			fileName: cleanFileName,
+			storedName,
+			mimeType,
+			kind: classifyAssetKind(mimeType),
+			sizeBytes: bytes.byteLength,
+			createdAt: new Date().toISOString()
+		});
+	} catch (error) {
+		// Never leave an orphan file on disk if the database insert fails.
+		await fs.rm(targetPath, { force: true }).catch(() => undefined);
+		throw error;
+	}
 
 	return toPublicAsset(created);
 }
@@ -206,8 +213,10 @@ export async function removeAsset(
 
 	const { assetsDir } = getServerConfig();
 	const targetPath = resolveSafeAssetPath(assetsDir, row.storedName);
-	await fs.rm(targetPath, { force: true });
+	// Remove the DB row first: if deletion fails the file remains recoverable;
+	// once committed, best-effort delete the stored blob.
 	await deleteAssetById(row.id, workspaceId);
+	await fs.rm(targetPath, { force: true });
 
 	return { deletedId: row.id };
 }

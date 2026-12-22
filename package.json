@@ -3,6 +3,9 @@
 	"version": "0.0.1",
 	"private": true,
 	"type": "module",
+	"engines": {
+		"node": ">=22"
+	},
 	"imports": {
 		"#lib": "./src/lib/index.js",
 		"#lib/*": "./src/lib/*"
@@ -17,6 +20,7 @@
 		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
 		"test:unit": "vitest",
 		"test": "npm run test:unit -- --run",
+		"smoke": "node scripts/smoke-test.mjs",
 		"deploy:proxmox": "powershell -ExecutionPolicy Bypass -File scripts/deploy-proxmox.ps1",
 		"infra:plan": "terraform -chdir=infra/terraform plan",
 		"infra:apply": "terraform -chdir=infra/terraform apply"
@@ -35,6 +39,7 @@
 		"@types/sanitize-html": "^2.16.2",
 		"bits-ui": "^2.24.0",
 		"cn": "^0.5.2",
+		"devalue": "6.0.4",
 		"drizzle-kit": "^0.31.11",
 		"shadcn-svelte": "^1.8.2",
 		"svelte": "^5.57.3",

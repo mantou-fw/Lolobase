@@ -55,15 +55,17 @@ src/
 │   ├── remote/                # Thin SvelteKit Remote Functions (*.remote.ts)
 │   └── components/            # Modular shadcn-svelte & domain UI components
 ├── routes/                    # Wiki views, /_ system views, /_mcp & /_api endpoints
-drizzle/                       # Drizzle SQL migrations (0000 → 0002) and snapshots
+drizzle/                       # Drizzle SQL migrations (0000 → 0003) and snapshots
 scripts/
 ├── start.mjs                  # Production runner
+├── smoke-test.mjs             # Repeatable HTTP/service smoke test against lolobase_test
 ├── migrate-surreal-to-pg.ts   # Rerunnable JSON backup migration → PostgreSQL
-├── deploy-proxmox.ps1         # Zero-downtime Proxmox deploy orchestrator
-├── remote-install.sh          # Remote install/update, PostgreSQL setup & backup cron
-└── provision-postgres.sh      # Shared PostgreSQL + pgvector + DB/role/extension provisioning
-infra/terraform/               # Declarative Proxmox LXC IaC + PostgreSQL provisioning
-docs/smoke-test.md             # Manual/automated smoke-test checklist
+├── deploy-proxmox.ps1         # Rolling Proxmox deploy orchestrator with rollback
+├── remote-install.sh          # Remote install/update, root-owned script checks, env & service
+├── provision-app-host.sh      # OS user wiki, Node >=22, pnpm, directories bootstrap
+└── provision-postgres.sh      # PostgreSQL + pgvector + DB/role/extensions + backups
+infra/terraform/               # Declarative Proxmox LXC, firewall, app/PostgreSQL provisioning
+docs/smoke-test.md             # Automated/manual smoke-test checklist & evidence
 ```
 
 ---
@@ -114,11 +116,12 @@ Open **http://127.0.0.1:5173** and create your first account (automatically gran
 ```bash
 pnpm dev             # Start local dev server
 pnpm test            # Run full Vitest suite (requires lolobase_test in .env/DATABASE_URL)
+pnpm smoke           # Repeatable smoke test (temp dev server + lolobase_test, resets DB after)
 pnpm check           # svelte-kit sync + svelte-check type checking
 pnpm exec drizzle-kit check  # Validate migration snapshots
 pnpm build           # Build production Node.js bundle (@sveltejs/adapter-node)
 pnpm start           # Run production server locally (scripts/start.mjs)
-pnpm deploy:proxmox  # CI gate, build locally, and zero-downtime deploy to Proxmox LXC
+pnpm deploy:proxmox  # CI gate, build, rolling deploy with health-check rollback
 pnpm infra:plan      # Preview Terraform Proxmox LXC changes
 pnpm infra:apply     # Apply Terraform Proxmox LXC changes
 ```
@@ -132,7 +135,7 @@ PostgreSQL-backed tests use the database in `DATABASE_URL` and reset **only** da
 pnpm test
 ```
 
-The suite covers domain logic, security, repository CRUD/workspace isolation, transactions/rebalance, search ranking/analytics, MCP tokens, and the SurrealDB JSON migration script. See [`docs/smoke-test.md`](docs/smoke-test.md) for the manual/automated smoke checklist.
+The suite covers domain logic, security, repository CRUD/workspace isolation, transactions/rebalance, search ranking/analytics, MCP tokens, migration safety, and infrastructure script invariants. See [`docs/smoke-test.md`](docs/smoke-test.md) for the automated smoke command (`pnpm smoke`) and remaining manual/browser checklist items.
 
 ---
 
@@ -144,7 +147,7 @@ All secrets are strictly **server-only** (`src/env.ts` → `$app/env/private`) a
 | --- | --- | --- |
 | `DATABASE_URL` | `postgres://lolobase:lolobase@localhost:5432/lolobase` | PostgreSQL connection string used by `pg` + Drizzle |
 | `PG_POOL_MAX` | `10` | Maximum connections in the `pg` pool |
-| `PG_SSL_MODE` | `disable` | PostgreSQL TLS mode: `disable`, `prefer`, `require`, `verify-full` |
+| `PG_SSL_MODE` | `disable` | PostgreSQL TLS mode: `disable`, `prefer`, `require`, `verify-full`. Use `require`/`verify-full` for remote databases; provisioning preserves an existing value. |
 | `PGVECTOR_ENABLED` | `true` | Enable pgvector embeddings/vector indexes (requires `vector` extension) |
 | `WIKI_ASSETS_DIR` | `./data/assets` | Local directory for uploaded files & images |
 | `WIKI_SESSION_SECRET` | *(auto-generated if empty)* | HMAC secret for passphrase session cookies |
@@ -193,19 +196,23 @@ Connected agents receive server `instructions`, built-in MCP prompts (`write_wik
 
 ---
 
-## Self-Hosting on Proxmox (Terraform + Zero-Downtime Deploy)
+## Self-Hosting on Proxmox (Terraform + Rolling Deploy)
 
-Declarative Proxmox LXC infrastructure (using `bpg/proxmox`), PostgreSQL provisioning, and a zero-downtime deployment script are included:
+Declarative Proxmox LXC infrastructure (using `bpg/proxmox`), host/PostgreSQL provisioning, firewall rules, and a rolling deployment script with automatic rollback are included:
 
-1. See [`infra/terraform/README.md`](infra/terraform/README.md) to configure gitignored `infra/terraform/terraform.tfvars` and apply the LXC + PostgreSQL/pgvector provisioning (`postgres_db_name`, `postgres_db_user`, `postgres_db_password` from your secret store).
-2. `scripts/remote-install.sh` installs PostgreSQL + pgvector when missing, ensures the database/role and `pgcrypto`/`pg_trgm`/`vector` extensions, writes `DATABASE_URL`/`PG_*` into `/etc/wiki-kb/env`, and installs a compressed `pg_dump` backup cron under `/etc/cron.d/wiki-kb-pg-backup` with configurable retention (`PG_BACKUP_RETENTION_DAYS`, default 14 days). No database password is hardcoded; supply `POSTGRES_PASSWORD` or `POSTGRES_PASSWORD_FILE`, or let first setup generate a random password.
-3. Configure `.deploy.local.json` (gitignored) with `proxmoxHost`, `ctId`, and `port`, then run `pnpm deploy:proxmox`. The pipeline runs `pnpm test` + `pnpm check` → builds locally → uploads artifact to staging → runs remote PostgreSQL provisioning/update → atomically swaps `build/` and `scripts/` (preserving `/etc/wiki-kb/env` and `/var/lib/wiki-kb`) → restarts `wiki-kb.service` → verifies HTTP & MCP health endpoints.
+1. See [`infra/terraform/README.md`](infra/terraform/README.md) for prerequisites and run `terraform init`, `terraform validate`, `terraform fmt -check`, and `terraform plan` **before** `apply`. Use a least-privilege Proxmox API token (not a `--privsep=0` root token), keep `proxmox_insecure = false` unless using a trusted self-signed local endpoint, and protect encrypted storage (`ct_datastore_encrypted` / `enforce_encrypted_storage`).
+2. A fresh LXC is bootstrapped by `scripts/provision-app-host.sh` (creates the `wiki` user/group, Node.js >=22 matching `package.json` engines, `pnpm@10`, and directories). `scripts/provision-postgres.sh` installs PostgreSQL + pgvector, ensures the database/role/extensions, writes `DATABASE_URL`/`PG_*` into `/etc/wiki-kb/env` with mode 0640 (preserving an existing `PG_SSL_MODE`), and installs a root:postgres 0750 `/usr/local/bin/wiki-kb-pg-backup` cron (02:15 daily as `postgres`) using **custom-format `pg_dump -Fc`** under `/var/backups/wiki-kb` (mode 0700 directory, 0600 files), logs to `/var/log/wiki-kb-pg-backup.log`, removes partial files on failure, and keeps 14 days by default. See the README for off-host backup copy (`postgres_backup_offhost_dir`) and restore drill commands (`pg_restore`).
+3. Configure `.deploy.local.json` (gitignored) with `proxmoxHost`, `ctId`, and `port`, then run `pnpm deploy:proxmox`. The pipeline runs local tests/checks, builds locally, uploads the artifact, and runs `remote-install.sh` as root. It verifies the root-owned provisioning script copy by owner/mode/hash before execution, keeps app `build/`/`scripts/` root-owned and non-writable by `wiki`, preserves `/etc/wiki-kb/env` permissions (umask 077 / 0640), avoids secrets in argv, restarts `wiki-kb.service`, checks local health on the configured port, and rolls back to the previous build/scripts/package files if the new release fails. This is a **rolling restart with brief downtime**, not zero-downtime.
+4. Database backups are on the same LXC by default and are not an off-host copy. Mount an off-host directory and set `postgres_backup_offhost_dir`, or copy `/var/backups/wiki-kb` off-host, and run periodic restore drills following [`infra/terraform/README.md`](infra/terraform/README.md).
 
 ---
 
 ## Security Highlights
 
-- Zero secrets exposed to client JS bundles (audited in build/test).
+- Zero secrets exposed to client JS bundles (audited in build/test); deployment scripts avoid secrets in argv/history and write env files with restrictive permissions from creation.
+- Root executes only root-owned, non-writable provisioning scripts verified by owner/mode/hash; app scripts/build are root-owned and not writable by the `wiki` service account.
+- Asset uploads reject SVG/spoofed MIME types, sniff binary signatures server-side, and serve non-safe types with `Content-Disposition: attachment` + `CSP: default-src 'none'; sandbox` + `nosniff`.
+- Proxmox firewall drops external PostgreSQL 5432 by default; encrypted datastore attestation/enforcement and optional TLS (`PG_SSL_MODE`) are documented in Terraform.
 - Passwords are hashed with per-user scrypt salts; session tokens are stored as SHA-256 hashes with expiry and revoked on sign-out/role changes as applicable.
 - MCP tokens are stored as SHA-256 hashes only, verified with timing-safe comparison, and isolated from browser session cookies.
 - Rendered Markdown and diagram SVGs are sanitized server-side (`sanitize-html`); search highlights render safely without `{@html}`.
