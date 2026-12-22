@@ -17,7 +17,8 @@ import {
 	tags,
 	workspaces,
 	type PageFrontmatter,
-	type PageRow as PageTableRow
+	type PageRow as PageTableRow,
+	type PageVisibility
 } from '../db/schema.js';
 import { replaceOutboundLinksTx } from './link.repo.js';
 import {
@@ -30,6 +31,7 @@ import {
 export interface PageRow extends PageSummary {
 	workspaceId: string;
 	content: string;
+	visibility: PageVisibility;
 	outboundTargets: string[];
 }
 
@@ -46,6 +48,7 @@ export interface CreatePageRecordInput {
 	now: string;
 	/** Optional reason stored with the automatically-created v1 version. */
 	reason?: string;
+	visibility?: PageVisibility;
 }
 
 export interface UpdatePageRecordInput {
@@ -64,6 +67,7 @@ export interface UpdatePageRecordInput {
 	action?: VersionAction;
 	reason?: string;
 	versionNumber?: number;
+	visibility?: PageVisibility;
 }
 
 function toDate(value: string | Date): Date {
@@ -193,6 +197,7 @@ async function hydratePageRows(
 		content: row.content ?? '',
 		tags: tagsByPage.get(row.id) ?? [],
 		publishState: row.status === 'draft' ? 'draft' : 'published',
+		visibility: row.visibility,
 		isPinned: row.isPinned,
 		isLocked: row.isLocked,
 		outboundTargets: outboundByPage.get(row.id) ?? [],
@@ -310,6 +315,7 @@ export async function insertPage(input: CreatePageRecordInput): Promise<PageRow>
 				icon: input.icon,
 				content: input.content,
 				status: input.publishState,
+				visibility: input.visibility ?? 'workspace',
 				frontmatter: { tags: normalizedTags },
 				createdAt: now,
 				updatedAt: now
@@ -397,6 +403,7 @@ export async function updatePageRecord(input: UpdatePageRecordInput): Promise<Pa
 				icon: input.icon,
 				content: input.content,
 				status: input.publishState,
+				...(input.visibility ? { visibility: input.visibility } : {}),
 				frontmatter: mergedFrontmatter,
 				updatedAt: now
 			})

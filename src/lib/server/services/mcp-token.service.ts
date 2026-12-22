@@ -4,6 +4,7 @@ import { computeExpirationIso, type CreateMcpTokenInput } from '../../domain/mcp
 import type { McpCreatedTokenResult, McpTokenSummary } from '../../domain/mcp/mcp.types.js';
 import { hasPermission } from '../../domain/rbac/rbac.policy.js';
 import type { RbacRole } from '../../domain/rbac/rbac.types.js';
+import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import {
 	deleteMcpTokenById,
 	findMcpTokenByHash,
@@ -98,19 +99,21 @@ export async function createMcpToken(
 
 export async function listMcpTokens(
 	userId: string,
-	includeAllForAdmin = false
+	includeAllForAdmin = false,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<McpTokenSummary[]> {
 	const rows = includeAllForAdmin
-		? await listAllMcpTokens()
-		: await listMcpTokensByUser(userId);
+		? await listAllMcpTokens(workspaceId)
+		: await listMcpTokensByUser(userId, workspaceId);
 	return rows.map(toPublicMcpToken);
 }
 
 export async function revokeMcpToken(
 	tokenId: string,
-	actor: McpActorInput
+	actor: McpActorInput,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<McpTokenSummary> {
-	const existing = await findMcpTokenById(tokenId);
+	const existing = await findMcpTokenById(tokenId, workspaceId);
 	if (!existing) throw new Error('Token not found');
 
 	const isAdmin = actor.role === 'admin' || hasPermission(actor.rbacRole, 'rbac:manage');
@@ -118,15 +121,16 @@ export async function revokeMcpToken(
 		throw new Error('You can only revoke your own tokens');
 	}
 
-	const updated = await revokeMcpTokenById(existing.id);
+	const updated = await revokeMcpTokenById(existing.id, existing.workspaceId);
 	return toPublicMcpToken(updated);
 }
 
 export async function deleteMcpToken(
 	tokenId: string,
-	actor: McpActorInput
+	actor: McpActorInput,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<{ deletedId: string }> {
-	const existing = await findMcpTokenById(tokenId);
+	const existing = await findMcpTokenById(tokenId, workspaceId);
 	if (!existing) throw new Error('Token not found');
 
 	const isAdmin = actor.role === 'admin' || hasPermission(actor.rbacRole, 'rbac:manage');
@@ -134,7 +138,7 @@ export async function deleteMcpToken(
 		throw new Error('You can only delete your own tokens');
 	}
 
-	await deleteMcpTokenById(existing.id);
+	await deleteMcpTokenById(existing.id, existing.workspaceId);
 	return { deletedId: existing.id };
 }
 
@@ -177,7 +181,7 @@ export async function authenticateMcpBearerToken(
 		return { ok: false, status: 403, message: 'Token owner lacks mcp:use permission' };
 	}
 
-	await touchMcpTokenLastUsed(row.id);
+	await touchMcpTokenLastUsed(row.id, row.workspaceId);
 
 	return {
 		ok: true,

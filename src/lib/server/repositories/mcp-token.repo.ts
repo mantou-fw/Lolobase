@@ -1,55 +1,40 @@
+import { and, desc, eq } from 'drizzle-orm';
 import { resolveMcpTokenStatus } from '../../domain/mcp/mcp.schema.js';
 import { MCP_SCOPES, type McpScope, type McpTokenSummary } from '../../domain/mcp/mcp.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
-import { getDb } from '../db/surreal/bootstrap.js';
-import { runQuery } from '../db/surreal/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/surreal/record-id.js';
+import { isValidUuid } from '../db/record-id.js';
+import { mcpTokens, workspaces, type McpTokenRow as McpTokenTableRow } from '../db/schema.js';
+import { findWorkspaceScope, openWorkspaceScope } from './workspace-scope.js';
 
 export interface McpTokenRow extends McpTokenSummary {
 	tokenHash: string;
-}
-
-interface RawMcpTokenRecord {
-	id: unknown;
-	user_id: string;
-	owner_name?: string;
-	workspace_id?: string;
-	name: string;
-	token_hash: string;
-	key_prefix: string;
-	key_tail: string;
-	scopes?: string[];
-	expires_at: string;
-	last_used_at?: string | null;
-	is_revoked?: boolean;
-	created_at?: unknown;
 }
 
 const VALID_SCOPES = new Set<string>(MCP_SCOPES);
 
 function parseScopes(raw: unknown): McpScope[] {
 	if (!Array.isArray(raw)) return [];
-	return raw.filter((s): s is McpScope => typeof s === 'string' && VALID_SCOPES.has(s));
+	return raw.filter((scope): scope is McpScope => typeof scope === 'string' && VALID_SCOPES.has(scope));
 }
 
-function mapRawToRow(raw: RawMcpTokenRecord): McpTokenRow {
-	const expiresAt = toIsoString(raw.expires_at);
-	const isRevoked = Boolean(raw.is_revoked);
+function mapRowToToken(row: McpTokenTableRow, workspaceSlug: string): McpTokenRow {
+	const expiresAt = row.expiresAt.toISOString();
+	const isRevoked = Boolean(row.isRevoked);
 	return {
-		id: toIdString(raw.id),
-		name: raw.name,
-		tokenHash: raw.token_hash,
-		keyPrefix: raw.key_prefix,
-		keyTail: raw.key_tail,
-		workspaceId: raw.workspace_id || DEFAULT_WORKSPACE_SLUG,
-		ownerId: raw.user_id,
-		ownerName: raw.owner_name || 'User',
-		scopes: parseScopes(raw.scopes),
+		id: row.id,
+		name: row.name,
+		tokenHash: row.tokenHash,
+		keyPrefix: row.keyPrefix,
+		keyTail: row.keyTail,
+		workspaceId: workspaceSlug,
+		ownerId: row.userId,
+		ownerName: row.ownerName || 'User',
+		scopes: parseScopes(row.scopes),
 		expiresAt,
-		lastUsedAt: raw.last_used_at ? toIsoString(raw.last_used_at) : null,
+		lastUsedAt: row.lastUsedAt ? row.lastUsedAt.toISOString() : null,
 		isRevoked,
 		status: resolveMcpTokenStatus(isRevoked, expiresAt),
-		createdAt: toIsoString(raw.created_at)
+		createdAt: row.createdAt.toISOString()
 	};
 }
 
@@ -83,95 +68,143 @@ export async function insertMcpToken(input: {
 	expiresAt: string;
 	createdAt: string;
 }): Promise<McpTokenRow> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawMcpTokenRecord[]]>(
-		db,
-		`CREATE mcp_token SET
-			user_id = $userId,
-			owner_name = $ownerName,
-			workspace_id = $workspaceId,
-			name = $name,
-			token_hash = $tokenHash,
-			key_prefix = $keyPrefix,
-			key_tail = $keyTail,
-			scopes = $scopes,
-			expires_at = $expiresAt,
-			last_used_at = NONE,
-			is_revoked = false,
-			created_at = $createdAt
-		RETURN AFTER;`,
-		{ ...input }
-	);
-	const created = rows?.[0];
+	if (!isValidUuid(input.userId)) throw new Error('User not found');
+	const { db, workspaceId: wsUuid } = await openWorkspaceScope(input.workspaceId);
+	const [created] = await db
+		.insert(mcpTokens)
+		.values({
+			workspaceId: wsUuid,
+			userId: input.userId,
+			ownerName: input.ownerName,
+			name: input.name,
+			tokenHash: input.tokenHash,
+			keyPrefix: input.keyPrefix,
+			keyTail: input.keyTail,
+			scopes: [...new Set(input.scopes)],
+			expiresAt: new Date(input.expiresAt),
+			lastUsedAt: null,
+			isRevoked: false,
+			createdAt: new Date(input.createdAt)
+		})
+		.returning();
+
 	if (!created) throw new Error('Failed to create MCP token');
-	return mapRawToRow(created);
+	return mapRowToToken(created, input.workspaceId);
 }
 
-export async function listMcpTokensByUser(userId: string): Promise<McpTokenRow[]> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawMcpTokenRecord[]]>(
-		db,
-		'SELECT * FROM mcp_token WHERE user_id = $userId ORDER BY created_at DESC;',
-		{ userId }
+export async function listMcpTokensByUser(
+	userId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<McpTokenRow[]> {
+	if (!isValidUuid(userId)) return [];
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return [];
+	const rows = await db
+		.select({ token: mcpTokens, workspaceSlug: workspaces.slug })
+		.from(mcpTokens)
+		.innerJoin(workspaces, eq(mcpTokens.workspaceId, workspaces.id))
+		.where(and(eq(mcpTokens.workspaceId, wsUuid), eq(mcpTokens.userId, userId)))
+		.orderBy(desc(mcpTokens.createdAt));
+	return rows.map((row) => mapRowToToken(row.token, row.workspaceSlug));
+}
+
+export async function listAllMcpTokens(
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<McpTokenRow[]> {
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return [];
+	const rows = await db
+		.select({ token: mcpTokens, workspaceSlug: workspaces.slug })
+		.from(mcpTokens)
+		.innerJoin(workspaces, eq(mcpTokens.workspaceId, workspaces.id))
+		.where(eq(mcpTokens.workspaceId, wsUuid))
+		.orderBy(desc(mcpTokens.createdAt));
+	return rows.map((row) => mapRowToToken(row.token, row.workspaceSlug));
+}
+
+/**
+ * Bearer authentication resolves a token by its unique hash before a workspace
+ * is known; the joined workspace_id/slug then scopes all subsequent queries.
+ */
+export async function findMcpTokenByHash(
+	tokenHash: string,
+	workspaceId?: string
+): Promise<McpTokenRow | null> {
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(
+		workspaceId ?? DEFAULT_WORKSPACE_SLUG
 	);
-	return (rows ?? []).map(mapRawToRow);
+	const conditions = [eq(mcpTokens.tokenHash, tokenHash)];
+	if (workspaceId !== undefined) {
+		if (!wsUuid) return null;
+		conditions.push(eq(mcpTokens.workspaceId, wsUuid));
+	}
+	const [row] = await db
+		.select({ token: mcpTokens, workspaceSlug: workspaces.slug })
+		.from(mcpTokens)
+		.innerJoin(workspaces, eq(mcpTokens.workspaceId, workspaces.id))
+		.where(and(...conditions))
+		.limit(1);
+	return row ? mapRowToToken(row.token, row.workspaceSlug) : null;
 }
 
-export async function listAllMcpTokens(): Promise<McpTokenRow[]> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawMcpTokenRecord[]]>(
-		db,
-		'SELECT * FROM mcp_token ORDER BY created_at DESC;'
-	);
-	return (rows ?? []).map(mapRawToRow);
+export async function findMcpTokenById(
+	tokenId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<McpTokenRow | null> {
+	if (!isValidUuid(tokenId)) return null;
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return null;
+	const [row] = await db
+		.select({ token: mcpTokens, workspaceSlug: workspaces.slug })
+		.from(mcpTokens)
+		.innerJoin(workspaces, eq(mcpTokens.workspaceId, workspaces.id))
+		.where(and(eq(mcpTokens.workspaceId, wsUuid), eq(mcpTokens.id, tokenId)))
+		.limit(1);
+	return row ? mapRowToToken(row.token, row.workspaceSlug) : null;
 }
 
-export async function findMcpTokenByHash(tokenHash: string): Promise<McpTokenRow | null> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawMcpTokenRecord[]]>(
-		db,
-		'SELECT * FROM mcp_token WHERE token_hash = $tokenHash LIMIT 1;',
-		{ tokenHash }
-	);
-	const first = rows?.[0];
-	return first ? mapRawToRow(first) : null;
+export async function touchMcpTokenLastUsed(
+	tokenId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<void> {
+	if (!isValidUuid(tokenId)) return;
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return;
+	await db
+		.update(mcpTokens)
+		.set({ lastUsedAt: new Date() })
+		.where(and(eq(mcpTokens.workspaceId, wsUuid), eq(mcpTokens.id, tokenId)));
 }
 
-export async function findMcpTokenById(tokenId: string): Promise<McpTokenRow | null> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawMcpTokenRecord[]]>(db, 'SELECT * FROM $id LIMIT 1;', {
-		id: toRecordId(tokenId)
-	});
-	const first = rows?.[0];
-	return first ? mapRawToRow(first) : null;
-}
-
-export async function touchMcpTokenLastUsed(tokenId: string): Promise<void> {
-	const db = await getDb();
-	await runQuery(db, 'UPDATE $id SET last_used_at = $now;', {
-		id: toRecordId(tokenId),
-		now: new Date().toISOString()
-	});
-}
-
-export async function revokeMcpTokenById(tokenId: string): Promise<McpTokenRow> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawMcpTokenRecord[]]>(
-		db,
-		'UPDATE $id SET is_revoked = true RETURN AFTER;',
-		{ id: toRecordId(tokenId) }
-	);
-	const updated = rows?.[0];
+export async function revokeMcpTokenById(
+	tokenId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<McpTokenRow> {
+	if (!isValidUuid(tokenId)) throw new Error('Token not found');
+	const { db, workspaceId: wsUuid } = await openWorkspaceScope(workspaceId);
+	const [updated] = await db
+		.update(mcpTokens)
+		.set({ isRevoked: true })
+		.where(and(eq(mcpTokens.workspaceId, wsUuid), eq(mcpTokens.id, tokenId)))
+		.returning();
 	if (!updated) throw new Error('Token not found');
-	return mapRawToRow(updated);
+	return mapRowToToken(updated, workspaceId);
 }
 
-export async function deleteMcpTokenById(tokenId: string): Promise<void> {
-	const db = await getDb();
-	await runQuery(db, 'DELETE $id;', { id: toRecordId(tokenId) });
+export async function deleteMcpTokenById(
+	tokenId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<void> {
+	if (!isValidUuid(tokenId)) return;
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return;
+	await db
+		.delete(mcpTokens)
+		.where(and(eq(mcpTokens.workspaceId, wsUuid), eq(mcpTokens.id, tokenId)));
 }
 
 export async function deleteMcpTokensByWorkspace(workspaceId: string): Promise<void> {
-	const db = await getDb();
-	await runQuery(db, 'DELETE mcp_token WHERE workspace_id = $ws;', { ws: workspaceId });
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return;
+	await db.delete(mcpTokens).where(eq(mcpTokens.workspaceId, wsUuid));
 }

@@ -1,6 +1,6 @@
 import type { SearchPagesInput } from '../../domain/page/page.schema.js';
 import type { SearchResult } from '../../domain/page/page.types.js';
-import { canAccessPage } from '../../domain/rbac/rbac.policy.js';
+import { canAccessPage, hasPermission } from '../../domain/rbac/rbac.policy.js';
 import type { RbacRole } from '../../domain/rbac/rbac.types.js';
 import {
 	extractContextSnippet,
@@ -17,11 +17,12 @@ import {
 	searchTasksFullTextBm25
 } from '../repositories/kanban.repo.js';
 import { findAllNotes, searchNotesFullTextBm25 } from '../repositories/note.repo.js';
+import { findAllPages, type PageRow } from '../repositories/page.repo.js';
 import {
-	findAllPages,
-	searchPagesFullTextBm25,
-	type PageRow
-} from '../repositories/page.repo.js';
+	recordSearchAnalytics,
+	searchPageCandidates,
+	type SearchPageCandidate
+} from '../repositories/search.repo.js';
 
 function matchesTagFilter(tags: string[], requiredTags: string[]): boolean {
 	if (requiredTags.length === 0) return true;
@@ -29,26 +30,64 @@ function matchesTagFilter(tags: string[], requiredTags: string[]): boolean {
 	return requiredTags.every((tag) => itemTagSet.has(tag.toLowerCase()));
 }
 
-export async function searchPages(
+function canViewPageByVisibility(
+	page: PageRow,
+	role: RbacRole | null | undefined
+): boolean {
+	if (role && !canAccessPage(role, 'pages:read', page.path)) return false;
+	if (page.visibility === 'private') {
+		return Boolean(role && hasPermission(role, 'pages:manage'));
+	}
+	return page.visibility === 'public' || page.visibility === 'workspace';
+}
+
+async function rankPages(
 	input: SearchPagesInput,
-	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	workspaceId: string,
 	role?: RbacRole | null
 ): Promise<SearchResult[]> {
-	const [pages, bm25Scores] = await Promise.all([
+	const canSeePrivate = Boolean(role && hasPermission(role, 'pages:manage'));
+	const [pages, candidates] = await Promise.all([
 		findAllPages(workspaceId),
-		searchPagesFullTextBm25(input.query, workspaceId)
+		searchPageCandidates({
+			workspaceId,
+			query: input.query,
+			includePrivate: canSeePrivate,
+			limit: input.limit
+		})
 	]);
 
+	const candidateByPageId = new Map<string, SearchPageCandidate>(
+		candidates.map((candidate) => [candidate.pageId, candidate])
+	);
+	const trimmedQuery = input.query.trim();
 	const results: SearchResult[] = [];
 
 	for (const page of pages) {
-		if (role && !canAccessPage(role, 'pages:read', page.path)) continue;
+		if (!canViewPageByVisibility(page, role)) continue;
 		if (input.publishState !== 'all' && page.publishState !== input.publishState) continue;
 		if (!matchesTagFilter(page.tags, input.tags)) continue;
 
-		const bm25Score = bm25Scores.get(page.id) ?? 0;
-		const scored = scoreHybridSearchDocument(page, input.query, bm25Score);
-		if (scored.score <= 0) continue;
+		const candidate = candidateByPageId.get(page.id);
+		const scored = scoreHybridSearchDocument(page, input.query, 0);
+		const sqlBoost = candidate ? Math.min(Math.max(candidate.sqlScore, 0), 80) : 0;
+		const domainScore = trimmedQuery.length === 0 ? 1 : scored.score;
+		if (domainScore <= 0 && sqlBoost <= 0) continue;
+
+		const score =
+			trimmedQuery.length === 0
+				? 1
+				: Math.round((domainScore + sqlBoost) * 100) / 100;
+		const matchedTerms =
+			scored.matchedTerms.length > 0
+				? scored.matchedTerms
+				: candidate && trimmedQuery.length > 0
+					? [trimmedQuery]
+					: [];
+		const matchType =
+			candidate && candidate.ftsRank > 0 && scored.matchType === 'fuzzy'
+				? 'bm25'
+				: scored.matchType;
 
 		results.push({
 			id: page.id,
@@ -57,10 +96,10 @@ export async function searchPages(
 			description: page.description,
 			tags: page.tags,
 			publishState: page.publishState,
-			snippet: extractContextSnippet(page.content, page.description, scored.matchedTerms),
-			score: scored.score,
-			matchType: scored.matchType,
-			matchedTerms: scored.matchedTerms,
+			snippet: extractContextSnippet(page.content, page.description, matchedTerms),
+			score,
+			matchType,
+			matchedTerms,
 			updatedAt: page.updatedAt
 		});
 	}
@@ -70,49 +109,74 @@ export async function searchPages(
 		.slice(0, input.limit);
 }
 
+export async function searchPages(
+	input: SearchPagesInput,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole | null
+): Promise<SearchResult[]> {
+	const startedAt = Date.now();
+	const results = await rankPages(input, workspaceId, role);
+	await recordSearchAnalytics({
+		workspaceId,
+		query: input.query,
+		scope: 'page',
+		resultCount: results.length,
+		zeroResult: results.length === 0,
+		durationMs: Date.now() - startedAt
+	});
+	return results;
+}
+
 export async function searchWorkspaceUnified(
 	input: UnifiedSearchInput,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
 	role?: RbacRole | null
 ): Promise<UnifiedSearchResult[]> {
+	const startedAt = Date.now();
 	const includePages = input.scope === 'all' || input.scope === 'page';
 	const includeNotes = input.scope === 'all' || input.scope === 'note';
 	const includeTasks = input.scope === 'all' || input.scope === 'task';
 
-	const [pages, pageBm25, notes, noteBm25, boards, tasks, taskBm25] = await Promise.all([
-		includePages ? findAllPages(workspaceId) : Promise.resolve<PageRow[]>([]),
-		includePages ? searchPagesFullTextBm25(input.query, workspaceId) : Promise.resolve(new Map<string, number>()),
+	const [pageResults, notes, noteBm25, boards, tasks, taskBm25] = await Promise.all([
+		includePages
+			? rankPages(
+					{
+						query: input.query,
+						tags: input.tags,
+						publishState: input.publishState,
+						limit: input.limit
+					},
+					workspaceId,
+					role
+				)
+			: Promise.resolve<SearchResult[]>([]),
 		includeNotes ? findAllNotes(workspaceId) : Promise.resolve([]),
-		includeNotes ? searchNotesFullTextBm25(input.query, workspaceId) : Promise.resolve(new Map<string, number>()),
+		includeNotes
+			? searchNotesFullTextBm25(input.query, workspaceId)
+			: Promise.resolve(new Map<string, number>()),
 		includeTasks ? listBoardRows(workspaceId) : Promise.resolve([]),
 		includeTasks ? listTasksByWorkspace(workspaceId) : Promise.resolve([]),
-		includeTasks ? searchTasksFullTextBm25(input.query, workspaceId) : Promise.resolve(new Map<string, number>())
+		includeTasks
+			? searchTasksFullTextBm25(input.query, workspaceId)
+			: Promise.resolve(new Map<string, number>())
 	]);
 
 	const results: UnifiedSearchResult[] = [];
 
 	if (includePages) {
-		for (const page of pages) {
-			if (role && !canAccessPage(role, 'pages:read', page.path)) continue;
-			if (input.publishState !== 'all' && page.publishState !== input.publishState) continue;
-			if (!matchesTagFilter(page.tags, input.tags)) continue;
-
-			const bm25Score = pageBm25.get(page.id) ?? 0;
-			const scored = scoreHybridSearchDocument(page, input.query, bm25Score);
-			if (scored.score <= 0) continue;
-
+		for (const page of pageResults) {
 			results.push({
 				kind: 'page',
 				id: page.id,
 				title: page.title,
 				subtitle: `/${page.path}`,
 				href: `/${page.path}`,
-				snippet: extractContextSnippet(page.content, page.description, scored.matchedTerms),
+				snippet: page.snippet,
 				tags: page.tags,
 				badge: page.publishState === 'draft' ? 'Draft' : undefined,
-				score: scored.score,
-				matchType: scored.matchType,
-				matchedTerms: scored.matchedTerms,
+				score: page.score,
+				matchType: page.matchType,
+				matchedTerms: page.matchedTerms,
 				updatedAt: page.updatedAt
 			});
 		}
@@ -197,7 +261,18 @@ export async function searchWorkspaceUnified(
 		}
 	}
 
-	return results
+	const limited = results
 		.sort((a, b) => b.score - a.score || b.updatedAt.localeCompare(a.updatedAt))
 		.slice(0, input.limit);
+
+	await recordSearchAnalytics({
+		workspaceId,
+		query: input.query,
+		scope: input.scope,
+		resultCount: limited.length,
+		zeroResult: limited.length === 0,
+		durationMs: Date.now() - startedAt
+	});
+
+	return limited;
 }
