@@ -1,10 +1,11 @@
-import { buildWikiKbSkillMarkdown } from '../../domain/mcp/mcp-guide.js';
+import { AGENT_API_ENDPOINTS, buildWikiKbSkillMarkdown } from '../../domain/mcp/mcp-guide.js';
 import {
 	createTaskSchema,
 	moveTaskSchema,
 	updateTaskSchema
 } from '../../domain/kanban/kanban.schema.js';
 import { createNoteSchema, updateNoteSchema } from '../../domain/note/note.schema.js';
+import type { TreeNode } from '../../domain/page/page.types.js';
 import { normalizePagePath } from '../../domain/page/page-path.js';
 import { createPageSchema, pagePathSchema, searchPagesSchema } from '../../domain/page/page.schema.js';
 import { canAccessPage } from '../../domain/rbac/rbac.policy.js';
@@ -29,6 +30,7 @@ import {
 import {
 	createPage,
 	getPageDetailByPath,
+	getSidebarTree,
 	listPageSummaries,
 	updatePage
 } from '../services/page.service.js';
@@ -163,6 +165,125 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 				updatedAt: detail.updatedAt
 			};
 		}
+	},
+	{
+		name: 'search_docs',
+		description:
+			'Search wiki documentation by keywords, tags, or publish state. Results are filtered by the token workspace, visibility, and RBAC page rules.',
+		readOnly: true,
+		requiredScopes: ['mcp:read', 'pages:read'],
+		requiredPermissions: ['pages:read'],
+		inputSchema: {
+			type: 'object',
+			properties: {
+				query: { type: 'string', description: 'Search query string' },
+				q: { type: 'string', description: 'Alias for query' },
+				tags: { type: 'array', items: { type: 'string' }, description: 'Optional tag filters' },
+				publishState: { type: 'string', enum: ['all', 'published', 'draft'] },
+				limit: { type: 'number', description: 'Max results (1-50)' }
+			}
+		},
+		execute: async (ctx, args) => {
+			const rawQuery =
+				typeof args.query === 'string'
+					? args.query
+					: typeof args.q === 'string'
+						? args.q
+						: typeof args.term === 'string'
+							? args.term
+							: '';
+			const rawLimit =
+				typeof args.limit === 'number' && Number.isFinite(args.limit)
+					? Math.min(50, Math.max(1, Math.floor(args.limit)))
+					: 20;
+			const parsed = searchPagesSchema.safeParse({
+				query: rawQuery,
+				tags: Array.isArray(args.tags)
+					? args.tags.filter((tag): tag is string => typeof tag === 'string')
+					: [],
+				publishState:
+					args.publishState === 'published' || args.publishState === 'draft'
+						? args.publishState
+						: 'all',
+				limit: rawLimit
+			});
+			if (!parsed.success) {
+				throw new McpToolError(parsed.error.issues[0]?.message || 'Invalid search input');
+			}
+			return searchPages(parsed.data, ctx.workspaceId, ctx.role);
+		}
+	},
+	{
+		name: 'get_page_by_slug',
+		description:
+			'Read a wiki page by its slug/path including Markdown content, tags, TOC, and links. Enforces token workspace, visibility, and RBAC page rules.',
+		readOnly: true,
+		requiredScopes: ['mcp:read', 'pages:read'],
+		requiredPermissions: ['pages:read'],
+		inputSchema: {
+			type: 'object',
+			required: ['slug'],
+			properties: {
+				slug: {
+					type: 'string',
+					description: 'Wiki page slug/path (e.g. "guides/getting-started")'
+				},
+				path: { type: 'string', description: 'Alias for slug' }
+			}
+		},
+		execute: async (ctx, args) => {
+			const raw =
+				typeof args.slug === 'string'
+					? args.slug
+					: typeof args.path === 'string'
+						? args.path
+						: '';
+			const pagePath = assertReadablePath(ctx, raw);
+			const detail = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role);
+			if (!detail) {
+				throw new McpToolError(`Page not found or not accessible: /${pagePath}`);
+			}
+			return {
+				slug: detail.path,
+				path: detail.path,
+				title: detail.title,
+				description: detail.description,
+				tags: detail.tags,
+				publishState: detail.publishState,
+				content: detail.content,
+				toc: detail.toc,
+				outboundLinks: detail.outboundLinks,
+				backlinks: detail.backlinks,
+				updatedAt: detail.updatedAt
+			};
+		}
+	},
+	{
+		name: 'list_nav_tree',
+		description:
+			'Return the accessible workspace navigation tree of folders and pages, filtered by token workspace, visibility, and RBAC page rules.',
+		readOnly: true,
+		requiredScopes: ['mcp:read', 'pages:read'],
+		requiredPermissions: ['pages:read'],
+		inputSchema: { type: 'object', properties: {} },
+		execute: async (ctx) => {
+			const sanitize = (nodes: TreeNode[]): Omit<TreeNode, 'pageId'>[] =>
+				nodes.map((node) => {
+					const { pageId: _pageId, ...safeNode } = node;
+					return { ...safeNode, children: sanitize(node.children) };
+				});
+			return sanitize(await getSidebarTree(ctx.workspaceId, ctx.role));
+		}
+	},
+	{
+		name: 'list_api_endpoints',
+		description:
+			'List agent-ready public documentation endpoints and MCP connection endpoints.',
+		readOnly: true,
+		requiredScopes: ['mcp:read'],
+		requiredPermissions: ['mcp:use'],
+		inputSchema: { type: 'object', properties: {} },
+		execute: async () => AGENT_API_ENDPOINTS
 	},
 	{
 		name: 'list_tags',

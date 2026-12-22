@@ -1,5 +1,60 @@
 export const MCP_AGENT_GUIDE_URI = 'wiki://_guide/agent-instructions';
 
+export interface AgentApiEndpoint {
+	method: 'GET' | 'POST' | 'OPTIONS';
+	path: string;
+	description: string;
+	auth: 'none' | 'bearer';
+}
+
+/** Public, agent-ready HTTP endpoints exposed by Lolobase. */
+export const AGENT_API_ENDPOINTS: AgentApiEndpoint[] = [
+	{
+		method: 'GET',
+		path: '/llms.txt',
+		description:
+			'Markdown link index of public wiki pages (title, canonical .md URL, description). Optional ?workspace=<slug> (default: default workspace).',
+		auth: 'none'
+	},
+	{
+		method: 'GET',
+		path: '/llms-full.txt',
+		description:
+			'Merged full Markdown documentation for all public pages in one workspace. Supports ?workspace=<slug> (default: default workspace).',
+		auth: 'none'
+	},
+	{
+		method: 'GET',
+		path: '/skill.md',
+		description: 'Agent skill document describing product capabilities, public documentation endpoints, and MCP usage.',
+		auth: 'none'
+	},
+	{
+		method: 'GET',
+		path: '/w/{workspace}/{path}.md',
+		description: 'Raw Markdown for a single visibility=public page; private, workspace-only, or missing pages return 404.',
+		auth: 'none'
+	},
+	{
+		method: 'POST',
+		path: '/_mcp',
+		description: 'Streamable HTTP MCP JSON-RPC 2.0 endpoint (Bearer wkb_... token, workspace- and RBAC-scoped).',
+		auth: 'bearer'
+	},
+	{
+		method: 'GET',
+		path: '/_mcp',
+		description: 'Authenticated MCP server metadata and token scope summary.',
+		auth: 'bearer'
+	},
+	{
+		method: 'OPTIONS',
+		path: '/_mcp',
+		description: 'CORS preflight for MCP clients.',
+		auth: 'none'
+	}
+];
+
 export const MCP_SERVER_INSTRUCTIONS = [
 	'You are connected to a local Wiki KB (SvelteKit + PostgreSQL) via Streamable HTTP MCP.',
 	'Always inspect existing pages first (`list_pages`, `search_pages`, `get_knowledge_graph`) before creating or updating content to avoid duplicate paths and to link related articles.',
@@ -8,6 +63,8 @@ export const MCP_SERVER_INSTRUCTIONS = [
 	'Supported rich Markdown blocks: Mermaid (```mermaid), KaTeX math ($...$ / $$...$$), PlantUML (```plantuml), Kroki diagrams (```graphviz, ```d2, ```erd, ```kroki:<type>), Excalidraw embeds (```excalidraw), Kanban embeds (```kanban), and Note embeds (```note).',
 	'Workspace also supports lightweight Notes (`list_notes`, `create_note`, `update_note`) and multi-board Kanban task tracking (`list_kanban_boards`, `get_kanban_board`, `create_kanban_task`, `move_kanban_task`).',
 	'When modifying sensitive or review-gated pages (or if your token lacks `pages:write`), use `submit_edit_proposal` so a human reviewer can approve your diff in /_reviews.',
+	'Use `search_docs`, `get_page_by_slug`, `list_nav_tree`, and `list_api_endpoints` for fast, policy-filtered documentation discovery and agent-ready endpoint discovery.',
+	'Public unauthenticated documentation is also available at /llms.txt, /llms-full.txt?workspace=<slug>, /skill.md, and /w/<workspace>/<path>.md (visibility=public pages only).',
 	'Call `get_agent_guide` or read resource `wiki://_guide/agent-instructions` for the complete authoring playbook.'
 ].join('\n');
 
@@ -178,7 +235,7 @@ The Wiki KB automatically indexes \`[[...]]\` links into PostgreSQL \`page_links
 
 ## 5. Available MCP Tools Reference
 
-- **Read**: \`get_agent_guide\`, \`list_pages\`, \`search_pages\`, \`get_page\`, \`list_tags\`, \`get_knowledge_graph\`, \`get_page_comments\`, \`list_notes\`, \`get_note\`, \`list_kanban_boards\`, \`get_kanban_board\`
+- **Read**: \`get_agent_guide\`, \`list_pages\`, \`search_pages\`, \`get_page\`, \`search_docs\`, \`get_page_by_slug\`, \`list_nav_tree\`, \`list_api_endpoints\`, \`list_tags\`, \`get_knowledge_graph\`, \`get_page_comments\`, \`list_notes\`, \`get_note\`, \`list_kanban_boards\`, \`get_kanban_board\`
 - **Write**: \`create_page\`, \`update_page\`, \`add_comment\`, \`submit_edit_proposal\`, \`create_note\`, \`update_note\`, \`delete_note\`, \`create_kanban_task\`, \`update_kanban_task\`, \`move_kanban_task\`, \`delete_kanban_task\`
 - **Resources**: \`wiki://<workspace>/<path>\` and \`wiki://_guide/agent-instructions\`
 - **Prompts**: \`write_wiki_page\`, \`link_knowledge_graph\`, \`propose_page_update\`

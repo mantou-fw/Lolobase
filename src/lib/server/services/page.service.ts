@@ -49,6 +49,7 @@ async function hydratePageDetail(row: PageRow, role?: RbacRole | null): Promise<
 
 	return {
 		...toPageSummary(row),
+		workspaceSlug: row.workspaceId,
 		content: row.content,
 		renderedHtml: rendered.html,
 		toc: rendered.toc,

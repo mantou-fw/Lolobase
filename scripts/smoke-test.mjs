@@ -425,6 +425,101 @@ async function main() {
     assert(!/passwordHash|password_hash|WIKI_SESSION_SECRET|WIKI_ADMIN_PASSPHRASE/.test(serialized), 'backup leaked sensitive fields');
   });
 
+  // 6b. Public agent-ready docs endpoints (unauthenticated, visibility=public only).
+  await check('agent-ready public docs endpoints + cache/404', async () => {
+    const privatePage = await callRemote('pages', 'createPageCommand', {
+      path: 'smoke/private-page',
+      title: 'Smoke Private Page',
+      description: 'Must never be exposed publicly',
+      icon: '',
+      content: '# Private\n\nPRIVATE_SMOKE_SECRET',
+      tags: [],
+      publishState: 'published',
+      reason: 'Smoke private fixture'
+    });
+    assert(privatePage?.path === 'smoke/private-page', 'private smoke fixture not created');
+
+    const pool = new Pool({ connectionString: databaseUrl });
+    try {
+      await pool.query(
+        `UPDATE pages SET visibility = 'public'
+         WHERE slug = 'smoke/postgresql'
+           AND workspace_id = (SELECT id FROM workspaces WHERE slug = 'default')`
+      );
+      await pool.query(
+        `UPDATE pages SET visibility = 'private'
+         WHERE slug = 'smoke/private-page'
+           AND workspace_id = (SELECT id FROM workspaces WHERE slug = 'default')`
+      );
+    } finally {
+      await pool.end();
+    }
+
+    const llms = await fetch(`${base}/llms.txt`);
+    assert(llms.status === 200, `llms.txt expected 200, got ${llms.status}`);
+    assert(
+      (llms.headers.get('content-type') || '').includes('text/plain'),
+      `llms.txt unexpected content-type ${llms.headers.get('content-type')}`
+    );
+    assert(
+      /public/i.test(llms.headers.get('cache-control') || '') &&
+        /max-age=\d+/i.test(llms.headers.get('cache-control') || ''),
+      `llms.txt missing public cache-control: ${llms.headers.get('cache-control')}`
+    );
+    const llmsText = await llms.text();
+    assert(llmsText.includes('Smoke PostgreSQL Updated'), 'llms.txt missing public page title');
+    assert(llmsText.includes('/w/default/smoke/postgresql.md'), 'llms.txt missing raw .md URL');
+    assert(!llmsText.includes('Smoke Private Page'), 'llms.txt leaked private page title');
+    assert(!llmsText.includes('PRIVATE_SMOKE_SECRET'), 'llms.txt leaked private content');
+    assert(!llmsText.includes('Welcome to Your Local Wiki KB'), 'llms.txt leaked workspace-only seed page');
+
+    const full = await fetch(`${base}/llms-full.txt?workspace=default`);
+    assert(full.status === 200, `llms-full.txt expected 200, got ${full.status}`);
+    const fullText = await full.text();
+    assert(fullText.includes('Edited by smoke-test.'), 'llms-full.txt missing public page content');
+    assert(!fullText.includes('PRIVATE_SMOKE_SECRET'), 'llms-full.txt leaked private content');
+
+    const skill = await fetch(`${base}/skill.md`);
+    assert(skill.status === 200, `skill.md expected 200, got ${skill.status}`);
+    assert(
+      (skill.headers.get('content-type') || '').includes('text/markdown'),
+      `skill.md unexpected content-type ${skill.headers.get('content-type')}`
+    );
+    const skillText = await skill.text();
+    for (const needle of ['llms.txt', 'llms-full.txt', '/skill.md', '/w/{workspace}/{path}.md', '/_mcp', 'search_docs']) {
+      assert(skillText.includes(needle), `skill.md missing ${needle}`);
+    }
+
+    const publicMd = await fetch(`${base}/w/default/smoke/postgresql.md`);
+    assert(publicMd.status === 200, `public .md expected 200, got ${publicMd.status}`);
+    assert(
+      (publicMd.headers.get('content-type') || '').includes('text/markdown'),
+      `public .md unexpected content-type ${publicMd.headers.get('content-type')}`
+    );
+    assert(
+      /public/i.test(publicMd.headers.get('cache-control') || ''),
+      'public .md missing public cache-control'
+    );
+    const publicMdText = await publicMd.text();
+    assert(publicMdText.includes('Edited by smoke-test.'), 'public .md missing page content');
+
+    const privateMd = await fetch(`${base}/w/default/smoke/private-page.md`);
+    assert(privateMd.status === 404, `private .md expected 404, got ${privateMd.status}`);
+    const privateMdText = await privateMd.text();
+    assert(!privateMdText.includes('PRIVATE_SMOKE_SECRET'), 'private 404 leaked content');
+    assert(!privateMdText.includes('Smoke Private Page'), 'private 404 leaked title');
+
+    const workspaceMd = await fetch(`${base}/w/default/home.md`);
+    assert(workspaceMd.status === 404, `workspace .md expected 404, got ${workspaceMd.status}`);
+    const missingMd = await fetch(`${base}/w/default/smoke/missing.md`);
+    assert(missingMd.status === 404, `missing .md expected 404, got ${missingMd.status}`);
+    const unknownWorkspaceMd = await fetch(`${base}/w/no-such-workspace/smoke/postgresql.md`);
+    assert(
+      unknownWorkspaceMd.status === 404,
+      `unknown workspace .md expected 404, got ${unknownWorkspaceMd.status}`
+    );
+  });
+
   // 7. MCP token issue + tools/list + tools/call.
   await check('MCP token + tools/list + tools/call', async () => {
     const issued = await callRemote('mcp', 'createMcpTokenCommand', {
@@ -452,6 +547,9 @@ async function main() {
     assert(toolNames.includes('get_agent_guide'), 'MCP tool list missing get_agent_guide');
     assert(toolNames.includes('list_pages'), 'MCP tool list missing list_pages');
     assert(toolNames.includes('get_page'), 'MCP tool list missing get_page');
+    for (const toolName of ['search_docs', 'get_page_by_slug', 'list_nav_tree', 'list_api_endpoints']) {
+      assert(toolNames.includes(toolName), `MCP tool list missing ${toolName}`);
+    }
 
     const callResponse = await fetch(`${base}/_mcp`, {
       method: 'POST',
@@ -469,6 +567,38 @@ async function main() {
     const toolText = callJson.result?.content?.[0]?.text || '';
     assert(toolText.includes('Smoke PostgreSQL Updated'), 'MCP get_page did not return edited page');
     assert(toolText.includes('Edited by smoke-test.'), 'MCP get_page missing page content');
+
+    async function callTool(id, name, args) {
+      const response = await fetch(`${base}/_mcp`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          method: 'tools/call',
+          params: { name, arguments: args }
+        })
+      });
+      assert(response.status === 200, `MCP ${name} expected HTTP 200, got ${response.status}`);
+      const json = await response.json();
+      assert(!json.result?.isError, `MCP ${name} failed: ${JSON.stringify(json.result)}`);
+      return json.result?.content?.[0]?.text || '';
+    }
+
+    const searchDocsText = await callTool(3, 'search_docs', { query: '', limit: 50 });
+    assert(searchDocsText.includes('smoke/postgresql'), 'MCP search_docs missing smoke page');
+
+    const bySlugText = await callTool(4, 'get_page_by_slug', { slug: 'smoke/postgresql' });
+    assert(bySlugText.includes('Smoke PostgreSQL Updated'), 'MCP get_page_by_slug missing edited page');
+    assert(bySlugText.includes('Edited by smoke-test.'), 'MCP get_page_by_slug missing page content');
+
+    const navTreeText = await callTool(5, 'list_nav_tree', {});
+    assert(navTreeText.includes('smoke/postgresql'), 'MCP list_nav_tree missing smoke page');
+
+    const apiEndpointsText = await callTool(6, 'list_api_endpoints', {});
+    for (const endpointPath of ['/llms.txt', '/llms-full.txt', '/skill.md', '/_mcp']) {
+      assert(apiEndpointsText.includes(endpointPath), `MCP list_api_endpoints missing ${endpointPath}`);
+    }
   });
 
   // 8. UI route reachability + clear manual items (no Playwright installed).

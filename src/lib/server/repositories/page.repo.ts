@@ -266,6 +266,92 @@ export async function findAllPages(
 	return hydratePageRows(db, rows, wsUuid, workspaceId);
 }
 
+export interface PublicPageRecord {
+	id: string;
+	path: string;
+	title: string;
+	description: string;
+	content: string;
+	updatedAt: string;
+}
+
+/**
+ * Public documentation read model: only visibility='public' rows in a single
+ * workspace, and only fields safe to expose to unauthenticated callers.
+ */
+export async function listPublicPages(
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<PublicPageRecord[]> {
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return [];
+	const rows = await db
+		.select({
+			id: pages.id,
+			path: pages.slug,
+			title: pages.title,
+			description: pages.description,
+			content: pages.content,
+			updatedAt: pages.updatedAt
+		})
+		.from(pages)
+		.where(
+			and(
+				eq(pages.workspaceId, wsUuid),
+				eq(pages.visibility, 'public'),
+				eq(pages.status, 'published')
+			)
+		)
+		.orderBy(asc(pages.slug));
+	return rows.map((row) => ({
+		id: row.id,
+		path: row.path,
+		title: row.title,
+		description: row.description ?? '',
+		content: row.content ?? '',
+		updatedAt: row.updatedAt.toISOString()
+	}));
+}
+
+/**
+ * Public documentation single-page read model. Non-public, missing, or
+ * cross-workspace pages all resolve to null so callers can return a uniform 404.
+ */
+export async function findPublicPageByPath(
+	pagePath: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<PublicPageRecord | null> {
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return null;
+	const [row] = await db
+		.select({
+			id: pages.id,
+			path: pages.slug,
+			title: pages.title,
+			description: pages.description,
+			content: pages.content,
+			updatedAt: pages.updatedAt
+		})
+		.from(pages)
+		.where(
+			and(
+				eq(pages.workspaceId, wsUuid),
+				eq(pages.visibility, 'public'),
+				eq(pages.status, 'published'),
+				eq(pages.slug, pagePath)
+			)
+		)
+		.limit(1);
+	if (!row) return null;
+	return {
+		id: row.id,
+		path: row.path,
+		title: row.title,
+		description: row.description ?? '',
+		content: row.content ?? '',
+		updatedAt: row.updatedAt.toISOString()
+	};
+}
+
 export async function countPagesByWorkspace(): Promise<Map<string, number>> {
 	const db = await getDb();
 	const rows = await db

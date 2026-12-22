@@ -18,8 +18,9 @@ pnpm smoke
 - Uses the SvelteKit dev remote-function protocol and real HTTP endpoints; never prints or commits real credentials.
 - Stops the dev server, deletes temporary upload files, and resets `lolobase_test` to the seeded baseline via `src/lib/server/db/phase1-live.spec.ts`.
 - Prints a per-check PASS/FAIL summary and exits non-zero on any failure.
+- Exercises the Phase 4 public agent-ready endpoints (`/llms.txt`, `/llms-full.txt?workspace=default`, `/skill.md`, `/w/default/<page>.md`) unauthenticated with cache/content-type/404-leak assertions, plus the new MCP navigation tools.
 
-Last local run result: **9/9 checks passed** (automated evidence below).
+Last local run result: **10/10 checks passed** (automated evidence below).
 
 ### Automated result matrix (actual `pnpm smoke` output)
 
@@ -31,7 +32,8 @@ Last local run result: **9/9 checks passed** (automated evidence below).
 | 4. Kanban move (API/service level) | PASS — default board/task created via remote command, `moveKanbanTaskCommand` moves task to target column |
 | 5. Asset multipart upload + download headers | PASS — PNG multipart upload → `201`; download → `200` with `Content-Security-Policy: default-src 'none'; sandbox`, `X-Content-Type-Options: nosniff`, safe `inline` disposition, byte-for-byte match; SVG upload → `400` |
 | 6. Backup export | PASS — `GET /_api/backup` → `200`, `formatVersion=3`, `workspaceSlug=default`, includes smoke page, no password/secret fields |
-| 7. MCP token + tools/list + tools/call | PASS — `createMcpTokenCommand` issues `wkb_...`; anonymous `/_mcp` → `401`; Bearer `tools/list` → `200` includes `get_agent_guide`, `list_pages`, `get_page`; `tools/call get_page` returns edited smoke page content |
+| 6b. Agent-ready public docs endpoints | PASS - unauthenticated `/llms.txt` -> `200` with public cache headers and canonical `.md` URLs; `/llms-full.txt?workspace=default` -> `200` with public content only; `/skill.md` -> `200` `text/markdown`; public `/w/default/smoke/postgresql.md` -> `200` `text/markdown`; private/workspace-only/missing/unknown-workspace `.md` -> uniform `404` with no leaked content |
+| 7. MCP token + tools/list + tools/call | PASS - `createMcpTokenCommand` issues `wkb_...`; anonymous `/_mcp` -> `401`; Bearer `tools/list` -> `200` includes `get_agent_guide`, `list_pages`, `get_page`, `search_docs`, `get_page_by_slug`, `list_nav_tree`, `list_api_endpoints`; `get_page`/`search_docs`/`get_page_by_slug`/`list_nav_tree`/`list_api_endpoints` calls return expected policy-filtered data |
 | 8. Core UI route reachability | PASS — authenticated `/`, `/home`, `/_auth?mode=signup`, `/_draw`, `/_kanban`, `/_reviews`, `/_tokens`, `/_settings` → `200` |
 | 9. Final sign-out | PASS — cookie cleared and `/home` → `303` |
 
@@ -68,6 +70,7 @@ pnpm dev --port 5173
 #   - Upload a PNG and an SVG in /_assets (PNG accepted, SVG rejected 400)
 #   - Download /_settings backup JSON
 #   - Create a short-lived token in /_tokens and call /_mcp from an external client
+#   - Check unauthenticated public docs: /llms.txt, /llms-full.txt?workspace=default, /skill.md, and a public page's /w/default/<path>.md; private/workspace pages must 404
 
 # 2) Credential hygiene when testing manually:
 #   - Use environment variables or your password manager; never paste real tokens into docs/commits.

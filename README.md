@@ -32,9 +32,14 @@
 - **Version History, Tags, Local Assets & JSON Backups** (`/_history/<path>`, `/_tags`, `/_assets`, `/_settings`).
 - **Kanban Boards & Tasks** (`/_kanban`) — Keyed columns, fractional-rank task ordering with transactional moves/rebalance, checklists, due dates, and note extraction.
 
+### Agent-Ready Public Documentation (`/llms.txt`, `/llms-full.txt`, `/skill.md`, `/w/<workspace>/<path>.md`)
+- **Unauthenticated, read-only endpoints** - Expose **only `visibility=public` pages** from a single workspace (default workspace unless a valid `?workspace=<slug>` is provided), with no private/internal metadata or secrets and public `Cache-Control` headers.
+- **Mintlify-style discovery** - `GET /llms.txt` returns a Markdown link index (titles, canonical `.md` URLs, descriptions), `GET /llms-full.txt` returns merged full Markdown for the workspace, `GET /skill.md` returns product capabilities + API/MCP usage guide, and `GET /w/<workspace>/<path>.md` returns raw Markdown for a single public page (all non-public/missing pages return a uniform `404`).
+
 ### Native MCP Server for AI Agents (`/_mcp` & `/_tokens`)
-- **Streamable HTTP JSON-RPC 2.0 MCP Server** (`2025-03-26`) — Supports `initialize`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`, and `prompts/get`.
-- **Expiring, Scoped Personal Access Tokens (`wkb_...`)** — Configurable expiration, workspace scoping, and granular scopes. Plaintext is shown once; only SHA-256 hashes are persisted in `mcp_tokens`.
+- **Streamable HTTP JSON-RPC 2.0 MCP Server** (`2025-03-26`) - Supports `initialize`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`, and `prompts/get`.
+- **Agent navigation tools** - `search_docs`, `get_page_by_slug`, `list_nav_tree`, `list_api_endpoints` in addition to page/comment/approval/note/Kanban tools; every tool enforces the token workspace, visibility, and live RBAC page rules.
+- **Expiring, Scoped Personal Access Tokens (`wkb_...`)** - Configurable expiration, workspace scoping, and granular scopes. Plaintext is shown once; only SHA-256 hashes are persisted in `mcp_tokens`.
 
 ---
 
@@ -54,7 +59,7 @@ src/
 │   │   └── mcp/               # Streamable HTTP JSON-RPC protocol, tool registry & RBAC gate
 │   ├── remote/                # Thin SvelteKit Remote Functions (*.remote.ts)
 │   └── components/            # Modular shadcn-svelte & domain UI components
-├── routes/                    # Wiki views, /_ system views, /_mcp & /_api endpoints
+├── routes/                    # Wiki views, /_ system views, /_mcp, /_api, /llms.txt, /skill.md & raw .md endpoints
 drizzle/                       # Drizzle SQL migrations (0000 → 0003) and snapshots
 scripts/
 ├── start.mjs                  # Production runner
@@ -193,6 +198,19 @@ claude mcp add --transport http wiki-kb http://127.0.0.1:5173/_mcp \
 ```
 
 Connected agents receive server `instructions`, built-in MCP prompts (`write_wiki_page`, `link_knowledge_graph`, `propose_page_update`), the `get_agent_guide` tool, and downloadable `SKILL.md` from `/_tokens`.
+
+**MCP tools:** read tools `get_agent_guide`, `list_pages`, `search_pages`, `get_page`, `search_docs`, `get_page_by_slug`, `list_nav_tree`, `list_api_endpoints`, `list_tags`, `get_knowledge_graph`, `get_page_comments`, `list_notes`, `get_note`, `list_kanban_boards`, `get_kanban_board`; write tools `create_page`, `update_page`, `add_comment`, `submit_edit_proposal`, `create_note`, `update_note`, `delete_note`, `create_kanban_task`, `update_kanban_task`, `move_kanban_task`, `delete_kanban_task`.
+
+**Agent-ready public docs (no token needed):**
+
+```bash
+curl -s http://127.0.0.1:5173/llms.txt
+curl -s "http://127.0.0.1:5173/llms-full.txt?workspace=default"
+curl -s http://127.0.0.1:5173/skill.md
+curl -s http://127.0.0.1:5173/w/default/<page/path>.md
+```
+
+These endpoints only expose `visibility=public` pages in one workspace (`?workspace=<slug>` supported, defaulting safely to `default`); private, workspace-only, cross-workspace, or missing raw `.md` pages return `404`.
 
 ---
 

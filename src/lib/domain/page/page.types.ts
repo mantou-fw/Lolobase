@@ -30,6 +30,8 @@ export interface PageLinkRef {
 }
 
 export interface PageDetail extends PageSummary {
+	/** Workspace slug (tenant) that owns this page; used for raw Markdown links. */
+	workspaceSlug: string;
 	content: string;
 	renderedHtml: string;
 	toc: PageTocItem[];

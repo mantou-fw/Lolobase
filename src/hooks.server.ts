@@ -5,11 +5,24 @@ import { WORKSPACE_COOKIE_NAME } from '#lib/server/security/workspace-context.js
 import { verifyNativeAccessToken } from '#lib/server/services/auth.service.js';
 import { resolveActiveWorkspaceMembership } from '#lib/server/repositories/membership.repo.js';
 
-const PUBLIC_EXACT_PATHS = new Set(['/_auth', '/_mcp', '/robots.txt', '/favicon.svg']);
+const PUBLIC_EXACT_PATHS = new Set([
+	'/_auth',
+	'/_mcp',
+	'/llms.txt',
+	'/llms-full.txt',
+	'/skill.md',
+	'/robots.txt',
+	'/favicon.svg'
+]);
 const PUBLIC_PREFIXES = ['/_auth/', '/_mcp/', '/_app/', '/_api/'];
 
 function isPublicPath(pathname: string): boolean {
-	if (PUBLIC_EXACT_PATHS.has(pathname)) return true;
+	const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
+	if (PUBLIC_EXACT_PATHS.has(normalized)) return true;
+	// Public raw Markdown docs live under /w/<workspace>/<path>.md. Other /w/
+	// routes remain protected. Non-public/invalid .md paths reach the handler
+	// and receive a uniform 404 without leaking existence.
+	if (normalized.startsWith('/w/') && normalized.endsWith('.md')) return true;
 	return PUBLIC_PREFIXES.some((prefix) => pathname.startsWith(prefix));
 }
 
