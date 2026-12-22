@@ -2,9 +2,11 @@ import katex from 'katex';
 import { marked, Marked, Renderer } from 'marked';
 import { rewriteWikiLinksToMarkdown } from '../page/page-links.js';
 import { slugifyTitle } from '../page/page-path.js';
+import { getHtmlAttribute, maskHtmlCommentsInChars, scanHtmlStartTags } from './html-scan.js';
 import {
 	createMdxBudget,
-	processMdxComponents
+	processMdxComponents,
+	type MdxBudget
 } from '../../server/services/markdown-components.js';
 
 export interface ScannedMarkdownHeading {
@@ -16,6 +18,12 @@ export interface ScannedMarkdownHeading {
 const CODE_FENCE_OR_INLINE_RE = /(```[\s\S]*?```|`[^`\n]+`)/g;
 const DISPLAY_MATH_RE = /\$\$([\s\S]+?)\$\$/g;
 const INLINE_MATH_RE = /(?<!\\)\$([^\n$]+?)(?<!\\)\$/g;
+const ALLOWED_MDX_TAG_NAMES =
+	'Callout|Steps|Step|Tabs|Tab|CodeGroup|CardGroup|Card|Accordion|AccordionItem|Snippet';
+const ALLOWED_MDX_TAG_RE = new RegExp(
+	`<\\/?(?:${ALLOWED_MDX_TAG_NAMES})\\b(?:[^>"']|"[^"]*"|'[^']*')*>`,
+	'g'
+);
 
 function stripInlineTags(html: string): string {
 	return html.replace(/<[^>]+>/g, '').trim();
@@ -50,7 +58,9 @@ function preprocessInlineMath(markdown: string): string {
 /**
  * Scan headings with the same marked parser, preprocessing (wiki links, math,
  * MDX components) and renderer heading slug logic used by markdown.service.ts
- * so heading IDs/anchors match rendered output.
+ * so heading IDs/anchors match rendered output. The MDX budget, depth and
+ * stack are threaded through nested component renders exactly like the
+ * renderer so >2000-tag documents stay aligned.
  */
 export function scanMarkdownHeadings(markdown: string): ScannedMarkdownHeading[] {
 	const headings: ScannedMarkdownHeading[] = [];
@@ -67,15 +77,22 @@ export function scanMarkdownHeadings(markdown: string): ScannedMarkdownHeading[]
 		return `<h${depth} id="${id}">${renderedInline}</h${depth}>\n`;
 	};
 	const markedInstance = new Marked({ gfm: true, breaks: false, renderer });
-	const renderHtml = (rawMarkdown: string): string => {
+	const renderHtml = (
+		rawMarkdown: string,
+		snippets: Record<string, string>,
+		stack: string[],
+		depth: number,
+		budget: MdxBudget
+	): string => {
 		const withLinks = rewriteWikiLinksToMarkdown(rawMarkdown, '');
 		const withMath = preprocessInlineMath(withLinks);
 		const processed = processMdxComponents(withMath, {
-			snippets: {},
-			depth: 0,
-			stack: [],
-			budget: createMdxBudget(),
-			renderInner: (innerMarkdown) => renderHtml(innerMarkdown)
+			snippets,
+			depth,
+			stack,
+			budget,
+			renderInner: (innerMarkdown, innerSnippets, innerStack, innerDepth, innerBudget) =>
+				renderHtml(innerMarkdown, innerSnippets, innerStack, innerDepth, innerBudget)
 		});
 		const rawHtml = markedInstance.parse(processed.markdown) as string;
 		return rawHtml.replace(
@@ -83,7 +100,7 @@ export function scanMarkdownHeadings(markdown: string): ScannedMarkdownHeading[]
 			(full, key: string) => processed.tokens.get(key) ?? full
 		);
 	};
-	renderHtml(markdown);
+	renderHtml(markdown, {}, [], 0, createMdxBudget());
 	return headings;
 }
 
@@ -97,6 +114,7 @@ interface MarkdownToken {
 	type?: string;
 	raw?: string;
 	text?: string;
+	block?: boolean;
 	tokens?: MarkdownToken[];
 	items?: MarkdownToken[];
 }
@@ -114,6 +132,94 @@ function maskMappedRange(
 		if (original === undefined) continue;
 		if (chars[original] !== '\n') chars[original] = ' ';
 	}
+}
+
+interface LocatedRaw {
+	map: SourceMap;
+	endIndex: number;
+}
+
+/**
+ * Locate a token raw within its parent text. Exact matches are preferred;
+ * marked dedents child block tokens inside list items/blockquotes, so fall
+ * back to a line-aware match that tolerates leading indentation/prefixes and
+ * maps each raw line's content back onto its original source line.
+ */
+function locateRaw(
+	text: string,
+	raw: string,
+	cursor: number,
+	baseMap: SourceMap
+): LocatedRaw | null {
+	const exact = text.indexOf(raw, cursor);
+	if (exact >= 0) {
+		return {
+			map: (innerIndex) => baseMap(exact + innerIndex),
+			endIndex: exact + raw.length
+		};
+	}
+	if (!raw.trim()) return null;
+	const rawLines = raw.split('\n');
+	const textLines = text.split('\n');
+	const textLineStarts: number[] = [];
+	let offset = 0;
+	for (const line of textLines) {
+		textLineStarts.push(offset);
+		offset += line.length + 1;
+	}
+	let cursorLine = 0;
+	while (
+		cursorLine + 1 < textLineStarts.length &&
+		textLineStarts[cursorLine + 1]! <= cursor
+	) {
+		cursorLine += 1;
+	}
+	for (
+		let startLine = cursorLine;
+		startLine + rawLines.length <= textLines.length;
+		startLine += 1
+	) {
+		let matches = true;
+		for (let lineIndex = 0; lineIndex < rawLines.length; lineIndex += 1) {
+			const rawTrim = rawLines[lineIndex]!.trim();
+			const textTrim = textLines[startLine + lineIndex]!.trim();
+			if (textTrim === rawTrim) continue;
+			if (lineIndex === 0 && rawTrim && textTrim.endsWith(rawTrim)) continue;
+			matches = false;
+			break;
+		}
+		if (!matches) continue;
+		const mapping = new Array<number | undefined>(raw.length).fill(undefined);
+		let rawLineStart = 0;
+		for (let lineIndex = 0; lineIndex < rawLines.length; lineIndex += 1) {
+			const rawLine = rawLines[lineIndex]!;
+			const textLine = textLines[startLine + lineIndex]!;
+			const rawTrimStart = rawLine.trimStart();
+			if (rawTrimStart) {
+				const rawLeading = rawLine.length - rawTrimStart.length;
+				const contentStart = textLine.indexOf(rawTrimStart);
+				if (contentStart >= 0) {
+					const contentLength = Math.min(
+						rawTrimStart.length,
+						textLine.length - contentStart
+					);
+					const textLineStart = textLineStarts[startLine + lineIndex]!;
+					for (let index = 0; index < contentLength; index += 1) {
+						mapping[rawLineStart + rawLeading + index] = baseMap(
+							textLineStart + contentStart + index
+						);
+					}
+				}
+			}
+			rawLineStart += rawLine.length + 1;
+		}
+		const lastLineIndex = startLine + rawLines.length - 1;
+		return {
+			map: (index) => mapping[index],
+			endIndex: textLineStarts[lastLineIndex]! + textLines[lastLineIndex]!.length
+		};
+	}
+	return null;
 }
 
 function stripBlockquotePrefixesForMap(
@@ -146,6 +252,90 @@ function stripBlockquotePrefixesForMap(
 	};
 }
 
+function alignBlockquoteMap(
+	strippedText: string,
+	targetText: string,
+	map: SourceMap
+): SourceMap | null {
+	if (strippedText === targetText) return map;
+	if (strippedText.startsWith(targetText)) {
+		return (index) => map(index);
+	}
+	if (strippedText.replace(/\n+$/, '') === targetText.replace(/\n+$/, '')) {
+		return (index) => map(index);
+	}
+	return null;
+}
+
+function replaceWithSpacesPreservingLines(source: string, pattern: RegExp): string {
+	const chars = source.split('');
+	for (const match of source.matchAll(pattern)) {
+		const start = match.index ?? 0;
+		const end = start + match[0].length;
+		for (let index = start; index < end; index += 1) {
+			if (chars[index] !== '\n') chars[index] = ' ';
+		}
+	}
+	return chars.join('');
+}
+
+function markLineRange(
+	mark: Uint8Array,
+	source: string,
+	start: number,
+	end: number
+): void {
+	for (let index = start; index < end; index += 1) {
+		if (source[index] !== '\n') mark[index] = 1;
+	}
+}
+
+/**
+ * Mask code-like regions inside an HTML/MDX raw token. Allowed MDX component
+ * tags are replaced by spaces (preserving positions) and the inner Markdown
+ * is lexed again so fenced/indented/inline code inside components is masked
+ * consistently with the renderer. Non-MDX HTML also masks comments and
+ * block-level <pre>/<code> blocks without masking inline HTML where marked
+ * still parses Markdown links.
+ */
+function maskHtmlRawToken(
+	raw: string,
+	tokenMap: SourceMap,
+	chars: string[],
+	blockToken: boolean
+): void {
+	ALLOWED_MDX_TAG_RE.lastIndex = 0;
+	const mark = new Uint8Array(raw.length);
+	const maskPattern = (pattern: RegExp) => {
+		for (const match of raw.matchAll(pattern)) {
+			const start = match.index ?? 0;
+			markLineRange(mark, raw, start, start + match[0].length);
+		}
+	};
+	maskPattern(/<!--[\s\S]*?(?:-->|$)/g);
+	const hasMdxTags = ALLOWED_MDX_TAG_RE.test(raw);
+	ALLOWED_MDX_TAG_RE.lastIndex = 0;
+	if (hasMdxTags) {
+		const stripped = replaceWithSpacesPreservingLines(raw, ALLOWED_MDX_TAG_RE);
+		ALLOWED_MDX_TAG_RE.lastIndex = 0;
+		try {
+			const tokens = marked.lexer(stripped) as unknown as MarkdownToken[];
+			maskTokens(tokens, stripped, tokenMap, chars);
+		} catch {
+			// If re-lexing a malformed component fragment fails, keep the safe
+			// base comment mask and let the outer validation surface the error.
+		}
+	} else if (blockToken) {
+		maskPattern(/<pre\b[^>]*>[\s\S]*?<\/pre\s*>|<code\b[^>]*>[\s\S]*?<\/code\s*>/gi);
+	}
+	for (let index = 0; index < mark.length; index += 1) {
+		if (!mark[index]) continue;
+		const original = tokenMap(index);
+		if (original === undefined) continue;
+		if (chars[original] !== '\n') chars[original] = ' ';
+	}
+}
+
 function maskTokens(
 	tokens: MarkdownToken[],
 	text: string,
@@ -156,55 +346,46 @@ function maskTokens(
 	for (const token of tokens) {
 		const raw = typeof token.raw === 'string' ? token.raw : '';
 		if (!raw) continue;
-		let index = text.indexOf(raw, cursor);
-		if (index < 0) {
-			// Marked normalizes indentation in a few child token raws (e.g.
-			// list-item continuations). Code tokens still contain their literal
-			// source substring; skip non-matching structural tokens.
-			continue;
-		}
-		const end = index + raw.length;
-		const tokenMap: SourceMap = (innerIndex) => baseMap(index + innerIndex);
+		const located = locateRaw(text, raw, cursor, baseMap);
+		if (!located) continue;
+		const tokenMap = located.map;
 		if (token.type === 'code' || token.type === 'codespan') {
 			maskMappedRange(chars, tokenMap, 0, raw.length);
 		} else if (token.type === 'html') {
-			const htmlCodeRe = /<pre\b[^>]*>[\s\S]*?<\/pre\s*>|<code\b[^>]*>[\s\S]*?<\/code\s*>/gi;
-			for (const match of raw.matchAll(htmlCodeRe)) {
-				const start = match.index ?? 0;
-				maskMappedRange(chars, tokenMap, start, start + match[0].length);
-			}
+			maskHtmlRawToken(raw, tokenMap, chars, token.block === true);
 		} else if (token.type === 'blockquote' && typeof token.text === 'string') {
 			const stripped = stripBlockquotePrefixesForMap(raw, tokenMap);
-			if (stripped.text === token.text) {
-				maskTokens(token.tokens ?? [], token.text, stripped.map, chars);
+			const aligned = alignBlockquoteMap(stripped.text, token.text, stripped.map);
+			if (aligned) {
+				maskTokens(token.tokens ?? [], token.text, aligned, chars);
 			}
 		} else if (token.type === 'list' && Array.isArray(token.items)) {
 			let itemCursor = 0;
 			for (const item of token.items) {
 				const itemRaw = typeof item.raw === 'string' ? item.raw : '';
 				if (!itemRaw) continue;
-				const itemIndex = raw.indexOf(itemRaw, itemCursor);
-				if (itemIndex < 0) continue;
-				const itemMap: SourceMap = (innerIndex) => tokenMap(itemIndex + innerIndex);
-				maskTokens(item.tokens ?? [], itemRaw, itemMap, chars);
-				itemCursor = itemIndex + itemRaw.length;
+				const itemLocated = locateRaw(raw, itemRaw, itemCursor, tokenMap);
+				if (!itemLocated) continue;
+				maskTokens(item.tokens ?? [], itemRaw, itemLocated.map, chars);
+				itemCursor = itemLocated.endIndex;
 			}
 		} else if (Array.isArray(token.tokens) && token.tokens.length > 0) {
 			maskTokens(token.tokens, raw, tokenMap, chars);
 		}
-		cursor = end;
+		cursor = located.endIndex;
 	}
 }
 
 /**
- * Replace Markdown code regions (real marked code/codespan tokens, fenced code
- * including nested/blockquote fences, indented code blocks, inline HTML
- * <pre>/<code>, and inline code spans) with spaces while preserving line
- * breaks and character positions for link/reference scanning.
+ * Replace Markdown code regions (marked code/codespan tokens, fenced code
+ * including nested/list/blockquote fences, indented code blocks, MDX/HTML
+ * code blocks, inline HTML blocks and inline code spans) with spaces while
+ * preserving line breaks and character positions for link/reference scanning.
  */
 export function maskMarkdownCode(markdown: string): string {
 	const source = markdown.replace(/\r\n/g, '\n');
 	const chars = source.split('');
+	maskHtmlCommentsInChars(source, chars);
 	const tokens = marked.lexer(source) as unknown as MarkdownToken[];
 	maskTokens(tokens, source, (index) => index, chars);
 	return chars.join('');
@@ -214,11 +395,9 @@ export function maskMarkdownCode(markdown: string): string {
 export function extractExplicitHeadingIds(markdown: string): string[] {
 	const masked = maskMarkdownCode(markdown);
 	const ids: string[] = [];
-	const headingTagRe = /<h[1-6]\b([^>]*)>/gi;
-	for (const tagMatch of masked.matchAll(headingTagRe)) {
-		const attrs = tagMatch[1] ?? '';
-		const idMatch = /(?:^|\s)id\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i.exec(attrs);
-		const id = (idMatch?.[1] ?? idMatch?.[2] ?? idMatch?.[3] ?? '').trim();
+	for (const tag of scanHtmlStartTags(masked)) {
+		if (!/^h[1-6]$/.test(tag.name)) continue;
+		const id = (getHtmlAttribute(tag, 'id') ?? '').trim();
 		if (id) ids.push(id);
 	}
 	return ids;

@@ -642,9 +642,7 @@ async function validateWorkspaceDocs(
 	return validateDocsSet(validationFiles, {
 		docsRoot,
 		existingPagePaths,
-		validateManifestPageReferences: validationFiles.some((file) =>
-			isMarkdownDocPath(file.path)
-		)
+		validateManifestPageReferences: true
 	});
 }
 
@@ -810,18 +808,22 @@ async function evaluatePushFreshness(input: {
 			reason: `GitHub compare API unavailable or returned invalid data (${compare.reason}); refusing to sync`
 		};
 	}
+	const pendingRetry = Boolean(state.resyncRequired);
+	const resetGuidance = pendingRetry
+		? `; pending resync marker for ${input.sha.slice(0, 12)} remains active; operator must run pnpm github:sync-reset --repo ${input.repoFullName} --branch ${input.branch} --reset after review before other pushes can sync`
+		: '';
 	if (compare.status === 'ahead') return { kind: 'fresh' };
 	if (compare.status === 'identical') {
 		return {
 			kind: 'ignored',
 			noop: true,
-			reason: `Push SHA ${input.sha.slice(0, 12)} is identical to the last synced state`
+			reason: `Push SHA ${input.sha.slice(0, 12)} is identical to the last synced state${resetGuidance}`
 		};
 	}
 	if (compare.status === 'behind' || compare.status === 'diverged') {
 		return {
 			kind: 'ignored',
-			reason: `Push is ${compare.status} relative to last synced state ${state.lastSha.slice(0, 12)}`
+			reason: `Push is ${compare.status} relative to last synced state ${state.lastSha.slice(0, 12)}${resetGuidance}`
 		};
 	}
 	return {
@@ -1268,6 +1270,15 @@ async function handlePullRequest(
 	const headRepoRaw = asString(asRecord(head?.repo)?.full_name);
 	const headSha = asString(head?.sha);
 	const baseRef = asString(base?.ref);
+	if (!baseRef) {
+		return finalizeReport(
+			rejectedReport('pull_request', action, ['Pull request payload is missing base.ref'], {
+				repo: baseRepo,
+				branch: baseRef,
+				sha: headSha
+			})
+		);
+	}
 	if (!headRepoRaw || !isValidRepoFullName(headRepoRaw)) {
 		return finalizeReport(
 			ignoredReport('pull_request', action, 'Pull request head repository is unavailable or invalid', {
@@ -1300,7 +1311,7 @@ async function handlePullRequest(
 		...baseMapping,
 		docsRoot: baseMapping.docsRoot || headMapping.docsRoot
 	};
-	if (baseRef && !branchAllowed(baseRef, resolved.branches)) {
+	if (!branchAllowed(baseRef, resolved.branches)) {
 		return finalizeReport(
 			ignoredReport('pull_request', action, `Branch "${baseRef}" is not configured for sync`, {
 				repo: baseRepo,
@@ -1322,7 +1333,7 @@ async function handlePullRequest(
 	report.sha = headSha;
 	report.workspace = workspace.slug;
 
-	const branchSyncState = baseRef ? await getGitHubSyncState(baseRepo, baseRef) : null;
+	const branchSyncState = await getGitHubSyncState(baseRepo, baseRef);
 	if (branchSyncState?.resyncRequired) {
 		const reason = `Manual resync required before PR processing: ${branchSyncState.resyncReason || 'pending sync failure'}`;
 		return finalizeReport(

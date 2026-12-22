@@ -8,6 +8,7 @@ import {
 	maskMarkdownCode,
 	scanMarkdownHeadings
 } from '../../domain/docs/markdown-scan.js';
+import { getHtmlAttribute, scanHtmlStartTags } from '../../domain/docs/html-scan.js';
 import { getManifestNavGroups } from '../../domain/docs/docs-manifest.js';
 import {
 	isReservedPath,
@@ -29,6 +30,7 @@ export type DocsValidationIssueCode =
 	| 'invalid_link'
 	| 'invalid_manifest'
 	| 'invalid_openapi'
+	| 'invalid_markdown'
 	| 'duplicate_page_path';
 
 export interface DocsValidationIssue {
@@ -246,8 +248,17 @@ export function parseDocFile(filePath: string, content: string): ParsedDocFile {
 	} else {
 		data = schemaParsed.data;
 	}
-	const title = data.title?.trim() || firstMarkdownHeadingTitle(parsed.body);
+	let title = data.title?.trim() ?? '';
+	let titleScanFailed = false;
 	if (!title) {
+		try {
+			title = firstMarkdownHeadingTitle(parsed.body);
+		} catch (error) {
+			titleScanFailed = true;
+			issues.push(issue('invalid_markdown', filePath, markdownParseErrorMessage(error)));
+		}
+	}
+	if (!title && !titleScanFailed) {
 		issues.push(
 			issue(
 				'invalid_frontmatter',
@@ -285,6 +296,16 @@ export function parseDocFile(filePath: string, content: string): ParsedDocFile {
 
 function lineNumberAt(source: string, index: number, offset = 0): number {
 	return offset + source.slice(0, index).split('\n').length;
+}
+
+function markdownParseErrorMessage(error: unknown): string {
+	const detail =
+		error instanceof Error && error.message
+			? error.message
+			: typeof error === 'string'
+				? error
+				: 'parse failed';
+	return `Unable to parse Markdown structure: ${detail}`;
 }
 
 interface ExtractedDocLink {
@@ -341,20 +362,22 @@ function extractDocLinks(body: string, lineOffset: number): ExtractedDocLink[] {
 		});
 	}
 	const markdownRe =
-		/(?<!!)\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g;
+		/(?<!!)\[((?:[^\]\\]|\\.)*)\]\(\s*(?:<((?:[^<>\\]|\\.)*)>|((?:[^()\s\\]|\\.)+))(?:\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:[^()\\]|\\.)*\)))?\s*\)/g;
 	for (const match of linkSource.matchAll(markdownRe)) {
+		const raw = (match[2] ?? match[3] ?? '').trim();
+		if (!raw) continue;
 		links.push({
-			raw: match[1]!.trim(),
+			raw,
 			line: lineNumberAt(linkSource, match.index ?? 0, lineOffset)
 		});
 	}
-	const htmlAnchorRe = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
-	for (const match of source.matchAll(htmlAnchorRe)) {
-		const raw = (match[1] ?? match[2] ?? match[3] ?? '').trim();
+	for (const tag of scanHtmlStartTags(source)) {
+		if (tag.name !== 'a') continue;
+		const raw = (getHtmlAttribute(tag, 'href') ?? '').trim();
 		if (raw) {
 			links.push({
 				raw,
-				line: lineNumberAt(source, match.index ?? 0, lineOffset)
+				line: lineNumberAt(source, tag.start, lineOffset)
 			});
 		}
 	}
@@ -675,7 +698,14 @@ export function validateDocsSet(
 		const pagePath = mapDocsFilePathToPagePath(file.path, docsRoot);
 		if (pagePath) {
 			const parsedMarkdown = parseMarkdownFrontmatter(file.path, file.content);
-			headingsByPage.set(pagePath, extractHeadingIdSet(parsedMarkdown.body));
+			try {
+				headingsByPage.set(pagePath, extractHeadingIdSet(parsedMarkdown.body));
+			} catch (error) {
+				headingsByPage.set(pagePath, new Set());
+				issues.push(
+					issue('invalid_markdown', file.path, markdownParseErrorMessage(error))
+				);
+			}
 		}
 	}
 
@@ -703,17 +733,38 @@ export function validateDocsSet(
 			continue;
 		}
 		const markdown = parseMarkdownFrontmatter(file.path, file.content);
-		const doc = parseDocFile(file.path, file.content);
+		let doc: ParsedDocFile;
+		try {
+			doc = parseDocFile(file.path, file.content);
+		} catch (error) {
+			issues.push(issue('invalid_markdown', file.path, markdownParseErrorMessage(error)));
+			continue;
+		}
 		for (const item of doc.issues) issues.push(item);
+		const markdownFailed = doc.issues.some((item) => item.code === 'invalid_markdown');
 		const lineOffset = file.content.length - markdown.body.length > 0
 			? file.content.slice(0, file.content.length - markdown.body.length).split('\n').length - 1
 			: 0;
 		const currentPagePath = mapDocsFilePathToPagePath(file.path, docsRoot);
 		const linkHeadings = new Map(headingsByPage);
-		if (currentPagePath) {
-			linkHeadings.set(currentPagePath, extractHeadingIdSet(markdown.body));
+		if (currentPagePath && !markdownFailed) {
+			try {
+				linkHeadings.set(currentPagePath, extractHeadingIdSet(markdown.body));
+			} catch (error) {
+				issues.push(
+					issue('invalid_markdown', file.path, markdownParseErrorMessage(error))
+				);
+			}
 		}
-		for (const link of extractDocLinks(markdown.body, lineOffset)) {
+		if (markdownFailed) continue;
+		let docLinks: ExtractedDocLink[];
+		try {
+			docLinks = extractDocLinks(markdown.body, lineOffset);
+		} catch (error) {
+			issues.push(issue('invalid_markdown', file.path, markdownParseErrorMessage(error)));
+			continue;
+		}
+		for (const link of docLinks) {
 			const raw = link.raw;
 			if (!raw) continue;
 			if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {

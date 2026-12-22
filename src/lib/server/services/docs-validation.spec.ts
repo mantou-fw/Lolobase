@@ -3,12 +3,14 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { scanMarkdownHeadings } from '../../domain/docs/markdown-scan.js';
 import {
 	formatDocsValidationReport,
 	mapDocsFilePathToPagePath,
 	parseDocFile,
 	validateDocsSet
 } from './docs-validation.service.js';
+import { renderMarkdownDocument } from './markdown.service.js';
 
 const VALID_OPENAPI = `openapi: 3.0.3
 info:
@@ -658,6 +660,235 @@ describe('docs validation service and CLI', () => {
 		expect(h2Only.issues.some((item) => item.message.includes('top-level H1'))).toBe(true);
 		const h1AfterH2 = parseDocFile('docs/h1.md', '## Subheading\n\n# Real Title\n\nBody');
 		expect(h1AfterH2.metadata?.title).toBe('Real Title');
+	});
+
+	it('masks list/blockquote/MDX code, ignores HTML comments/data-href/quoted ids, and handles deep/budget limits', () => {
+		const listCode = validateDocsSet(
+			[
+				{
+					path: 'docs/list-code.md',
+					content: [
+						'# List Code',
+						'',
+						'- item',
+						'',
+						'  ```md',
+						'  [list fence](missing-list-fence.md)',
+						'  ```',
+						'',
+						'1. ordered',
+						'',
+						'   ~~~md',
+						'   [ordered fence](missing-ordered-fence.md)',
+						'   ~~~',
+						'',
+						'- outer',
+						'  - inner',
+						'',
+						'    ```md',
+						'    [nested fence](missing-nested-fence.md)',
+						'    ```',
+						'',
+						'- indented',
+						'',
+						'      [list indented](missing-list-indented.md)',
+						'      [more indented](missing-list-indented-2.md)',
+						'',
+						'- item',
+						'    [continuation link](missing-list-continuation.md)',
+						'',
+						'Paragraph',
+						'    [paragraph continuation](missing-para-continuation.md)'
+					].join('\n')
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		const listDead = listCode.issues
+			.filter((item) => item.code === 'dead_link')
+			.map((item) => item.message);
+		for (const masked of [
+			'missing-list-fence.md',
+			'missing-ordered-fence.md',
+			'missing-nested-fence.md',
+			'missing-list-indented.md',
+			'missing-list-indented-2.md'
+		]) {
+			expect(listDead.some((message) => message.includes(masked)), masked).toBe(false);
+		}
+		expect(
+			listDead.some((message) => message.includes('missing-list-continuation.md'))
+		).toBe(true);
+		expect(
+			listDead.some((message) => message.includes('missing-para-continuation.md'))
+		).toBe(true);
+
+		const eofBlockquotes = validateDocsSet(
+			[
+				{
+					path: 'docs/bq-fence-eof.md',
+					content: '# BQ Fence\n\n> ```\n> [fence eof](missing-bq-eof.md)\n> ```\n'
+				},
+				{
+					path: 'docs/bq-inline-eof.md',
+					content: '# BQ Inline\n\n> `[inline eof](missing-bq-inline-eof.md)`\n'
+				},
+				{
+					path: 'docs/bq-indent-eof.md',
+					content: '# BQ Indent\n\n>     [indented eof](missing-bq-indent-eof.md)\n'
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(eofBlockquotes.ok).toBe(true);
+		expect(eofBlockquotes.issues).toEqual([]);
+
+		const mdx = validateDocsSet(
+			[
+				{
+					path: 'docs/mdx.md',
+					content: [
+						'# MDX',
+						'',
+						'<Callout>',
+						'```',
+						'[mdx fence](missing-mdx-fence.md)',
+						'```',
+						'</Callout>',
+						'',
+						'<Callout>',
+						'',
+						'    [mdx indented](missing-mdx-indented.md)',
+						'',
+						'</Callout>',
+						'',
+						'<Callout>',
+						'',
+						'- item',
+						'    [mdx list link](missing-mdx-list-link.md)',
+						'',
+						'</Callout>',
+						'',
+						'<Callout>[mdx inline link](missing-mdx-inline-link.md)</Callout>',
+						'',
+						'<Callout>`[mdx inline code](missing-mdx-inline-code.md)`</Callout>',
+						'',
+						'<Callout><code>[mdx inline code tag](missing-mdx-code-tag.md)</code></Callout>',
+						'',
+						'<Callout>',
+						'<pre><code>[mdx block pre](missing-mdx-block-pre.md)</code></pre>',
+						'</Callout>'
+					].join('\n')
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		const mdxDead = mdx.issues
+			.filter((item) => item.code === 'dead_link')
+			.map((item) => item.message);
+		expect(mdxDead.some((message) => message.includes('missing-mdx-fence.md'))).toBe(false);
+		expect(mdxDead.some((message) => message.includes('missing-mdx-indented.md'))).toBe(false);
+		expect(mdxDead.some((message) => message.includes('missing-mdx-inline-code.md'))).toBe(false);
+		expect(mdxDead.some((message) => message.includes('missing-mdx-block-pre.md'))).toBe(false);
+		expect(mdxDead.some((message) => message.includes('missing-mdx-list-link.md'))).toBe(true);
+		expect(mdxDead.some((message) => message.includes('missing-mdx-inline-link.md'))).toBe(true);
+		expect(mdxDead.some((message) => message.includes('missing-mdx-code-tag.md'))).toBe(true);
+
+		const htmlEdges = validateDocsSet(
+			[
+				{
+					path: 'docs/html.md',
+					content: [
+						'# HTML',
+						'',
+						'<!-- [comment](missing-comment.md) -->',
+						'<!--',
+						'[multi comment](missing-multi-comment.md)',
+						'-->',
+						'<a data-href="missing-data-href.md">data</a>',
+						'<a xlink:href="missing-xlink.md">xlink</a>',
+						'<a title=" href=missing-title " href="missing-real-href.md">real</a>',
+						'<h2 title=" id=fake" id="real">Real</h2>',
+						'<h3 data-id="data-fake" id="a&amp;b">Entity</h3>',
+						'',
+						'[Real](#real) [Fake](#fake) [Data fake](#data-fake) [Entity](#a%26b)'
+					].join('\n')
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		const htmlDead = htmlEdges.issues
+			.filter((item) => item.code === 'dead_link')
+			.map((item) => item.message);
+		expect(htmlDead.some((message) => message.includes('missing-comment.md'))).toBe(false);
+		expect(htmlDead.some((message) => message.includes('missing-multi-comment.md'))).toBe(false);
+		expect(htmlDead.some((message) => message.includes('missing-data-href.md'))).toBe(false);
+		expect(htmlDead.some((message) => message.includes('missing-xlink.md'))).toBe(false);
+		expect(htmlDead.some((message) => message.includes('missing-real-href.md'))).toBe(true);
+		expect(htmlDead.some((message) => message.includes('"#fake"'))).toBe(true);
+		expect(htmlDead.some((message) => message.includes('"#real"'))).toBe(false);
+		expect(htmlDead.some((message) => message.includes('"#data-fake"'))).toBe(true);
+		expect(htmlDead.some((message) => message.includes('"#a&b"'))).toBe(false);
+
+		const linkEdges = validateDocsSet(
+			[
+				{
+					path: 'docs/link-edges.md',
+					content: [
+						'# Link Edges',
+						'',
+						'[escaped close\\](missing-escaped-close.md)',
+						'[angle](<missing space.md>)',
+						'Text <code>[inline code tag](missing-inline-code-tag.md)</code> after.',
+						'Text <pre>[inline pre](missing-inline-pre.md)</pre> after.',
+						'<pre><code>[block pre](missing-block-pre.md)</code></pre>'
+					].join('\n')
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		const edgeDead = linkEdges.issues
+			.filter((item) => item.code === 'dead_link')
+			.map((item) => item.message);
+		expect(edgeDead.some((message) => message.includes('missing-escaped-close.md'))).toBe(false);
+		expect(edgeDead.some((message) => message.includes('missing space.md'))).toBe(true);
+		expect(edgeDead.some((message) => message.includes('missing-inline-code-tag.md'))).toBe(true);
+		expect(edgeDead.some((message) => message.includes('missing-inline-pre.md'))).toBe(true);
+		expect(edgeDead.some((message) => message.includes('missing-block-pre.md'))).toBe(false);
+
+		const deepContent = `${'> '.repeat(4000)}[deep](missing-deep.md)\n`;
+		let deepResult: ReturnType<typeof validateDocsSet> | undefined;
+		expect(() => {
+			deepResult = validateDocsSet(
+				[{ path: 'docs/deep.md', content: deepContent }],
+				{ docsRoot: 'docs' }
+			);
+		}).not.toThrow();
+		expect(deepResult!.ok).toBe(false);
+		expect(
+			deepResult!.issues.some(
+				(item) =>
+					item.code === 'invalid_markdown' &&
+					item.path === 'docs/deep.md' &&
+					item.message.includes('Unable to parse Markdown structure')
+			)
+		).toBe(true);
+
+		const exactBudgetDoc = `<Callout>\n${'<Callout>x</Callout>'.repeat(2000)}## After Exact Budget\n</Callout>\n`;
+		const exactRendered = renderMarkdownDocument(exactBudgetDoc);
+		expect(exactRendered.toc).toEqual([]);
+		expect(scanMarkdownHeadings(exactBudgetDoc).map((heading) => heading.id)).toEqual(
+			exactRendered.toc.map((heading) => heading.id)
+		);
+		const overBudgetDoc = `# Start\n\n${'<Callout>tag</Callout>\n'.repeat(2100)}\n## End Heading\n`;
+		const overRendered = renderMarkdownDocument(overBudgetDoc);
+		const overRenderedIds = [
+			...overRendered.html.matchAll(/<h[1-6] id="([^"]+)"/g)
+		].map((match) => match[1]!);
+		expect(scanMarkdownHeadings(overBudgetDoc).map((heading) => heading.id)).toEqual(
+			overRenderedIds
+		);
+		expect(overRenderedIds).toEqual(expect.arrayContaining(['start', 'end-heading']));
 	});
 
 	it('runs as a standalone CLI with zero/non-zero exit codes and JSON output', async () => {

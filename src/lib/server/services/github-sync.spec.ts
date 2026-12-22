@@ -802,16 +802,28 @@ THIRD_GUIDE_BODY
 
 	it('never persists an invalid manifest, skips invalid frontmatter, rejects unsafe paths, ignores unmapped repos/branches, and rejects missing workspaces', async () => {
 		const validManifestMock = makeMockFetch({
-			contents: { [`${REPO}:docs/docs.json`]: VALID_MANIFEST }
+			contents: {
+				[`${REPO}:docs/docs.json`]: VALID_MANIFEST,
+				[`${REPO}:docs/guide.md`]: GUIDE_MD,
+				[`${REPO}:docs/api/reference.md`]: API_REFERENCE_MD,
+				[`${REPO}:docs/guides/start.mdx`]: START_MDX
+			}
 		});
 		const importManifest = await processGitHubEvent(
 			'push',
 			pushPayload(REPO, 'refs/heads/main', 'push-manifest-1', {
-				added: ['docs/docs.json']
+				added: [
+					'docs/docs.json',
+					'docs/guide.md',
+					'docs/api/reference.md',
+					'docs/guides/start.mdx'
+				]
 			}),
 			{ fetchImpl: validManifestMock.fetchImpl }
 		);
+		expect(importManifest.status).toBe('processed');
 		expect(importManifest.ok).toBe(true);
+		expect(importManifest.validation?.ok).toBe(true);
 		const originalManifest = (await findWorkspaceDocsManifestBySlug('default'))?.docsManifest;
 		expect(originalManifest).toMatchObject({ name: 'Synced Docs Site' });
 
@@ -1243,6 +1255,36 @@ THIRD_GUIDE_BODY
 		});
 		expect(missingHead.status).toBe('ignored');
 		expect(missingHead.ignoredReason).toContain('head repository');
+		expect(fetchCalls).toBe(0);
+
+		const missingBasePayload = pullRequestPayload({
+			number: 36,
+			title: 'Missing base ref',
+			headSha: 'missing-base-ref-sha'
+		});
+		const missingBasePr = missingBasePayload.pull_request as Record<string, unknown>;
+		(missingBasePr.base as Record<string, unknown>).ref = '';
+		const missingBase = await processGitHubEvent('pull_request', missingBasePayload, {
+			fetchImpl: noFetch
+		});
+		expect(missingBase.status).toBe('rejected');
+		expect(missingBase.errors.join(' ')).toContain('base.ref');
+		expect(fetchCalls).toBe(0);
+
+		const missingBaseObjectPayload = pullRequestPayload({
+			number: 37,
+			title: 'No base object',
+			headSha: 'no-base-object-sha'
+		});
+		const missingBaseObjectPr = missingBaseObjectPayload.pull_request as Record<string, unknown>;
+		delete missingBaseObjectPr.base;
+		const missingBaseObject = await processGitHubEvent(
+			'pull_request',
+			missingBaseObjectPayload,
+			{ fetchImpl: noFetch }
+		);
+		expect(missingBaseObject.status).toBe('rejected');
+		expect(missingBaseObject.errors.join(' ')).toContain('base.ref');
 		expect(fetchCalls).toBe(0);
 
 		const badPush = await processGitHubEvent(
@@ -1958,6 +2000,165 @@ FRESH_RETRY_BODY
 		expect(retried.ok).toBe(true);
 		expect(retried.autopilot).toMatchObject({ triggered: false });
 		expect(retried.validation?.ok).toBe(true);
+	});
+
+	it('validates manifest page references on manifest-only pushes and PRs (Low)', async () => {
+		const missingManifest = JSON.stringify({
+			name: 'Missing Nav Pages',
+			navigation: { groups: [{ group: 'Guides', pages: ['ghost/page'] }] }
+		});
+		const pushMock = makeMockFetch({
+			contents: { [`${REPO}:docs/docs.json`]: missingManifest }
+		});
+		const push = await processGitHubEvent(
+			'push',
+			pushPayload(
+				REPO,
+				'refs/heads/main',
+				'manifest-only-sha',
+				{ added: ['docs/docs.json'] },
+				{ before: 'manifest-only-base' }
+			),
+			{ fetchImpl: pushMock.fetchImpl, deliveryId: 'manifest-only-push' }
+		);
+		expect(push.status).toBe('processed');
+		expect(push.ok).toBe(false);
+		expect(push.validation?.ok).toBe(false);
+		expect(
+			push.validation?.issues.some(
+				(item) =>
+					item.code === 'invalid_manifest' &&
+					item.path === 'docs/docs.json' &&
+					item.message.includes('ghost/page')
+			)
+		).toBe(true);
+
+		const prMock = makeMockFetch({
+			contents: { [`${FORK_REPO}:docs/docs.json`]: missingManifest },
+			prFiles: {
+				[`${REPO}#93`]: [{ filename: 'docs/docs.json', status: 'modified' }]
+			}
+		});
+		const pr = await processGitHubEvent(
+			'pull_request',
+			pullRequestPayload({
+				number: 93,
+				title: 'Manifest only PR',
+				headSha: 'manifest-only-pr-sha',
+				headRepo: FORK_REPO
+			}),
+			{ fetchImpl: prMock.fetchImpl, deliveryId: 'manifest-only-pr' }
+		);
+		expect(pr.status).toBe('processed');
+		expect(pr.ok).toBe(false);
+		expect(pr.validation?.ok).toBe(false);
+		expect(
+			pr.validation?.issues.some(
+				(item) =>
+					item.code === 'invalid_manifest' &&
+					item.path === 'docs/docs.json' &&
+					item.message.includes('ghost/page')
+			)
+		).toBe(true);
+	});
+
+	it('requires compare for forced pushes even when before equals lastSha (regression)', async () => {
+		await primeFreshnessBase();
+		const mock = makeMockFetch({
+			contents: { ...FRESHNESS_BASE_CONTENTS, [`${REPO}:docs/guide.md`]: UPDATED_GUIDE_MD },
+			compare: { status: 'behind' }
+		});
+		const forced = await processGitHubEvent(
+			'push',
+			pushPayload(
+				REPO,
+				'refs/heads/main',
+				'fb-forced-ff-guard',
+				{ modified: ['docs/guide.md'] },
+				{ before: 'fb-sha-1', forced: true }
+			),
+			{ fetchImpl: mock.fetchImpl, deliveryId: 'fb-forced-ff-guard-delivery' }
+		);
+		expect(forced.status).toBe('ignored');
+		expect(forced.stale).toBe(true);
+		expect(mock.requests.some((item) => item.url.includes('/compare/'))).toBe(true);
+		expect((await findPageByPath('guide', 'default'))?.content).not.toContain(
+			'Updated body from GitHub push.'
+		);
+		expect((await getGitHubSyncState(REPO, 'main'))?.lastSha).toBe('fb-sha-1');
+	});
+
+	it('keeps the pending resync marker with CLI reset guidance when pending retry is behind', async () => {
+		await primeFreshnessBase();
+		const pushB = pushPayload(
+			REPO,
+			'refs/heads/main',
+			'fb-pending-behind',
+			{ modified: ['docs/guide.md'] },
+			{ before: 'different-before', forced: true }
+		);
+		const failedMock = makeMockFetch({
+			contents: { ...FRESHNESS_BASE_CONTENTS, [`${REPO}:docs/guide.md`]: UPDATED_GUIDE_MD },
+			compare: { httpStatus: 500 }
+		});
+		const failed = await processGitHubEvent('push', pushB, {
+			fetchImpl: failedMock.fetchImpl,
+			deliveryId: 'fb-pending-behind-failed-delivery'
+		});
+		expect(failed.status).toBe('failed');
+
+		const retryMock = makeMockFetch({
+			contents: { ...FRESHNESS_BASE_CONTENTS, [`${REPO}:docs/guide.md`]: UPDATED_GUIDE_MD },
+			compare: { status: 'behind' }
+		});
+		const retry = await processGitHubEvent('push', pushB, {
+			fetchImpl: retryMock.fetchImpl,
+			deliveryId: 'fb-pending-behind-retry-delivery'
+		});
+		expect(retry.status).toBe('ignored');
+		expect(retry.stale).toBe(true);
+		expect(retry.ignoredReason).toContain('pending resync marker');
+		expect(retry.ignoredReason).toContain('pnpm github:sync-reset --repo acme/docs --branch main --reset');
+		let state = await getGitHubSyncState(REPO, 'main');
+		expect(state).toMatchObject({
+			lastSha: 'fb-sha-1',
+			resyncRequired: true,
+			resyncSha: 'fb-pending-behind'
+		});
+
+		const reset = await resetGitHubSyncState(REPO, 'main');
+		expect(reset.stateDeleted).toBe(1);
+		state = await getGitHubSyncState(REPO, 'main');
+		expect(state).toBeNull();
+	});
+
+	it('returns HTTP 503 from the webhook route when push sync fails with a compare failure', async () => {
+		await primeFreshnessBase();
+		const payload = pushPayload(
+			REPO,
+			'refs/heads/main',
+			'route-failed-sha',
+			{ modified: ['docs/guide.md'] },
+			{ before: 'different-before', forced: true }
+		);
+		vi.stubGlobal(
+			'fetch',
+			(async () =>
+				new Response(JSON.stringify({ message: 'compare failed' }), {
+					status: 500,
+					headers: { 'content-type': 'application/json' }
+				})) as unknown as typeof fetch
+		);
+		const response = await invokeWebhook({
+			rawBody: JSON.stringify(payload),
+			event: 'push',
+			headers: { 'x-github-delivery': 'route-failed-delivery' }
+		});
+		expect(response.status).toBe(503);
+		const report = (await response.json()) as Record<string, unknown>;
+		expect(report.status).toBe('failed');
+		expect(report.ok).toBe(false);
+		expect((await getGitHubSyncState(REPO, 'main'))?.resyncRequired).toBe(true);
 	});
 
 	it('rejects >500-file push fan-out, records resync marker, blocks later small pushes until manual reset', async () => {
