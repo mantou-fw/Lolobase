@@ -1,6 +1,7 @@
 import type { SearchPagesInput } from '../../domain/page/page.schema.js';
 import type { SearchResult } from '../../domain/page/page.types.js';
-import { canAccessPage, hasPermission } from '../../domain/rbac/rbac.policy.js';
+import { canViewPage } from '../../domain/page/page-access.js';
+import { hasPermission } from '../../domain/rbac/rbac.policy.js';
 import type { RbacRole } from '../../domain/rbac/rbac.types.js';
 import {
 	extractContextSnippet,
@@ -31,14 +32,10 @@ function matchesTagFilter(tags: string[], requiredTags: string[]): boolean {
 }
 
 function canViewPageByVisibility(
-	page: PageRow,
+	row: PageRow,
 	role: RbacRole | null | undefined
 ): boolean {
-	if (role && !canAccessPage(role, 'pages:read', page.path)) return false;
-	if (page.visibility === 'private') {
-		return Boolean(role && hasPermission(role, 'pages:manage'));
-	}
-	return page.visibility === 'public' || page.visibility === 'workspace';
+	return canViewPage(role, { path: row.path, visibility: row.visibility });
 }
 
 async function rankPages(

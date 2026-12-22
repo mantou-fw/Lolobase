@@ -7,7 +7,7 @@ import type {
 } from '../../domain/page/page.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { getDb } from '../db/bootstrap.js';
-import { withTx } from '../db/client.js';
+import { withTx, type DbTransaction } from '../db/client.js';
 import { isValidUuid } from '../db/record-id.js';
 import {
 	pageLinks,
@@ -367,98 +367,120 @@ export async function insertPage(input: CreatePageRecordInput): Promise<PageRow>
 }
 
 /**
+ * Transactional page update used by multi-step flows (e.g. approval review).
+ * Callers own the transaction and must have already resolved workspace scope.
+ */
+export async function updatePageRecordTx(
+	tx: DbTransaction,
+	input: UpdatePageRecordInput
+): Promise<PageRow> {
+	if (!isValidUuid(input.id)) throw new Error('Failed to update page record');
+	const now = toDate(input.now);
+	const normalizedTags = normalizeTags(input.tags);
+	const wsUuid = await requireWorkspaceIdBySlug(tx, input.workspaceId);
+	const [existing] = await tx
+		.select()
+		.from(pages)
+		.where(and(eq(pages.workspaceId, wsUuid), eq(pages.id, input.id)))
+		.limit(1);
+	if (!existing) throw new Error('Page not found');
+
+	const existingFrontmatter: PageFrontmatter =
+		existing.frontmatter && typeof existing.frontmatter === 'object'
+			? existing.frontmatter
+			: {};
+	const mergedFrontmatter: PageFrontmatter = {
+		...existingFrontmatter,
+		tags: normalizedTags
+	};
+
+	const [updated] = await tx
+		.update(pages)
+		.set({
+			slug: input.path,
+			title: input.title,
+			description: input.description,
+			icon: input.icon,
+			content: input.content,
+			status: input.publishState,
+			...(input.visibility ? { visibility: input.visibility } : {}),
+			frontmatter: mergedFrontmatter,
+			updatedAt: now
+		})
+		.where(and(eq(pages.workspaceId, wsUuid), eq(pages.id, input.id)))
+		.returning();
+	if (!updated) throw new Error('Failed to update page record');
+
+	await syncPageTagsTx(tx, wsUuid, updated.id, normalizedTags, now);
+
+	const versionNumber =
+		input.versionNumber ?? (await nextVersionNumberTx(tx, wsUuid, updated.id));
+	await tx.insert(pageVersions).values({
+		workspaceId: wsUuid,
+		pageId: updated.id,
+		versionNumber,
+		action: input.action ?? 'updated',
+		slug: updated.slug,
+		title: updated.title,
+		description: updated.description,
+		content: updated.content,
+		tags: normalizedTags,
+		frontmatter: mergedFrontmatter,
+		reason: input.reason ?? '',
+		createdAt: now
+	});
+
+	if (existing.slug !== updated.slug) {
+		// Follow inbound references when a page path changes.
+		await tx
+			.update(pageLinks)
+			.set({ targetSlug: updated.slug, targetPageId: updated.id })
+			.where(
+				and(
+					eq(pageLinks.workspaceId, wsUuid),
+					or(
+						eq(pageLinks.targetPageId, updated.id),
+						eq(pageLinks.targetSlug, existing.slug)
+					)
+				)
+			);
+		// Reconnect broken links that already pointed at the new slug.
+		await tx
+			.update(pageLinks)
+			.set({ targetPageId: updated.id })
+			.where(
+				and(
+					eq(pageLinks.workspaceId, wsUuid),
+					eq(pageLinks.targetSlug, updated.slug),
+					isNull(pageLinks.targetPageId)
+				)
+			);
+	}
+
+	await replaceOutboundLinksTx(
+		tx,
+		wsUuid,
+		updated.id,
+		updated.slug,
+		input.outboundTargets,
+		now
+	);
+
+	const hydrated = await hydratePageRows(tx, [updated], wsUuid, input.workspaceId);
+	if (!hydrated[0]) throw new Error('Failed to update page record');
+	return hydrated[0];
+}
+
+/**
  * Updates page content/metadata, syncs tags/frontmatter, appends a version,
  * rewrites outbound links, and follows moved paths atomically.
  */
 export async function updatePageRecord(input: UpdatePageRecordInput): Promise<PageRow> {
 	if (!isValidUuid(input.id)) throw new Error('Failed to update page record');
 	await getDb();
-	const now = toDate(input.now);
-	const normalizedTags = normalizeTags(input.tags);
-
-	const updatedRow = await withTx(async (tx) => {
-		const wsUuid = await requireWorkspaceIdBySlug(tx, input.workspaceId);
-		const [existing] = await tx
-			.select()
-			.from(pages)
-			.where(and(eq(pages.workspaceId, wsUuid), eq(pages.id, input.id)))
-			.limit(1);
-		if (!existing) throw new Error('Page not found');
-
-		const existingFrontmatter: PageFrontmatter =
-			existing.frontmatter && typeof existing.frontmatter === 'object'
-				? existing.frontmatter
-				: {};
-		const mergedFrontmatter: PageFrontmatter = {
-			...existingFrontmatter,
-			tags: normalizedTags
-		};
-
-		const [updated] = await tx
-			.update(pages)
-			.set({
-				slug: input.path,
-				title: input.title,
-				description: input.description,
-				icon: input.icon,
-				content: input.content,
-				status: input.publishState,
-				...(input.visibility ? { visibility: input.visibility } : {}),
-				frontmatter: mergedFrontmatter,
-				updatedAt: now
-			})
-			.where(and(eq(pages.workspaceId, wsUuid), eq(pages.id, input.id)))
-			.returning();
-		if (!updated) throw new Error('Failed to update page record');
-
-		await syncPageTagsTx(tx, wsUuid, updated.id, normalizedTags, now);
-
-		const versionNumber =
-			input.versionNumber ?? (await nextVersionNumberTx(tx, wsUuid, updated.id));
-		await tx.insert(pageVersions).values({
-			workspaceId: wsUuid,
-			pageId: updated.id,
-			versionNumber,
-			action: input.action ?? 'updated',
-			slug: updated.slug,
-			title: updated.title,
-			description: updated.description,
-			content: updated.content,
-			tags: normalizedTags,
-			frontmatter: mergedFrontmatter,
-			reason: input.reason ?? '',
-			createdAt: now
-		});
-
-		if (existing.slug !== updated.slug) {
-			// Follow inbound references when a page path changes.
-			await tx
-				.update(pageLinks)
-				.set({ targetSlug: updated.slug, targetPageId: updated.id })
-				.where(
-					and(
-						eq(pageLinks.workspaceId, wsUuid),
-						or(
-							eq(pageLinks.targetPageId, updated.id),
-							eq(pageLinks.targetSlug, existing.slug)
-						)
-					)
-				);
-		}
-
-		await replaceOutboundLinksTx(
-			tx,
-			wsUuid,
-			updated.id,
-			updated.slug,
-			input.outboundTargets,
-			now
-		);
-
-		const hydrated = await hydratePageRows(tx, [updated], wsUuid, input.workspaceId);
-		return hydrated[0];
-	});
-
+	const updatedRow = await withTx((tx) =>
+		updatePageRecordTx(tx as DbTransaction, input)
+	);
 	if (!updatedRow) throw new Error('Failed to update page record');
 	return updatedRow;
 }

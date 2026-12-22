@@ -60,8 +60,11 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 1 live PostgreSQL verification', (
 					'pages_workspace_slug_unique',
 					'pages_search_vector_gin_idx',
 					'pages_title_trgm_gin_idx',
+					'pages_slug_trgm_gin_idx',
 					'page_links_source_target_idx',
-					'doc_chunks_embedding_hnsw_idx'
+					'doc_chunks_embedding_hnsw_idx',
+					'notes_workspace_daily_date_unique',
+					'kanban_tasks_column_position_unique'
 				]
 			]
 		);
@@ -71,11 +74,18 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 1 live PostgreSQL verification', (
 		);
 		expect(indexMap.get('pages_search_vector_gin_idx')).toMatch(/USING gin \(search_vector\)/);
 		expect(indexMap.get('pages_title_trgm_gin_idx')).toMatch(/USING gin \(title gin_trgm_ops\)/);
+		expect(indexMap.get('pages_slug_trgm_gin_idx')).toMatch(/USING gin \(slug gin_trgm_ops\)/);
 		expect(indexMap.get('page_links_source_target_idx')).toMatch(
 			/UNIQUE INDEX.*\(source_page_id, target_page_id\)/
 		);
 		expect(indexMap.get('doc_chunks_embedding_hnsw_idx')).toMatch(
 			/USING hnsw \(embedding vector_cosine_ops\)/
+		);
+		expect(indexMap.get('notes_workspace_daily_date_unique')).toMatch(
+			/UNIQUE INDEX.*\(workspace_id, daily_date\)/
+		);
+		expect(indexMap.get('kanban_tasks_column_position_unique')).toMatch(
+			/UNIQUE INDEX.*\(column_id, "?position"?\)/
 		);
 
 		const extensions = await getPool().query<{ extname: string }>(

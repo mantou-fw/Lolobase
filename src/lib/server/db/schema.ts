@@ -134,7 +134,12 @@ export const roles = pgTable(
 		updatedAt: timestampWithTimezone('updated_at').notNull().defaultNow()
 	},
 	(t) => [
-		uniqueIndex('roles_slug_unique').on(t.slug),
+		uniqueIndex('roles_workspace_slug_unique')
+			.on(t.workspaceId, t.slug)
+			.where(sql`workspace_id IS NOT NULL`),
+		uniqueIndex('roles_global_slug_unique')
+			.on(t.slug)
+			.where(sql`workspace_id IS NULL`),
 		index('roles_workspace_idx').on(t.workspaceId)
 	]
 );
@@ -261,7 +266,8 @@ export const pages = pgTable(
 		index('pages_workspace_status_idx').on(t.workspaceId, t.status),
 		index('pages_folder_idx').on(t.folderId),
 		index('pages_search_vector_gin_idx').using('gin', t.searchVector),
-		index('pages_title_trgm_gin_idx').using('gin', t.title.op('gin_trgm_ops'))
+		index('pages_title_trgm_gin_idx').using('gin', t.title.op('gin_trgm_ops')),
+		index('pages_slug_trgm_gin_idx').using('gin', t.slug.op('gin_trgm_ops'))
 	]
 );
 
@@ -501,6 +507,7 @@ export const notes = pgTable(
 	},
 	(t) => [
 		index('notes_workspace_idx').on(t.workspaceId),
+		uniqueIndex('notes_workspace_daily_date_unique').on(t.workspaceId, t.dailyDate),
 		index('notes_workspace_daily_idx').on(t.workspaceId, t.dailyDate),
 		index('notes_linked_page_idx').on(t.linkedPageId),
 		index('notes_title_trgm_gin_idx').using('gin', t.title.op('gin_trgm_ops')),
@@ -594,7 +601,7 @@ export const kanbanTasks = pgTable(
 	(t) => [
 		index('kanban_tasks_workspace_idx').on(t.workspaceId),
 		index('kanban_tasks_board_idx').on(t.boardId),
-		index('kanban_tasks_column_position_idx').on(t.columnId, t.position),
+		uniqueIndex('kanban_tasks_column_position_unique').on(t.columnId, t.position),
 		index('kanban_tasks_linked_page_idx').on(t.linkedPageId),
 		index('kanban_tasks_linked_note_idx').on(t.linkedNoteId),
 		index('kanban_tasks_title_trgm_gin_idx').using('gin', t.title.op('gin_trgm_ops')),

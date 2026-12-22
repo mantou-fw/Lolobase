@@ -95,13 +95,11 @@ async function handleResourcesList(ctx: AuthenticatedMcpContext) {
 	if (!hasAllTokenScopes(ctx, ['mcp:read', 'pages:read'])) {
 		return { resources: hasAllTokenScopes(ctx, ['mcp:read']) ? [guideResource] : [] };
 	}
-	const pages = await listPageSummaries(ctx.workspaceId);
+	const pages = await listPageSummaries(ctx.workspaceId, ctx.role);
 	return {
 		resources: [
 			guideResource,
-			...pages
-				.filter((p) => canAccessPage(ctx.role, 'pages:read', p.path))
-				.map((p) => ({
+			...pages.map((p) => ({
 					uri: `wiki://${ctx.workspaceId}/${p.path}`,
 					name: p.title,
 					description: p.description || `Wiki page /${p.path}`,
@@ -142,7 +140,7 @@ async function handleResourceRead(
 	if (!canAccessPage(ctx.role, 'pages:read', pagePath)) {
 		throw new McpToolError(`Resource not accessible: ${uri}`);
 	}
-	const page = await getPageDetailByPath(pagePath, ctx.workspaceId);
+	const page = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role);
 	if (!page) {
 		throw new McpToolError(`Resource not found: ${uri}`);
 	}

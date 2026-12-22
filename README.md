@@ -156,17 +156,25 @@ All secrets are strictly **server-only** (`src/env.ts` → `$app/env/private`) a
 
 ## Migrating a SurrealDB Backup
 
-The migration utility accepts legacy SurrealDB export/backup JSON and writes into PostgreSQL in foreign-key order using deterministic legacy-id → UUID mapping so it can be rerun safely:
+The migration utility accepts legacy SurrealDB export/backup JSON and writes into PostgreSQL in foreign-key order using deterministic RFC-4122 v4-shaped legacy-id → UUID mapping so it can be rerun safely. Preview is transactional and rolls back (no database writes):
 
 ```bash
-DATABASE_URL=postgres://lolobase:...@127.0.0.1:5432/lolobase \
 node --experimental-strip-types scripts/migrate-surreal-to-pg.ts \
   --input backup.json \
-  --sample-size 10 \
-  --report migration-report.json
+  --dry-run
 ```
 
-It supports the legacy v3 workspace backup shape plus extended export arrays (`workspaces`, `roles`, `users`, `folders`, `comments`, `approvals`, `assets`, `drawings`, `mcpTokens`, etc.). The report includes per-table row counts, sampled page-content SHA-256 checksums, mapped-id count, and orphan/broken link counts. See `scripts/fixtures/surreal-backup.sample.json` for a complete fixture.
+Apply to a test database (`test` in the database name) after reviewing the report:
+
+```bash
+DATABASE_URL=postgres://lolobase:...@127.0.0.1:5432/lolobase_test \
+node --experimental-strip-types scripts/migrate-surreal-to-pg.ts \
+  --input backup.json \
+  --report migration-report.json \
+  --yes
+```
+
+Non-test databases are refused unless both `--allow-non-test-db` and `--yes` are supplied, and `.env` is only auto-read for test databases (pass `--database-url` explicitly for non-test targets). The report is written before `COMMIT` so a report write failure rolls back all migration writes. It contains per-workspace imported counts (excluding seed rows), per-table totals, source-vs-target SHA-256 checksums for every imported page, mapped-id count, separate `brokenLinks` and `orphanPages` anomaly lists, and `checksumMismatches`. It supports the legacy v3 workspace backup shape plus extended export arrays (`workspaces`, `roles`, `users`, `folders`, `comments`, `approvals`, `assets`, `drawings`, `mcpTokens`, etc.). See `scripts/fixtures/surreal-backup.sample.json` for a complete fixture.
 
 ---
 

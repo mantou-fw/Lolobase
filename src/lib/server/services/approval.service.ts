@@ -3,18 +3,22 @@ import type {
 	SubmitEditProposalInput
 } from '../../domain/approval/approval.schema.js';
 import type { ApprovalStatus, EditProposal } from '../../domain/approval/approval.types.js';
+import { extractInternalLinks } from '../../domain/page/page-links.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
+import { withTx, type DbTransaction } from '../db/client.js';
+import { and, eq } from 'drizzle-orm';
+import { pages } from '../db/schema.js';
 import {
 	countPendingProposals,
 	findProposalById,
 	insertEditProposal,
 	listProposals,
-	updateProposalReviewStatus,
+	updateProposalReviewStatusTx,
 	type ProposalRow
 } from '../repositories/approval.repo.js';
-import { findPageById, findPageByPath } from '../repositories/page.repo.js';
+import { findPageById, findPageByPath, updatePageRecordTx } from '../repositories/page.repo.js';
 import { getNextVersionNumber } from '../repositories/version.repo.js';
-import { updatePage } from './page.service.js';
+import { resolveWorkspaceIdBySlug } from '../repositories/workspace-scope.js';
 
 export interface ApprovalActor {
 	id: string;
@@ -98,35 +102,58 @@ export async function reviewEditProposal(
 	}
 
 	const now = new Date().toISOString();
-
-	if (input.decision === 'approve') {
-		await updatePage(
+	const updated = await withTx(async (tx) => {
+		const txTyped = tx as DbTransaction;
+		const reviewed = await updateProposalReviewStatusTx(
+			txTyped,
 			{
-				currentPath: proposal.pagePath,
-				path: proposal.pagePath,
+				proposalId: proposal.id,
+				status: input.decision === 'approve' ? 'approved' : 'rejected',
+				reviewerId: reviewer.id,
+				reviewerName: reviewer.name,
+				reviewNote: input.reviewNote,
+				reviewedAt: now
+			},
+			workspaceId
+		);
+
+		if (input.decision === 'approve') {
+			const wsUuid = await resolveWorkspaceIdBySlug(txTyped, workspaceId);
+			if (!wsUuid) throw new Error('Workspace not found');
+			const pageConditions = proposal.pageId
+				? and(eq(pages.workspaceId, wsUuid), eq(pages.id, proposal.pageId))
+				: and(eq(pages.workspaceId, wsUuid), eq(pages.slug, proposal.pagePath));
+			const [page] = await txTyped
+				.select()
+				.from(pages)
+				.where(pageConditions)
+				.limit(1)
+				.for('update');
+			if (!page) {
+				throw new Error(`Page not found at "${proposal.pagePath}"`);
+			}
+			if (page.isLocked) {
+				throw new Error('This page is locked for editing');
+			}
+			await updatePageRecordTx(txTyped, {
+				workspaceId,
+				id: page.id,
+				path: page.slug,
 				title: proposal.proposedTitle,
 				description: proposal.proposedDescription,
 				icon: proposal.proposedIcon,
 				content: proposal.proposedContent,
 				tags: proposal.proposedTags,
 				publishState: proposal.proposedPublishState,
+				outboundTargets: extractInternalLinks(proposal.proposedContent),
+				now,
+				action: 'updated',
 				reason: `Approved edit by ${proposal.authorName}${proposal.reason ? `: ${proposal.reason}` : ''}`
-			},
-			workspaceId
-		);
-	}
+			});
+		}
 
-	const updated = await updateProposalReviewStatus(
-		{
-			proposalId: proposal.id,
-			status: input.decision === 'approve' ? 'approved' : 'rejected',
-			reviewerId: reviewer.id,
-			reviewerName: reviewer.name,
-			reviewNote: input.reviewNote,
-			reviewedAt: now
-		},
-		workspaceId
-	);
+		return reviewed;
+	});
 
 	return hydrateProposal(updated);
 }

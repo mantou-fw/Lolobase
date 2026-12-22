@@ -302,24 +302,12 @@ export async function signinNativeUser(
 	}
 
 	const now = new Date();
-	let workspaceId = await resolvePrimaryWorkspaceId(db, row.id);
-	if (!workspaceId) {
-		workspaceId = await requireWorkspaceIdBySlug(db, DEFAULT_WORKSPACE_SLUG);
-		const roleId = await resolveRoleIdBySlug(db, row.role, workspaceId);
-		await db
-			.insert(workspaceMembers)
-			.values({
-				workspaceId,
-				userId: row.id,
-				roleId,
-				joinedAt: now,
-				createdAt: now,
-				updatedAt: now
-			})
-			.onConflictDoNothing({ target: [workspaceMembers.workspaceId, workspaceMembers.userId] });
-	}
-
-	const accessToken = await insertSessionToken(db, row.id, workspaceId, now);
+	// Session rows carry a workspace hint only. Authorization always resolves the
+	// user's workspace_members membership; login never auto-provisions membership.
+	const primaryWorkspaceId =
+		(await resolvePrimaryWorkspaceId(db, row.id)) ??
+		(await requireWorkspaceIdBySlug(db, DEFAULT_WORKSPACE_SLUG));
+	const accessToken = await insertSessionToken(db, row.id, primaryWorkspaceId, now);
 	return { accessToken, user: toPublicUser(row) };
 }
 
@@ -405,14 +393,14 @@ export async function countUsersByRole(
 	const db = await getDb();
 	const rows = await db
 		.select({
-			role: users.role,
+			role: roles.slug,
 			count: sql<number>`count(*)::int`
 		})
 		.from(workspaceMembers)
-		.innerJoin(users, eq(workspaceMembers.userId, users.id))
 		.innerJoin(workspaces, eq(workspaceMembers.workspaceId, workspaces.id))
+		.innerJoin(roles, eq(workspaceMembers.roleId, roles.id))
 		.where(eq(workspaces.slug, workspaceSlug))
-		.groupBy(users.role);
+		.groupBy(roles.slug);
 
 	const counts = new Map<string, number>();
 	for (const row of rows) {

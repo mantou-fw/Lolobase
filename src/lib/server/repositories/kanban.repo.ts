@@ -174,6 +174,20 @@ function selectTaskRows(
 	return query;
 }
 
+async function lockBoardForMutation(
+	executor: WorkspaceExecutor,
+	wsUuid: string,
+	boardId: string
+): Promise<boolean> {
+	const [row] = await executor
+		.select({ id: kanbanBoards.id })
+		.from(kanbanBoards)
+		.where(and(eq(kanbanBoards.workspaceId, wsUuid), eq(kanbanBoards.id, boardId)))
+		.limit(1)
+		.for('update');
+	return Boolean(row);
+}
+
 async function resolveBoardRow(
 	executor: WorkspaceExecutor,
 	wsUuid: string,
@@ -331,6 +345,7 @@ export async function updateBoardRecord(
 	await withTx(async (tx) => {
 		const board = await resolveBoardRow(tx, wsUuid, input.id);
 		if (!board) throw new Error('Kanban board not found');
+		await lockBoardForMutation(tx, wsUuid, board.id);
 
 		const existingColumns = await tx
 			.select()
@@ -600,6 +615,7 @@ export async function updateTaskRecord(
 			.where(and(eq(kanbanTasks.workspaceId, wsUuid), eq(kanbanTasks.id, input.id)))
 			.limit(1);
 		if (!existing) throw new Error('Kanban task not found');
+		await lockBoardForMutation(tx, wsUuid, existing.boardId);
 		const column = await resolveColumnRow(tx, wsUuid, existing.boardId, input.columnId);
 		if (!column) throw new Error(`Column "${input.columnId}" does not exist on this board`);
 		const linkedPageId = await resolveLinkedPageId(tx, wsUuid, input.linkedPagePath);
@@ -644,6 +660,7 @@ export async function updateTaskPosition(
 			.where(and(eq(kanbanTasks.workspaceId, wsUuid), eq(kanbanTasks.id, taskId)))
 			.limit(1);
 		if (!task) return;
+		await lockBoardForMutation(tx, wsUuid, task.boardId);
 		const column = await resolveColumnRow(tx, wsUuid, task.boardId, columnId);
 		if (!column) throw new Error(`Column "${columnId}" does not exist on this board`);
 		await tx
@@ -700,6 +717,19 @@ async function rebalanceColumnTx(
 		.map((row) => ({ id: row.id, position: Number(row.position) }))
 		.sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
 	const now = new Date();
+	// Two-phase renumbering avoids transient unique (column_id, position) collisions.
+	for (let i = 0; i < ordered.length; i += 1) {
+		const temporary = -roundPosition((i + 1) * POSITION_STEP);
+		await tx
+			.update(kanbanTasks)
+			.set({ position: temporary, updatedAt: now })
+			.where(
+				and(
+					eq(kanbanTasks.workspaceId, wsUuid),
+					eq(kanbanTasks.id, ordered[i].id)
+				)
+			);
+	}
 	for (let i = 0; i < ordered.length; i += 1) {
 		const nextPosition = roundPosition((i + 1) * POSITION_STEP);
 		ordered[i].position = nextPosition;
@@ -737,6 +767,14 @@ export async function moveTaskPosition(input: {
 	const now = new Date(input.now);
 
 	await withTx(async (tx) => {
+		const [initialTask] = await tx
+			.select({ id: kanbanTasks.id, boardId: kanbanTasks.boardId })
+			.from(kanbanTasks)
+			.where(and(eq(kanbanTasks.workspaceId, wsUuid), eq(kanbanTasks.id, input.taskId)))
+			.limit(1);
+		if (!initialTask) throw new Error('Kanban task not found');
+		// Board-level row lock serializes every move/rebalance on the same board.
+		await lockBoardForMutation(tx, wsUuid, initialTask.boardId);
 		const [task] = await tx
 			.select()
 			.from(kanbanTasks)
@@ -755,7 +793,8 @@ export async function moveTaskPosition(input: {
 					eq(kanbanColumns.key, input.targetColumnId)
 				)
 			)
-			.limit(1);
+			.limit(1)
+			.for('update');
 		if (!targetColumn) {
 			throw new Error(`Column "${input.targetColumnId}" does not exist on this board`);
 		}
@@ -814,6 +853,7 @@ export async function rebalanceColumnTasks(
 	await withTx(async (tx) => {
 		const board = await resolveBoardRow(tx, wsUuid, boardId);
 		if (!board) return;
+		await lockBoardForMutation(tx, wsUuid, board.id);
 		const column = await resolveColumnRow(tx, wsUuid, board.id, columnId);
 		if (!column) return;
 		await rebalanceColumnTx(tx, wsUuid, board.id, column.id);
@@ -833,6 +873,7 @@ export async function reassignTasksFromColumn(
 	await withTx(async (tx) => {
 		const board = await resolveBoardRow(tx, wsUuid, boardId);
 		if (!board) return;
+		await lockBoardForMutation(tx, wsUuid, board.id);
 		const fromColumn = await resolveColumnRow(tx, wsUuid, board.id, fromColumnId);
 		if (!fromColumn) return;
 		const toColumn = await resolveColumnRow(tx, wsUuid, board.id, toColumnId);

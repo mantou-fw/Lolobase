@@ -58,7 +58,10 @@
 		if (blocks.length === 0) return;
 
 		for (const block of blocks) {
-			const drawingId = block.dataset.drawingId;
+			const rawDrawingId = block.dataset.drawingId;
+			const drawingId = rawDrawingId?.startsWith('drawing:')
+				? rawDrawingId.slice('drawing:'.length)
+				: rawDrawingId;
 			const encodedSource = block.dataset.excalidrawSource;
 
 			try {
@@ -104,7 +107,10 @@
 		if (blocks.length === 0) return;
 
 		for (const block of blocks) {
-			const boardId = block.dataset.kanbanBoardId;
+			const rawBoardId = block.dataset.kanbanBoardId;
+			const boardId = rawBoardId?.startsWith('kanban_board:')
+				? rawBoardId.slice('kanban_board:'.length)
+				: rawBoardId;
 			if (!boardId) continue;
 
 			try {
@@ -225,7 +231,10 @@
 		if (blocks.length === 0) return;
 
 		for (const block of blocks) {
-			const noteId = block.dataset.noteId;
+			const rawNoteId = block.dataset.noteId;
+			const noteId = rawNoteId?.startsWith('note:')
+				? rawNoteId.slice('note:'.length)
+				: rawNoteId;
 			if (!noteId) continue;
 
 			try {

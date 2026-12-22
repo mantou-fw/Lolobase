@@ -101,29 +101,51 @@ async function ensureExtensions(): Promise<string[]> {
 	return [...REQUIRED_EXTENSIONS];
 }
 
+export const BOOTSTRAP_ADVISORY_LOCK_KEY = 20261222;
+
 async function runBootstrap(options: BootstrapOptions): Promise<BootstrapResult> {
-	const serverVersion = await checkConnection();
+	const lockClient = await getPool().connect();
+	try {
+		// Cross-process advisory lock held on one dedicated connection for the
+		// full migrate + seed sequence; released even on failure.
+		await lockClient.query('SELECT pg_advisory_lock($1::bigint)', [
+			BOOTSTRAP_ADVISORY_LOCK_KEY
+		]);
+		try {
+			const serverVersion = await checkConnection();
 
-	const extensions =
-		options.createExtensions === false ? [] : await ensureExtensions();
+			const extensions =
+				options.createExtensions === false ? [] : await ensureExtensions();
 
-	const migrationsFolder = resolveMigrationsFolder(options.migrationsFolder);
-	if (options.runMigrations !== false) {
-		assertMigrationsFolderExists(migrationsFolder);
-		await migrate(getDrizzleDb(), { migrationsFolder });
+			const migrationsFolder = resolveMigrationsFolder(options.migrationsFolder);
+			if (options.runMigrations !== false) {
+				assertMigrationsFolderExists(migrationsFolder);
+				await migrate(getDrizzleDb(), { migrationsFolder });
+			}
+
+			let seed: SeedSummary | null = null;
+			if (options.runSeed !== false) {
+				seed = await seedDatabase(getDrizzleDb());
+			}
+
+			return {
+				serverVersion,
+				migrationsFolder,
+				extensions,
+				seed
+			};
+		} finally {
+			try {
+				await lockClient.query('SELECT pg_advisory_unlock($1::bigint)', [
+					BOOTSTRAP_ADVISORY_LOCK_KEY
+				]);
+			} catch {
+				// Connection release below also frees the session lock.
+			}
+		}
+	} finally {
+		lockClient.release();
 	}
-
-	let seed: SeedSummary | null = null;
-	if (options.runSeed !== false) {
-		seed = await seedDatabase(getDrizzleDb());
-	}
-
-	return {
-		serverVersion,
-		migrationsFolder,
-		extensions,
-		seed
-	};
 }
 
 /**

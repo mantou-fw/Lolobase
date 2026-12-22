@@ -12,16 +12,39 @@ type JsonRecord = Record<string, unknown>;
 
 export interface MigrationReport {
 	inputPath: string | null;
+	dryRun: boolean;
 	workspaceSlugs: string[];
 	mappedIdCount: number;
 	tableCounts: Record<string, number>;
+	/** Per-workspace counts of records imported from the backup (seed rows excluded). */
+	workspaceCounts: Array<{
+		workspaceSlug: string;
+		counts: Record<string, number>;
+	}>;
 	pageChecksums: Array<{
+		workspaceSlug: string;
 		pageId: string;
 		slug: string;
 		checksum: string;
+		sourceChecksum: string;
+		targetChecksum: string;
+		matches: boolean;
 		bytes: number;
 	}>;
-	orphanLinks: number;
+	checksumMismatches: number;
+	brokenLinks: Array<{
+		workspaceSlug: string;
+		sourcePageId: string;
+		sourceSlug: string;
+		targetSlug: string;
+	}>;
+	brokenLinkCount: number;
+	orphanPages: Array<{
+		workspaceSlug: string;
+		pageId: string;
+		slug: string;
+	}>;
+	orphanPageCount: number;
 }
 
 export interface MigrateOptions {
@@ -31,6 +54,8 @@ export interface MigrateOptions {
 	pool?: PgPool;
 	sampleSize?: number;
 	reportPath?: string;
+	/** Validate and produce the report inside a transaction, then roll it back. */
+	dryRun?: boolean;
 }
 
 const scryptAsync = promisify(scryptCallback) as (
@@ -142,17 +167,62 @@ function isUuidLike(value: unknown): value is string {
 	return typeof value === 'string' && UUID_PATTERN.test(value);
 }
 
-/** Deterministic UUID v5-shaped ID derived from the legacy Surreal identifier. */
+/** Deterministic RFC-4122 v4-shaped UUID derived from a stable legacy key. */
 export function stableUuid(key: string): string {
 	const hex = createHash('sha256').update(`lolobase-surreal-to-pg:${key}`).digest('hex');
 	const variant = ((parseInt(hex[16] ?? '0', 16) & 0x3) | 0x8).toString(16);
 	return [
 		hex.slice(0, 8),
 		hex.slice(8, 12),
-		`5${hex.slice(13, 16)}`,
+		`4${hex.slice(13, 16)}`,
 		`${variant}${hex.slice(17, 20)}`,
 		hex.slice(20, 32)
 	].join('-');
+}
+
+const TRANSIENT_KEY_NAMES = new Set([
+	'id',
+	'_id',
+	'createdAt',
+	'updatedAt',
+	'reviewedAt',
+	'lastUsedAt',
+	'exportedAt',
+	'created_at',
+	'updated_at',
+	'reviewed_at',
+	'last_used_at'
+]);
+
+function stableSerialize(value: unknown): string {
+	if (value === null || value === undefined) return 'null';
+	if (value instanceof Date) return JSON.stringify(value.toISOString());
+	if (Array.isArray(value)) return `[${value.map((item) => stableSerialize(item)).join(',')}]`;
+	if (isRecord(value)) {
+		const keys = Object.keys(value)
+			.filter((key) => !TRANSIENT_KEY_NAMES.has(key) && value[key] !== undefined)
+			.sort();
+		return `{${keys
+			.map((key) => `${JSON.stringify(key)}:${stableSerialize(value[key])}`)
+			.join(',')}}`;
+	}
+	return JSON.stringify(value);
+}
+
+/** Stable content fingerprint that never includes current or record timestamps. */
+function contentFingerprint(record: JsonRecord): string {
+	return createHash('sha256').update(stableSerialize(record), 'utf8').digest('hex');
+}
+
+function fallbackStableKey(prefix: string, workspaceId: string, record: JsonRecord): string {
+	return `${prefix}:${workspaceId}:${contentFingerprint(record)}`;
+}
+
+class MigrationValidationError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = 'MigrationValidationError';
+	}
 }
 
 async function hashPlainPassword(password: string): Promise<string> {
@@ -212,42 +282,107 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 			: JSON.parse(await readFile(options.inputPath!, 'utf8'));
 	const backup = normalizeBackup(rawInput);
 
-	let databaseUrl = options.databaseUrl ?? process.env.DATABASE_URL?.trim();
+	let databaseUrl = options.databaseUrl?.trim() ?? process.env.DATABASE_URL?.trim();
 	if (!databaseUrl && !options.pool) {
-		try {
-			process.loadEnvFile('.env');
-		} catch {
-			// Ignore missing .env; fail with a clear message below.
-		}
-		databaseUrl = process.env.DATABASE_URL?.trim();
-	}
-	if (!databaseUrl && !options.pool) {
-		throw new Error('DATABASE_URL is required (pass --database-url or set it in env/.env)');
+		throw new Error('DATABASE_URL is required (pass --database-url or set DATABASE_URL)');
 	}
 
 	const ownsPool = !options.pool;
 	const pool = options.pool ?? new Pool({ connectionString: databaseUrl });
 	const client = await pool.connect();
+	// Workspace-scoped legacy ids are namespaced by workspace slug; global ids
+	// (workspaces/roles/users) live in a separate map so two workspaces can reuse
+	// the same legacy page/task/note ids without colliding.
 	const idMap = new Map<string, string>();
+	const globalIdMap = new Map<string, string>();
 	const workspaceIdBySlug = new Map<string, string>();
 	const workspaceSlugById = new Map<string, string>();
 	const roleIdBySlug = new Map<string, string>();
 	const pageIdByWorkspaceSlug = new Map<string, string>();
-	const pageSlugByOldId = new Map<string, { workspaceSlug: string; slug: string }>();
+	const pageSlugByOldId = new Map<
+		string,
+		{ workspaceSlug: string; slug: string; pageId: string }
+	>();
+	const pageSlugByPageId = new Map<
+		string,
+		{ workspaceSlug: string; slug: string; pageId: string }
+	>();
 	const processedWorkspaceSlugs = new Set<string>();
+	const legacyWorkspaceSlug = asString(
+		field(backup, 'workspaceSlug', 'workspace_slug'),
+		'default'
+	);
+	const importedCountsByWorkspace = new Map<string, Record<string, number>>();
+	const importedTagKeys = new Set<string>();
+	const sourcePageContents = new Map<
+		string,
+		{ workspaceSlug: string; pageId: string; slug: string; content: string }
+	>();
 
-	const remember = (key: string | undefined, id: string): void => {
-		if (key) idMap.set(key, id);
+	const scopeKey = (workspaceSlug: string, legacyId: string): string =>
+		`${workspaceSlug}\u0000${legacyId}`;
+
+	const remember = (workspaceSlug: string, key: string | undefined, id: string): void => {
+		if (!key) return;
+		idMap.set(scopeKey(workspaceSlug, key), id);
+	};
+
+	const rememberGlobal = (key: string | undefined, id: string): void => {
+		if (key) globalIdMap.set(key, id);
+	};
+
+	const incrementImport = (workspaceSlug: string, table: string, count = 1): void => {
+		const bucket = importedCountsByWorkspace.get(workspaceSlug) ?? {};
+		bucket[table] = (bucket[table] ?? 0) + count;
+		importedCountsByWorkspace.set(workspaceSlug, bucket);
 	};
 
 	const resolveRef = (...refs: unknown[]): string | null => {
 		for (const ref of refs) {
 			if (typeof ref !== 'string' || !ref.trim()) continue;
-			const mapped = idMap.get(ref);
+			const mapped = globalIdMap.get(ref) ?? idMap.get(ref);
 			if (mapped) return mapped;
 			if (isUuidLike(ref)) return ref;
 		}
 		return null;
+	};
+
+	const resolveScopedRef = (workspaceSlug: string, ...refs: unknown[]): string | null => {
+		for (const ref of refs) {
+			if (typeof ref !== 'string' || !ref.trim()) continue;
+			const mapped = idMap.get(scopeKey(workspaceSlug, ref));
+			if (mapped) return mapped;
+			if (isUuidLike(ref)) return ref;
+		}
+		return null;
+	};
+
+	const registerPageMeta = (
+		workspaceSlug: string,
+		slug: string,
+		pageId: string,
+		oldId?: string
+	): { workspaceSlug: string; slug: string; pageId: string } => {
+		const meta = { workspaceSlug, slug, pageId };
+		pageSlugByPageId.set(pageId, meta);
+		if (oldId) pageSlugByOldId.set(scopeKey(workspaceSlug, oldId), meta);
+		return meta;
+	};
+
+	const findAnyPageMetaByOldId = (
+		oldId: string,
+		label: string
+	): { workspaceSlug: string; slug: string; pageId: string } | null => {
+		const matches: Array<{ workspaceSlug: string; slug: string; pageId: string }> = [];
+		for (const [key, meta] of pageSlugByOldId.entries()) {
+			if (key.endsWith(`\u0000${oldId}`)) matches.push(meta);
+		}
+		if (matches.length > 1) {
+			throw new MigrationValidationError(
+				`${label} references legacy page id "${oldId}" which exists in multiple workspaces; provide workspaceId`
+			);
+		}
+		return matches[0] ?? null;
 	};
 
 	const findWorkspaceIdBySlug = async (slug: string): Promise<string | null> => {
@@ -263,6 +398,228 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 			workspaceSlugById.set(id, slug);
 		}
 		return id;
+	};
+
+	const findWorkspaceRef = async (...refs: unknown[]): Promise<string | null> => {
+		for (const ref of refs) {
+			if (typeof ref !== 'string' || !ref.trim()) continue;
+			const mapped = globalIdMap.get(ref);
+			if (mapped) {
+				const slug = workspaceSlugById.get(mapped);
+				if (slug) processedWorkspaceSlugs.add(slug);
+				return mapped;
+			}
+			const bySlug = await findWorkspaceIdBySlug(ref);
+			if (bySlug) {
+				processedWorkspaceSlugs.add(ref);
+				return bySlug;
+			}
+			if (isUuidLike(ref)) {
+				const row = await client.query<{ id: string; slug: string }>(
+					'SELECT id, slug FROM workspaces WHERE id = $1 LIMIT 1',
+					[ref]
+				);
+				if (row.rows[0]) {
+					workspaceIdBySlug.set(row.rows[0].slug, row.rows[0].id);
+					workspaceSlugById.set(row.rows[0].id, row.rows[0].slug);
+					processedWorkspaceSlugs.add(row.rows[0].slug);
+					return row.rows[0].id;
+				}
+			}
+		}
+		return null;
+	};
+
+	const resolvePageInWorkspace = async (
+		workspaceSlug: string,
+		workspaceId: string,
+		ref: unknown,
+		label: string
+	): Promise<{ pageId: string; meta: { workspaceSlug: string; slug: string; pageId: string } } | null> => {
+		if (typeof ref !== 'string' || !ref.trim()) return null;
+		const scoped = pageSlugByOldId.get(scopeKey(workspaceSlug, ref));
+		if (scoped) return { pageId: scoped.pageId, meta: scoped };
+		if (pageSlugByPageId.has(ref)) {
+			const meta = pageSlugByPageId.get(ref)!;
+			if (meta.workspaceSlug !== workspaceSlug) {
+				throw new MigrationValidationError(
+					`${label} workspace "${workspaceSlug}" does not match referenced page workspace "${meta.workspaceSlug}"`
+				);
+			}
+			return { pageId: meta.pageId, meta };
+		}
+		if (typeof ref === 'string' && !isUuidLike(ref)) {
+			for (const [key, meta] of pageSlugByOldId.entries()) {
+				if (key.endsWith(`\u0000${ref}`) && meta.workspaceSlug !== workspaceSlug) {
+					throw new MigrationValidationError(
+						`${label} workspace "${workspaceSlug}" does not match referenced page workspace "${meta.workspaceSlug}"`
+					);
+				}
+			}
+		}
+		if (isUuidLike(ref)) {
+			const row = await client.query<{
+				id: string;
+				slug: string;
+				workspace_id: string;
+				workspace_slug: string;
+			}>(
+				`SELECT p.id, p.slug, p.workspace_id, w.slug AS workspace_slug
+				 FROM pages p JOIN workspaces w ON w.id = p.workspace_id
+				 WHERE p.id = $1 LIMIT 1`,
+				[ref]
+			);
+			const found = row.rows[0];
+			if (!found) return null;
+			if (found.workspace_id !== workspaceId) {
+				throw new MigrationValidationError(
+					`${label} workspace "${workspaceSlug}" does not match referenced page workspace "${found.workspace_slug}"`
+				);
+			}
+			const meta = registerPageMeta(found.workspace_slug, found.slug, found.id);
+			return { pageId: found.id, meta };
+		}
+		const otherWorkspaces: string[] = [];
+		for (const meta of pageSlugByPageId.values()) {
+			if (meta.slug === ref && !otherWorkspaces.includes(meta.workspaceSlug)) {
+				otherWorkspaces.push(meta.workspaceSlug);
+			}
+		}
+		if (!otherWorkspaces.includes(workspaceSlug)) {
+			for (const [key, id] of idMap.entries()) {
+				if (key.endsWith(`\u0000${ref}`) && id === pageSlugByPageId.get(id)?.pageId) {
+					const ws = key.slice(0, key.indexOf('\u0000'));
+					if (!otherWorkspaces.includes(ws)) otherWorkspaces.push(ws);
+				}
+			}
+		}
+		if (otherWorkspaces.length > 0 && !otherWorkspaces.includes(workspaceSlug)) {
+			throw new MigrationValidationError(
+				`${label} workspace "${workspaceSlug}" does not match referenced page workspace "${otherWorkspaces[0]}"`
+			);
+		}
+		return null;
+	};
+
+	const resolveRecordWorkspace = async (
+		rec: JsonRecord,
+		fallbackSlug: string | undefined,
+		label: string,
+		parentMeta?: { workspaceSlug: string } | null
+	): Promise<{ wsId: string; wsSlug: string }> => {
+		const explicitRefs = [field(rec, 'workspaceId', 'workspace_id')].filter(
+			(value) => typeof value === 'string' && value.trim().length > 0
+		);
+		let explicitId: string | null = null;
+		if (explicitRefs.length > 0) {
+			explicitId = await findWorkspaceRef(...explicitRefs);
+			if (!explicitId) {
+				throw new MigrationValidationError(
+					`${label} references unknown workspace "${asString(explicitRefs[0])}"`
+				);
+			}
+		}
+		if (explicitId) {
+			const wsSlug = workspaceSlugById.get(explicitId) ?? fallbackSlug ?? legacyWorkspaceSlug;
+			if (parentMeta && parentMeta.workspaceSlug !== wsSlug) {
+				throw new MigrationValidationError(
+					`${label} workspace "${wsSlug}" does not match referenced page workspace "${parentMeta.workspaceSlug}"`
+				);
+			}
+			processedWorkspaceSlugs.add(wsSlug);
+			return { wsId: explicitId, wsSlug };
+		}
+		if (parentMeta) {
+			const wsId =
+				workspaceIdBySlug.get(parentMeta.workspaceSlug) ??
+				(await findWorkspaceIdBySlug(parentMeta.workspaceSlug));
+			if (!wsId) {
+				throw new MigrationValidationError(
+					`${label} references unknown workspace "${parentMeta.workspaceSlug}"`
+				);
+			}
+			processedWorkspaceSlugs.add(parentMeta.workspaceSlug);
+			return { wsId, wsSlug: parentMeta.workspaceSlug };
+		}
+		const wsId = await resolveWorkspace(fallbackSlug ?? legacyWorkspaceSlug);
+		const wsSlug =
+			workspaceSlugById.get(wsId) ??
+			(await findWorkspaceIdBySlug(fallbackSlug ?? legacyWorkspaceSlug)
+				? fallbackSlug ?? legacyWorkspaceSlug
+				: 'default');
+		return { wsId, wsSlug };
+	};
+
+	const resolvePageForRecord = async (
+		rec: JsonRecord,
+		pageRef: unknown,
+		label: string
+	): Promise<{
+		wsId: string;
+		wsSlug: string;
+		meta: { workspaceSlug: string; slug: string; pageId: string } | null;
+		pageId: string | null;
+	}> => {
+		const explicitRefs = [field(rec, 'workspaceId', 'workspace_id')].filter(
+			(value) => typeof value === 'string' && value.trim().length > 0
+		);
+		let explicitId: string | null = null;
+		if (explicitRefs.length > 0) {
+			explicitId = await findWorkspaceRef(...explicitRefs);
+			if (!explicitId) {
+				throw new MigrationValidationError(
+					`${label} references unknown workspace "${asString(explicitRefs[0])}"`
+				);
+			}
+		}
+		let parentMeta: { workspaceSlug: string; slug: string; pageId: string } | null = null;
+		if (typeof pageRef === 'string' && pageRef.trim()) {
+			if (explicitId) {
+				const explicitSlug =
+					workspaceSlugById.get(explicitId) ?? legacyWorkspaceSlug;
+				const resolved = await resolvePageInWorkspace(
+					explicitSlug,
+					explicitId,
+					pageRef,
+					label
+				);
+				parentMeta = resolved?.meta ?? null;
+			} else {
+				parentMeta =
+					findAnyPageMetaByOldId(pageRef, label) ??
+					(pageSlugByPageId.get(pageRef) ?? null);
+			}
+		}
+		if (explicitId) {
+			const wsSlug = workspaceSlugById.get(explicitId) ?? fallbackLegacy(rec, legacyWorkspaceSlug);
+			if (parentMeta && parentMeta.workspaceSlug !== wsSlug) {
+				throw new MigrationValidationError(
+					`${label} workspace "${wsSlug}" does not match referenced page workspace "${parentMeta.workspaceSlug}"`
+				);
+			}
+			processedWorkspaceSlugs.add(wsSlug);
+			return { wsId: explicitId, wsSlug, meta: parentMeta, pageId: parentMeta?.pageId ?? null };
+		}
+		if (parentMeta) {
+			const wsId =
+				workspaceIdBySlug.get(parentMeta.workspaceSlug) ??
+				(await findWorkspaceIdBySlug(parentMeta.workspaceSlug));
+			if (!wsId) {
+				throw new MigrationValidationError(
+					`${label} references unknown workspace "${parentMeta.workspaceSlug}"`
+				);
+			}
+			processedWorkspaceSlugs.add(parentMeta.workspaceSlug);
+			return { wsId, wsSlug: parentMeta.workspaceSlug, meta: parentMeta, pageId: parentMeta.pageId };
+		}
+		const wsId = await resolveWorkspace(fallbackLegacy(rec, legacyWorkspaceSlug));
+		const wsSlug = workspaceSlugById.get(wsId) ?? legacyWorkspaceSlug;
+		return { wsId, wsSlug, meta: null, pageId: null };
+	};
+
+	const fallbackLegacy = (rec: JsonRecord, fallback: string): string => {
+		const explicit = field(rec, 'workspaceId', 'workspace_id');
+		return typeof explicit === 'string' && explicit.trim() ? explicit : fallback;
 	};
 
 	const upsertWorkspace = async (
@@ -306,14 +663,14 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 		workspaceIdBySlug.set(slug, actualId);
 		workspaceSlugById.set(actualId, slug);
 		processedWorkspaceSlugs.add(slug);
-		if (oldId) remember(oldId, actualId);
+		if (oldId) rememberGlobal(oldId, actualId);
 		return actualId;
 	};
 
 	const resolveWorkspace = async (...refs: unknown[]): Promise<string> => {
 		for (const ref of refs) {
 			if (typeof ref !== 'string' || !ref.trim()) continue;
-			const mapped = idMap.get(ref);
+			const mapped = globalIdMap.get(ref);
 			if (mapped) {
 				const slug = workspaceSlugById.get(mapped);
 				if (slug) processedWorkspaceSlugs.add(slug);
@@ -374,22 +731,34 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 		return row.rows[0]?.id ?? null;
 	};
 
-	const resolveRoleIdBySlug = async (slug: string): Promise<string | null> => {
-		const cached = roleIdBySlug.get(slug);
+	const resolveRoleIdBySlug = async (
+		slug: string,
+		workspaceSlug?: string
+	): Promise<string | null> => {
+		const key = workspaceSlug ? scopeKey(workspaceSlug, slug) : slug;
+		const cached = roleIdBySlug.get(key);
 		if (cached) return cached;
-		const row = await client.query<{ id: string }>(
-			'SELECT id FROM roles WHERE slug = $1 LIMIT 1',
-			[slug]
-		);
+		const row = workspaceSlug
+			? await client.query<{ id: string }>(
+					`SELECT r.id FROM roles r
+					 LEFT JOIN workspaces w ON w.id = r.workspace_id
+					 WHERE r.slug = $1 AND (r.workspace_id IS NULL OR w.slug = $2)
+					 ORDER BY (r.workspace_id IS NOT NULL) DESC LIMIT 1`,
+					[slug, workspaceSlug]
+				)
+			: await client.query<{ id: string }>(
+					'SELECT id FROM roles WHERE slug = $1 ORDER BY (workspace_id IS NOT NULL), id LIMIT 1',
+					[slug]
+				);
 		const id = row.rows[0]?.id ?? null;
-		if (id) roleIdBySlug.set(slug, id);
+		if (id) roleIdBySlug.set(key, id);
 		return id;
 	};
 
 	const resolveUserId = (...refs: unknown[]): string | null => {
 		for (const ref of refs) {
 			if (typeof ref !== 'string' || !ref.trim()) continue;
-			const mapped = idMap.get(ref);
+			const mapped = globalIdMap.get(ref);
 			if (mapped) return mapped;
 			if (isUuidLike(ref)) return ref;
 		}
@@ -407,7 +776,6 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 			await upsertWorkspace(slug, rec, oldId);
 		}
 
-		const legacyWorkspaceSlug = asString(field(backup, 'workspaceSlug', 'workspace_slug'), 'default');
 		const legacySettings = asRecord(field(backup, 'settings'));
 		if (Object.keys(legacySettings).length > 0 || asRecords(field(backup, 'workspaces')).length === 0) {
 			const wsId = await resolveWorkspace(legacyWorkspaceSlug);
@@ -463,38 +831,59 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 			const slug = asString(field(rec, 'slug'));
 			if (!slug) continue;
 			const workspaceRef = field(rec, 'workspaceId', 'workspace_id');
-			let workspaceUuid: string | null = null;
-			if (workspaceRef) workspaceUuid = await resolveWorkspace(workspaceRef);
+			const workspaceUuid = workspaceRef ? await resolveWorkspace(workspaceRef) : null;
+			const workspaceSlug = workspaceUuid ? workspaceSlugById.get(workspaceUuid) : null;
 			const now = new Date().toISOString();
-			const row = await client.query<{ id: string }>(
-				`INSERT INTO roles (
-					id, workspace_id, slug, name, description, permissions, page_rules, is_system, created_at, updated_at
-				 ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8,$9,$10)
-				 ON CONFLICT (slug) DO UPDATE SET
-					workspace_id = EXCLUDED.workspace_id,
-					name = EXCLUDED.name,
-					description = EXCLUDED.description,
-					permissions = EXCLUDED.permissions,
-					page_rules = EXCLUDED.page_rules,
-					is_system = EXCLUDED.is_system,
-					updated_at = EXCLUDED.updated_at
-				 RETURNING id`,
-				[
-					stableUuid(`roles:${oldId ?? slug}`),
-					workspaceUuid,
-					slug,
-					asString(field(rec, 'name'), slug),
-					asString(field(rec, 'description'), ''),
-					JSON.stringify(asStringArray(field(rec, 'permissions'))),
-					JSON.stringify(asRecords(field(rec, 'pageRules', 'page_rules', 'pageRulesJson', 'page_rules_json'))),
-					asBoolean(field(rec, 'isSystem', 'is_system'), false),
-					asIso(field(rec, 'createdAt', 'created_at'), now),
-					asIso(field(rec, 'updatedAt', 'updated_at'), now)
-				]
-			);
-			const actualId = row.rows[0].id;
-			roleIdBySlug.set(slug, actualId);
-			remember(oldId, actualId);
+			const existingRole = workspaceUuid
+				? await client.query<{ id: string }>(
+						'SELECT id FROM roles WHERE workspace_id = $1 AND slug = $2 LIMIT 1',
+						[workspaceUuid, slug]
+					)
+				: await client.query<{ id: string }>(
+						'SELECT id FROM roles WHERE workspace_id IS NULL AND slug = $1 LIMIT 1',
+						[slug]
+					);
+			let actualId: string;
+			if (existingRole.rows[0]) {
+				actualId = existingRole.rows[0].id;
+				await client.query(
+					`UPDATE roles SET
+						name = $2, description = $3, permissions = $4::jsonb,
+						page_rules = $5::jsonb, is_system = $6, updated_at = $7
+					 WHERE id = $1`,
+					[
+						actualId,
+						asString(field(rec, 'name'), slug),
+						asString(field(rec, 'description'), ''),
+						JSON.stringify(asStringArray(field(rec, 'permissions'))),
+						JSON.stringify(asRecords(field(rec, 'pageRules', 'page_rules', 'pageRulesJson', 'page_rules_json'))),
+						asBoolean(field(rec, 'isSystem', 'is_system'), false),
+						asIso(field(rec, 'updatedAt', 'updated_at'), now)
+					]
+				);
+			} else {
+				actualId = stableUuid(`roles:${workspaceSlug ?? 'global'}:${oldId ?? slug}`);
+				await client.query(
+					`INSERT INTO roles (
+						id, workspace_id, slug, name, description, permissions, page_rules, is_system, created_at, updated_at
+					 ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8,$9,$10)`,
+					[
+						actualId,
+						workspaceUuid,
+						slug,
+						asString(field(rec, 'name'), slug),
+						asString(field(rec, 'description'), ''),
+						JSON.stringify(asStringArray(field(rec, 'permissions'))),
+						JSON.stringify(asRecords(field(rec, 'pageRules', 'page_rules', 'pageRulesJson', 'page_rules_json'))),
+						asBoolean(field(rec, 'isSystem', 'is_system'), false),
+						asIso(field(rec, 'createdAt', 'created_at'), now),
+						asIso(field(rec, 'updatedAt', 'updated_at'), now)
+					]
+				);
+			}
+			if (workspaceSlug) roleIdBySlug.set(scopeKey(workspaceSlug, slug), actualId);
+			else roleIdBySlug.set(slug, actualId);
+			rememberGlobal(oldId, actualId);
 		}
 
 		for (const rec of asRecords(field(backup, 'users'))) {
@@ -512,7 +901,6 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 				 ON CONFLICT (email) DO UPDATE SET
 					name = EXCLUDED.name,
 					role = EXCLUDED.role,
-					password_hash = COALESCE(NULLIF(EXCLUDED.password_hash, ''), users.password_hash),
 					avatar_color = EXCLUDED.avatar_color,
 					updated_at = EXCLUDED.updated_at
 				 RETURNING id`,
@@ -528,22 +916,31 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 				]
 			);
 			const actualId = row.rows[0].id;
-			remember(oldId, actualId);
+			rememberGlobal(oldId, actualId);
 
 			// Auto-add the imported user to their workspace (or legacy workspace) with role_id.
 			const userWorkspace = await resolveWorkspace(
 				field(rec, 'workspaceId', 'workspace_id'),
 				legacyWorkspaceSlug
 			);
+			const userWorkspaceSlug = workspaceSlugById.get(userWorkspace) ?? legacyWorkspaceSlug;
 			const roleSlug = asString(field(rec, 'role'), 'editor');
-			let roleId = roleIdBySlug.get(roleSlug) ?? (await resolveRoleIdBySlug(roleSlug));
-			if (!roleId) roleId = (await resolveRoleIdBySlug('viewer')) ?? null;
+			let roleId =
+				roleIdBySlug.get(scopeKey(userWorkspaceSlug, roleSlug)) ??
+				(await resolveRoleIdBySlug(roleSlug, userWorkspaceSlug));
+			if (!roleId) {
+				roleId =
+					roleIdBySlug.get('viewer') ??
+					(await resolveRoleIdBySlug('viewer', userWorkspaceSlug)) ??
+					null;
+			}
 			await client.query(
 				`INSERT INTO workspace_members (id, workspace_id, user_id, role_id, joined_at, created_at, updated_at)
 				 VALUES ($1,$2,$3,$4,$5,$5,$5)
 				 ON CONFLICT (workspace_id, user_id) DO UPDATE SET role_id = EXCLUDED.role_id, updated_at = EXCLUDED.updated_at`,
 				[stableUuid(`workspace_members:${userWorkspace}:${actualId}`), userWorkspace, actualId, roleId, now]
 			);
+			incrementImport(userWorkspaceSlug, 'workspace_members');
 		}
 
 		for (const rec of asRecords(field(backup, 'workspaceMembers', 'workspace_members'))) {
@@ -551,12 +948,16 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 				field(rec, 'workspaceId', 'workspace_id'),
 				legacyWorkspaceSlug
 			);
+			const wsSlug = workspaceSlugById.get(wsId) ?? legacyWorkspaceSlug;
 			const userId = resolveUserId(field(rec, 'userId', 'user_id'));
 			if (!userId) continue;
 			const roleRef = field(rec, 'roleId', 'role_id', 'roleSlug', 'role_slug', 'role');
-			let roleId = resolveRef(roleRef);
+			let roleId = typeof roleRef === 'string' ? globalIdMap.get(roleRef) ?? null : null;
+			if (!roleId && typeof roleRef === 'string' && isUuidLike(roleRef)) roleId = roleRef;
 			if (!roleId && typeof roleRef === 'string') {
-				roleId = roleIdBySlug.get(roleRef) ?? (await resolveRoleIdBySlug(roleRef));
+				roleId =
+					roleIdBySlug.get(scopeKey(wsSlug, roleRef)) ??
+					(await resolveRoleIdBySlug(roleRef, wsSlug));
 			}
 			const joinedAt = asIso(field(rec, 'joinedAt', 'joined_at'));
 			await client.query(
@@ -573,13 +974,18 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 					asIso(field(rec, 'updatedAt', 'updated_at'), joinedAt)
 				]
 			);
+			incrementImport(wsSlug, 'workspace_members');
 		}
 
 		// 3. Folders.
 		for (const rec of asRecords(field(backup, 'folders'))) {
 			const oldId = asString(field(rec, 'id')) || undefined;
 			const folderPath = asString(field(rec, 'path', 'folderPath', 'folder_path'));
-			const wsId = await resolveWorkspace(field(rec, 'workspaceId', 'workspace_id'), legacyWorkspaceSlug);
+			const { wsId, wsSlug } = await resolveRecordWorkspace(
+				rec,
+				legacyWorkspaceSlug,
+				`Folder ${oldId ?? '(unknown)'}`
+			);
 			if (!folderPath) continue;
 			const now = new Date().toISOString();
 			const row = await client.query<{ id: string }>(
@@ -598,17 +1004,26 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 					asIso(field(rec, 'updatedAt', 'updated_at'), now)
 				]
 			);
-			remember(oldId, row.rows[0].id);
+			remember(wsSlug, oldId, row.rows[0].id);
+			incrementImport(wsSlug, 'folders');
 		}
 
 		// 4. Pages (+ normalized tags).
 		const pageRecords = asRecords(field(backup, 'pages'));
+		const processedPages: Array<{
+			record: JsonRecord;
+			meta: { workspaceSlug: string; slug: string; pageId: string };
+			sourceContent: string;
+		}> = [];
 		for (const rec of pageRecords) {
 			const oldId = asString(field(rec, 'id')) || undefined;
-			const wsId = await resolveWorkspace(field(rec, 'workspaceId', 'workspace_id'), legacyWorkspaceSlug);
-			const wsSlug = workspaceSlugById.get(wsId) ?? legacyWorkspaceSlug;
 			const slug = asString(field(rec, 'slug', 'path')).trim();
 			if (!slug) continue;
+			const { wsId, wsSlug } = await resolveRecordWorkspace(
+				rec,
+				legacyWorkspaceSlug,
+				`Page ${oldId ?? slug}`
+			);
 			const tags = asStringArray(field(rec, 'tags')).map((tag) => tag.toLowerCase());
 			const frontmatterInput = asRecord(field(rec, 'frontmatter'));
 			const frontmatter = { ...frontmatterInput, tags };
@@ -619,6 +1034,7 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 				? visibilityRaw
 				: 'workspace';
 			const now = new Date().toISOString();
+			const sourceContent = asString(field(rec, 'content'), '');
 			const row = await client.query<{ id: string }>(
 				`INSERT INTO pages (
 					id, workspace_id, slug, title, description, icon, content, status, visibility,
@@ -643,7 +1059,7 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 					asString(field(rec, 'title'), slug),
 					asString(field(rec, 'description'), ''),
 					asString(field(rec, 'icon'), ''),
-					asString(field(rec, 'content'), ''),
+					sourceContent,
 					status,
 					visibility,
 					JSON.stringify(frontmatter),
@@ -654,20 +1070,34 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 				]
 			);
 			const pageId = row.rows[0].id;
+			const meta = registerPageMeta(wsSlug, slug, pageId, oldId);
 			pageIdByWorkspaceSlug.set(`${wsSlug}\u0000${slug}`, pageId);
-			if (oldId) {
-				remember(oldId, pageId);
-				pageSlugByOldId.set(oldId, { workspaceSlug: wsSlug, slug });
-			}
+			if (oldId) remember(wsSlug, oldId, pageId);
+			processedPages.push({ record: rec, meta, sourceContent });
+			sourcePageContents.set(scopeKey(wsSlug, slug), {
+				workspaceSlug: wsSlug,
+				pageId,
+				slug,
+				content: sourceContent
+			});
+			incrementImport(wsSlug, 'pages');
 			for (const tag of tags) {
+				const tagSlug = slugifyTag(tag);
+				if (!tagSlug) continue;
+				const tagKey = `${wsId}:${tagSlug}`;
 				const tagId = await upsertTag(wsId, tag);
 				if (!tagId) continue;
+				if (!importedTagKeys.has(tagKey)) {
+					importedTagKeys.add(tagKey);
+					incrementImport(wsSlug, 'tags');
+				}
 				await client.query(
 					`INSERT INTO page_tags (workspace_id, page_id, tag_id, created_at)
 					 VALUES ($1,$2,$3,$4)
 					 ON CONFLICT (page_id, tag_id) DO NOTHING`,
 					[wsId, pageId, tagId, now]
 				);
+				incrementImport(wsSlug, 'page_tags');
 			}
 		}
 
@@ -675,14 +1105,19 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 		for (const rec of asRecords(field(backup, 'versions', 'pageVersions', 'page_versions'))) {
 			const oldId = asString(field(rec, 'id')) || undefined;
 			const pageRef = field(rec, 'pageId', 'page_id');
-			const pageUuid = resolveRef(pageRef);
-			if (!pageUuid) throw new Error(`Version ${oldId ?? '(unknown)'} references unknown page ${asString(pageRef)}`);
-			const pageMeta = pageSlugByOldId.get(asString(pageRef));
-			const wsId = await resolveWorkspace(
-				field(rec, 'workspaceId', 'workspace_id'),
-				pageMeta?.workspaceSlug,
-				legacyWorkspaceSlug
+			const resolvedPage = await resolvePageForRecord(
+				rec,
+				pageRef,
+				`Version ${oldId ?? '(unknown)'}`
 			);
+			if (!resolvedPage.pageId) {
+				throw new MigrationValidationError(
+					`Version ${oldId ?? '(unknown)'} references unknown page ${asString(pageRef)}`
+				);
+			}
+			const pageUuid = resolvedPage.pageId;
+			const pageMeta = resolvedPage.meta;
+			const { wsId, wsSlug } = resolvedPage;
 			const versionNumber = Math.trunc(asNumber(field(rec, 'versionNumber', 'version_number'), 1));
 			const actionRaw = asString(field(rec, 'action'), 'updated');
 			const action = ['created', 'updated', 'moved', 'restored'].includes(actionRaw) ? actionRaw : 'updated';
@@ -719,7 +1154,8 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 					asIso(field(rec, 'createdAt', 'created_at'))
 				]
 			);
-			remember(oldId, row.rows[0].id);
+			remember(wsSlug, oldId, row.rows[0].id);
+			incrementImport(wsSlug, 'page_versions');
 		}
 
 		// 6. Links (from pages.outboundTargets + optional explicit links array).
@@ -730,10 +1166,14 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 			sourceSlug: string,
 			targetSlug: string,
 			linkText: string | null = null,
-			createdAt = new Date().toISOString()
+			createdAt = new Date().toISOString(),
+			targetPageIdOverride?: string | null
 		): Promise<void> => {
 			if (!targetSlug || targetSlug === sourceSlug) return;
-			const targetPageId = pageIdByWorkspaceSlug.get(`${wsSlug}\u0000${targetSlug}`) ?? null;
+			const targetPageId =
+				targetPageIdOverride === undefined
+					? pageIdByWorkspaceSlug.get(`${wsSlug}\u0000${targetSlug}`) ?? null
+					: targetPageIdOverride;
 			await client.query(
 				`INSERT INTO page_links (
 					id, workspace_id, source_page_id, target_page_id, target_slug, link_text, created_at
@@ -751,89 +1191,136 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 					createdAt
 				]
 			);
+			incrementImport(wsSlug, 'page_links');
 		};
 
-		for (const rec of pageRecords) {
-			const oldPageId = asString(field(rec, 'id'));
-			const pageMeta = pageSlugByOldId.get(oldPageId);
-			if (!pageMeta) continue;
-			const sourcePageId = idMap.get(oldPageId);
-			if (!sourcePageId) continue;
+		for (const page of processedPages) {
+			const rec = page.record;
+			const { meta: pageMeta } = page;
 			const wsId = await resolveWorkspace(pageMeta.workspaceSlug);
-			const targets = asStringArray(field(rec, 'outboundTargets', 'outbound_targets'));
+			const targetPaths = asStringArray(field(rec, 'outboundTargets', 'outbound_targets'));
 			const createdAt = asIso(field(rec, 'createdAt', 'created_at'));
-			for (const target of targets) {
-				await addLink(wsId, pageMeta.workspaceSlug, sourcePageId, pageMeta.slug, target, target, createdAt);
+			for (const target of targetPaths) {
+				await addLink(
+					wsId,
+					pageMeta.workspaceSlug,
+					pageMeta.pageId,
+					pageMeta.slug,
+					target,
+					target,
+					createdAt
+				);
 			}
 		}
 
 		for (const rec of asRecords(field(backup, 'links', 'pageLinks', 'page_links'))) {
 			const sourceRef = field(rec, 'sourcePageId', 'source_page_id', 'sourceId', 'source_id', 'from');
-			const sourcePageId = resolveRef(sourceRef);
-			if (!sourcePageId) {
-				throw new Error(`Link references unknown source page ${asString(sourceRef)}`);
+			const sourceResolved = await resolvePageForRecord(rec, sourceRef, 'Link');
+			let sourceMeta = sourceResolved.meta;
+			const sourceSlugField = asString(
+				field(rec, 'sourceSlug', 'source_slug', 'sourcePath', 'source_path')
+			);
+			if (!sourceMeta && sourceSlugField) {
+				const wsSlug =
+					sourceResolved.wsSlug ??
+					asString(field(rec, 'workspaceSlug', 'workspace_slug'), legacyWorkspaceSlug);
+				const wsId = await resolveWorkspace(wsSlug);
+				const pageId = pageIdByWorkspaceSlug.get(`${wsSlug}\u0000${sourceSlugField}`);
+				if (!pageId) {
+					throw new MigrationValidationError(
+						`Link references unknown source page ${asString(sourceRef)}`
+					);
+				}
+				sourceMeta = { workspaceSlug: wsSlug, slug: sourceSlugField, pageId };
+				void wsId;
 			}
-			let meta = pageSlugByOldId.get(asString(sourceRef));
-			if (!meta) {
-				const refSlug = asString(field(rec, 'workspaceSlug', 'workspace_slug'), legacyWorkspaceSlug);
-				const sourceSlug = asString(field(rec, 'sourceSlug', 'source_slug', 'sourcePath', 'source_path'));
-				meta = { workspaceSlug: refSlug, slug: sourceSlug };
+			if (!sourceMeta) {
+				throw new MigrationValidationError(
+					`Link references unknown source page ${asString(sourceRef)}`
+				);
 			}
-			const wsId = await resolveWorkspace(meta.workspaceSlug);
+			const wsSlug = sourceMeta.workspaceSlug;
+			const wsId = await resolveWorkspace(wsSlug);
 			const targetRef = field(rec, 'targetPageId', 'target_page_id', 'targetId', 'target_id', 'to');
-			const targetPageId = resolveRef(targetRef);
+			let targetPageId: string | null = null;
+			let targetMeta: { workspaceSlug: string; slug: string; pageId: string } | null = null;
+			if (typeof targetRef === 'string' && targetRef.trim()) {
+				const resolvedTarget = await resolvePageInWorkspace(
+					wsSlug,
+					wsId,
+					targetRef,
+					'Link target'
+				);
+				targetPageId = resolvedTarget?.pageId ?? null;
+				targetMeta = resolvedTarget?.meta ?? null;
+			}
 			let targetSlug = asString(field(rec, 'targetSlug', 'target_slug', 'targetPath', 'target_path'));
 			if (!targetSlug && targetPageId) {
 				for (const [key, id] of pageIdByWorkspaceSlug) {
-					if (id === targetPageId && key.startsWith(`${meta.workspaceSlug}\u0000`)) {
-						targetSlug = key.slice(meta.workspaceSlug.length + 1);
+					if (id === targetPageId && key.startsWith(`${wsSlug}\u0000`)) {
+						targetSlug = key.slice(wsSlug.length + 1);
 						break;
 					}
 				}
 			}
-			if (!targetSlug) {
-				const targetMeta = pageSlugByOldId.get(asString(targetRef));
-				targetSlug = targetMeta?.slug ?? '';
-			}
+			if (!targetSlug && targetMeta) targetSlug = targetMeta.slug;
 			if (!targetSlug) continue;
 			await addLink(
 				wsId,
-				meta.workspaceSlug,
-				sourcePageId,
-				meta.slug,
+				wsSlug,
+				sourceMeta.pageId,
+				sourceMeta.slug,
 				targetSlug,
 				asString(field(rec, 'linkText', 'link_text'), targetSlug),
-				asIso(field(rec, 'createdAt', 'created_at'))
+				asIso(field(rec, 'createdAt', 'created_at')),
+				targetPageId ?? (targetSlug ? null : undefined)
 			);
 		}
 
 		// 7. Comments (two-pass for parent replies).
-		const commentParentUpdates: Array<{ commentId: string; parentRef: string }> = [];
+		const commentParentUpdates: Array<{
+			commentId: string;
+			workspaceId: string;
+			wsSlug: string;
+			parentRef: string;
+		}> = [];
 		for (const rec of asRecords(field(backup, 'comments'))) {
 			const oldId = asString(field(rec, 'id')) || undefined;
 			const pageRef = field(rec, 'pageId', 'page_id');
-			let pageUuid = resolveRef(pageRef);
-			let pageMeta = pageSlugByOldId.get(asString(pageRef));
-			if (!pageUuid && typeof pageRef === 'string') {
+			let resolvedPage = await resolvePageForRecord(
+				rec,
+				pageRef,
+				`Comment ${oldId ?? '(unknown)'}`
+			);
+			if (!resolvedPage.pageId && typeof pageRef === 'string') {
 				const candidateSlug = pageRef;
-				for (const wsSlug of [legacyWorkspaceSlug, ...processedWorkspaceSlugs]) {
+				const workspaceCandidates = [
+					...(resolvedPage.wsSlug ? [resolvedPage.wsSlug] : []),
+					legacyWorkspaceSlug,
+					...processedWorkspaceSlugs
+				];
+				for (const wsSlug of new Set(workspaceCandidates)) {
 					const found = pageIdByWorkspaceSlug.get(`${wsSlug}\u0000${candidateSlug}`);
 					if (found) {
-						pageUuid = found;
-						pageMeta = { workspaceSlug: wsSlug, slug: candidateSlug };
+						const meta = pageSlugByPageId.get(found)!;
+						resolvedPage = {
+							...resolvedPage,
+							wsSlug,
+							meta,
+							pageId: found
+						};
 						break;
 					}
 				}
 			}
+			const pageUuid = resolvedPage.pageId;
+			const pageMeta = resolvedPage.meta;
 			if (!pageUuid) {
-				throw new Error(`Comment ${oldId ?? '(unknown)'} references unknown page ${asString(pageRef)}`);
+				throw new MigrationValidationError(
+					`Comment ${oldId ?? '(unknown)'} references unknown page ${asString(pageRef)}`
+				);
 			}
-			const wsId = await resolveWorkspace(
-				field(rec, 'workspaceId', 'workspace_id'),
-				pageMeta?.workspaceSlug,
-				legacyWorkspaceSlug
-			);
-			const wsSlug = workspaceSlugById.get(wsId) ?? legacyWorkspaceSlug;
+			const { wsId, wsSlug } = resolvedPage;
 			const now = new Date().toISOString();
 			const row = await client.query<{ id: string }>(
 				`INSERT INTO comments (
@@ -850,7 +1337,9 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 					updated_at = EXCLUDED.updated_at
 				 RETURNING id`,
 				[
-					stableUuid(`comments:${oldId ?? `${wsSlug}:${pageUuid}:${asString(field(rec, 'body'))}`}`),
+					stableUuid(
+						`comments:${wsSlug}:${oldId ?? `${pageUuid}:${contentFingerprint(rec)}`}`
+					),
 					wsId,
 					pageUuid,
 					resolveUserId(field(rec, 'authorId', 'author_id')),
@@ -864,31 +1353,47 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 				]
 			);
 			const actualId = row.rows[0].id;
-			remember(oldId, actualId);
+			remember(wsSlug, oldId, actualId);
+			incrementImport(wsSlug, 'comments');
 			const parentRef = asString(field(rec, 'parentId', 'parent_id'));
-			if (parentRef) commentParentUpdates.push({ commentId: actualId, parentRef });
+			if (parentRef) {
+				commentParentUpdates.push({ commentId: actualId, workspaceId: wsId, wsSlug, parentRef });
+			}
+			void pageMeta;
 		}
 		for (const update of commentParentUpdates) {
-			const parentId = idMap.get(update.parentRef);
-			if (!parentId) continue;
-			await client.query('UPDATE comments SET parent_id = $1 WHERE id = $2', [
-				parentId,
-				update.commentId
-			]);
+			const parentId = idMap.get(scopeKey(update.wsSlug, update.parentRef));
+			if (!parentId) {
+				const other = [...idMap.entries()].find(
+					([key]) =>
+						key.endsWith(`\u0000${update.parentRef}`) &&
+						key.slice(0, key.indexOf('\u0000')) !== update.wsSlug
+				);
+				if (other) {
+					throw new MigrationValidationError(
+						`Comment reply "${update.parentRef}" belongs to another workspace (${other[0].split('\u0000')[0]})`
+					);
+				}
+				continue;
+			}
+			await client.query(
+				'UPDATE comments SET parent_id = $1 WHERE id = $2 AND workspace_id = $3',
+				[parentId, update.commentId, update.workspaceId]
+			);
 		}
 
 		// 8. Approvals.
 		for (const rec of asRecords(field(backup, 'approvals'))) {
 			const oldId = asString(field(rec, 'id')) || undefined;
 			const pageRef = field(rec, 'pageId', 'page_id');
-			const pageUuid = resolveRef(pageRef);
-			const pageMeta = pageSlugByOldId.get(asString(pageRef));
-			const wsId = await resolveWorkspace(
-				field(rec, 'workspaceId', 'workspace_id'),
-				pageMeta?.workspaceSlug,
-				legacyWorkspaceSlug
+			const resolved = await resolvePageForRecord(
+				rec,
+				pageRef,
+				`Approval ${oldId ?? '(unknown)'}`
 			);
-			const wsSlug = workspaceSlugById.get(wsId) ?? legacyWorkspaceSlug;
+			const pageUuid = resolved.pageId;
+			const pageMeta = resolved.meta;
+			const { wsId, wsSlug } = resolved;
 			const proposedStatus = asString(
 				field(rec, 'proposedStatus', 'proposed_status', 'proposedPublishState', 'proposed_publish_state'),
 				'published'
@@ -896,6 +1401,9 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 			const statusRaw = asString(field(rec, 'status'), 'pending');
 			const status = ['pending', 'approved', 'rejected'].includes(statusRaw) ? statusRaw : 'pending';
 			const now = new Date().toISOString();
+			const key = oldId
+				? `approvals:${wsSlug}:${oldId}`
+				: fallbackStableKey(`approvals`, wsId, rec);
 			const row = await client.query<{ id: string }>(
 				`INSERT INTO approvals (
 					id, workspace_id, page_id, page_slug, base_version_number, proposed_title,
@@ -919,7 +1427,7 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 					reviewed_at = EXCLUDED.reviewed_at
 				 RETURNING id`,
 				[
-					stableUuid(`approvals:${oldId ?? `${wsSlug}:${asString(field(rec, 'pagePath', 'page_slug'))}:${now}`}`),
+					stableUuid(key),
 					wsId,
 					pageUuid,
 					asString(field(rec, 'pagePath', 'page_path', 'pageSlug', 'page_slug'), pageMeta?.slug ?? ''),
@@ -941,15 +1449,20 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 					asNullableIso(field(rec, 'reviewedAt', 'reviewed_at'))
 				]
 			);
-			remember(oldId, row.rows[0].id);
+			remember(wsSlug, oldId, row.rows[0].id);
+			incrementImport(wsSlug, 'approvals');
 		}
 
 		// 9. Assets.
 		for (const rec of asRecords(field(backup, 'assets'))) {
 			const oldId = asString(field(rec, 'id')) || undefined;
-			const wsId = await resolveWorkspace(field(rec, 'workspaceId', 'workspace_id'), legacyWorkspaceSlug);
 			const storedName = asString(field(rec, 'storedName', 'stored_name'));
 			if (!storedName) continue;
+			const { wsId, wsSlug } = await resolveRecordWorkspace(
+				rec,
+				legacyWorkspaceSlug,
+				`Asset ${oldId ?? storedName}`
+			);
 			const row = await client.query<{ id: string }>(
 				`INSERT INTO assets (
 					id, workspace_id, file_name, stored_name, mime_type, kind, size_bytes, uploaded_by, created_at
@@ -961,7 +1474,11 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 					size_bytes = EXCLUDED.size_bytes
 				 RETURNING id`,
 				[
-					stableUuid(`assets:${oldId ?? storedName}`),
+					stableUuid(
+						oldId
+							? `assets:${wsSlug}:${oldId}`
+							: fallbackStableKey('assets', wsId, rec)
+					),
 					wsId,
 					asString(field(rec, 'fileName', 'file_name'), storedName),
 					storedName,
@@ -972,22 +1489,29 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 					asIso(field(rec, 'createdAt', 'created_at'))
 				]
 			);
-			remember(oldId, row.rows[0].id);
+			remember(wsSlug, oldId, row.rows[0].id);
+			incrementImport(wsSlug, 'assets');
 		}
 
 		// 10. Drawings.
 		for (const rec of asRecords(field(backup, 'drawings'))) {
 			const oldId = asString(field(rec, 'id')) || undefined;
-			const wsId = await resolveWorkspace(field(rec, 'workspaceId', 'workspace_id'), legacyWorkspaceSlug);
+			const { wsId, wsSlug } = await resolveRecordWorkspace(
+				rec,
+				legacyWorkspaceSlug,
+				`Drawing ${oldId ?? '(unknown)'}`
+			);
 			const canvasData = normalizeCanvasData(rec);
 			const elements = Array.isArray(field(canvasData, 'elements')) ? (field(canvasData, 'elements') as unknown[]) : [];
 			const now = new Date().toISOString();
+			const fallbackKey = fallbackStableKey('drawings', wsId, rec);
 			const row = await client.query<{ id: string }>(
 				`INSERT INTO drawings (
 					id, workspace_id, title, description, canvas_data, element_count,
 					created_by, created_by_name, created_at, updated_at
 				 ) VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8,$9,$10)
 				 ON CONFLICT (id) DO UPDATE SET
+					workspace_id = EXCLUDED.workspace_id,
 					title = EXCLUDED.title,
 					description = EXCLUDED.description,
 					canvas_data = EXCLUDED.canvas_data,
@@ -995,7 +1519,7 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 					updated_at = EXCLUDED.updated_at
 				 RETURNING id`,
 				[
-					stableUuid(`drawings:${oldId ?? `${wsId}:${asString(field(rec, 'title'))}:${now}`}`),
+					stableUuid(oldId ? `drawings:${wsSlug}:${oldId}` : fallbackKey),
 					wsId,
 					asString(field(rec, 'title'), 'Untitled Drawing'),
 					asString(field(rec, 'description'), ''),
@@ -1010,16 +1534,29 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 					asIso(field(rec, 'updatedAt', 'updated_at'), now)
 				]
 			);
-			remember(oldId, row.rows[0].id);
+			remember(wsSlug, oldId, row.rows[0].id);
+			incrementImport(wsSlug, 'drawings');
 		}
 
 		// 11. Notes.
 		for (const rec of asRecords(field(backup, 'notes'))) {
 			const oldId = asString(field(rec, 'id')) || undefined;
-			const wsId = await resolveWorkspace(field(rec, 'workspaceId', 'workspace_id'), legacyWorkspaceSlug);
-			const wsSlug = workspaceSlugById.get(wsId) ?? legacyWorkspaceSlug;
+			const { wsId, wsSlug } = await resolveRecordWorkspace(
+				rec,
+				legacyWorkspaceSlug,
+				`Note ${oldId ?? '(unknown)'}`
+			);
 			const linkedPageRef = field(rec, 'linkedPageId', 'linked_page_id');
-			let linkedPageId = resolveRef(linkedPageRef);
+			let linkedPageId: string | null = null;
+			if (typeof linkedPageRef === 'string' && linkedPageRef.trim()) {
+				const resolved = await resolvePageInWorkspace(
+					wsSlug,
+					wsId,
+					linkedPageRef,
+					`Note ${oldId ?? '(unknown)'}`
+				);
+				linkedPageId = resolved?.pageId ?? null;
+			}
 			if (!linkedPageId) {
 				const linkedPath = asString(field(rec, 'linkedPagePath', 'linked_page_path'));
 				if (linkedPath) linkedPageId = pageIdByWorkspaceSlug.get(`${wsSlug}\u0000${linkedPath}`) ?? null;
@@ -1027,12 +1564,14 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 			const dailyDate = asString(field(rec, 'dailyDate', 'daily_date')).trim();
 			const color = asString(field(rec, 'color'), 'default');
 			const now = new Date().toISOString();
+			const fallbackKey = fallbackStableKey('notes', wsId, rec);
 			const row = await client.query<{ id: string }>(
 				`INSERT INTO notes (
 					id, workspace_id, title, content, tags, color, is_pinned, is_archived,
 					is_daily, daily_date, linked_page_id, author_id, author_name, created_at, updated_at
 				 ) VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
 				 ON CONFLICT (id) DO UPDATE SET
+					workspace_id = EXCLUDED.workspace_id,
 					title = EXCLUDED.title,
 					content = EXCLUDED.content,
 					tags = EXCLUDED.tags,
@@ -1046,7 +1585,7 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 					updated_at = EXCLUDED.updated_at
 				 RETURNING id`,
 				[
-					stableUuid(`notes:${oldId ?? `${wsId}:${asString(field(rec, 'title'))}:${now}`}`),
+					stableUuid(oldId ? `notes:${wsSlug}:${oldId}` : fallbackKey),
 					wsId,
 					asString(field(rec, 'title'), ''),
 					asString(field(rec, 'content'), ''),
@@ -1063,21 +1602,28 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 					asIso(field(rec, 'updatedAt', 'updated_at'), now)
 				]
 			);
-			remember(oldId, row.rows[0].id);
+			remember(wsSlug, oldId, row.rows[0].id);
+			incrementImport(wsSlug, 'notes');
 		}
 
 		// 12. Kanban boards, columns, and tasks.
 		const boardIdByOldId = new Map<string, string>();
 		for (const rec of asRecords(field(backup, 'kanbanBoards', 'kanban_boards', 'boards'))) {
 			const oldId = asString(field(rec, 'id')) || undefined;
-			const wsId = await resolveWorkspace(field(rec, 'workspaceId', 'workspace_id'), legacyWorkspaceSlug);
+			const { wsId, wsSlug } = await resolveRecordWorkspace(
+				rec,
+				legacyWorkspaceSlug,
+				`Kanban board ${oldId ?? '(unknown)'}`
+			);
 			const now = new Date().toISOString();
+			const fallbackKey = fallbackStableKey('kanban_boards', wsId, rec);
 			const boardRow = await client.query<{ id: string }>(
 				`INSERT INTO kanban_boards (
 					id, workspace_id, title, description, icon, is_default,
 					created_by, created_by_name, created_at, updated_at
 				 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
 				 ON CONFLICT (id) DO UPDATE SET
+					workspace_id = EXCLUDED.workspace_id,
 					title = EXCLUDED.title,
 					description = EXCLUDED.description,
 					icon = EXCLUDED.icon,
@@ -1085,11 +1631,11 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 					updated_at = EXCLUDED.updated_at
 				 RETURNING id`,
 				[
-					stableUuid(`kanban_boards:${oldId ?? `${wsId}:${asString(field(rec, 'title'))}:${now}`}`),
+					stableUuid(oldId ? `kanban_boards:${wsSlug}:${oldId}` : fallbackKey),
 					wsId,
 					asString(field(rec, 'title'), 'Untitled Board'),
 					asString(field(rec, 'description'), ''),
-					asString(field(rec, 'icon'), '📋'),
+					asString(field(rec, 'icon'), '??'),
 					asBoolean(field(rec, 'isDefault', 'is_default'), false),
 					resolveUserId(field(rec, 'createdById', 'created_by_id', 'createdByUuid', 'created_by_uuid')),
 					asString(field(rec, 'createdByName', 'created_by_name', 'createdBy', 'created_by'), 'Local Author'),
@@ -1099,9 +1645,10 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 			);
 			const boardId = boardRow.rows[0].id;
 			if (oldId) {
-				remember(oldId, boardId);
-				boardIdByOldId.set(oldId, boardId);
+				remember(wsSlug, oldId, boardId);
+				boardIdByOldId.set(scopeKey(wsSlug, oldId), boardId);
 			}
+			incrementImport(wsSlug, 'kanban_boards');
 			const columns = asRecords(field(rec, 'columns', 'columnsJson', 'columns_json'));
 			for (let index = 0; index < columns.length; index += 1) {
 				const column = columns[index];
@@ -1133,24 +1680,116 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 						asIso(field(column, 'updatedAt', 'updated_at'), now)
 					]
 				);
-				remember(
-					oldId && asString(field(column, 'id')) ? `${oldId}:${asString(field(column, 'id'))}` : undefined,
-					columnRow.rows[0].id
-				);
+				if (oldId && asString(field(column, 'id'))) {
+					remember(
+						wsSlug,
+						`${oldId}:${asString(field(column, 'id'))}`,
+						columnRow.rows[0].id
+					);
+				}
+				incrementImport(wsSlug, 'kanban_columns');
 			}
 		}
+
+		const resolveBoardForTask = async (
+			rec: JsonRecord,
+			boardRef: unknown,
+			label: string
+		): Promise<{ boardId: string; wsId: string; wsSlug: string }> => {
+			const explicitRefs = [field(rec, 'workspaceId', 'workspace_id')].filter(
+				(value) => typeof value === 'string' && value.trim().length > 0
+			);
+			let explicitWsId: string | null = null;
+			if (explicitRefs.length > 0) {
+				explicitWsId = await findWorkspaceRef(...explicitRefs);
+				if (!explicitWsId) {
+					throw new MigrationValidationError(
+						`${label} references unknown workspace "${asString(explicitRefs[0])}"`
+					);
+				}
+			}
+			const explicitSlug = explicitWsId ? workspaceSlugById.get(explicitWsId) ?? null : null;
+			if (typeof boardRef === 'string' && boardRef.trim()) {
+				if (explicitSlug) {
+					const scoped = boardIdByOldId.get(scopeKey(explicitSlug, boardRef));
+					if (scoped && explicitWsId) {
+						processedWorkspaceSlugs.add(explicitSlug);
+						return { boardId: scoped, wsId: explicitWsId, wsSlug: explicitSlug };
+					}
+					for (const [key] of boardIdByOldId.entries()) {
+						if (key.endsWith(`\u0000${boardRef}`)) {
+							const ws = key.slice(0, key.indexOf('\u0000'));
+							throw new MigrationValidationError(
+								`${label} workspace "${explicitSlug}" does not match referenced board workspace "${ws}"`
+							);
+						}
+					}
+				} else {
+					const matches = [...boardIdByOldId.entries()].filter(([key]) =>
+						key.endsWith(`\u0000${boardRef}`)
+					);
+					if (matches.length > 1) {
+						throw new MigrationValidationError(
+							`${label} references legacy board "${boardRef}" present in multiple workspaces; specify workspaceId`
+						);
+					}
+					if (matches[0]) {
+						const wsSlug = matches[0][0].slice(0, matches[0][0].indexOf('\u0000'));
+						const wsId =
+							workspaceIdBySlug.get(wsSlug) ?? (await findWorkspaceIdBySlug(wsSlug));
+						if (!wsId) throw new MigrationValidationError(`${label} workspace not found`);
+						processedWorkspaceSlugs.add(wsSlug);
+						return { boardId: matches[0][1], wsId, wsSlug };
+					}
+				}
+				if (isUuidLike(boardRef)) {
+					const row = await client.query<{
+						id: string;
+						workspace_id: string;
+						workspace_slug: string;
+					}>(
+						`SELECT b.id, b.workspace_id, w.slug AS workspace_slug
+						 FROM kanban_boards b JOIN workspaces w ON w.id = b.workspace_id
+						 WHERE b.id = $1 LIMIT 1`,
+						[boardRef]
+					);
+					const found = row.rows[0];
+					if (found) {
+						if (explicitWsId && found.workspace_id !== explicitWsId) {
+							throw new MigrationValidationError(
+								`${label} workspace "${explicitSlug}" does not match referenced board workspace "${found.workspace_slug}"`
+							);
+						}
+						processedWorkspaceSlugs.add(found.workspace_slug);
+						return {
+							boardId: found.id,
+							wsId: found.workspace_id,
+							wsSlug: found.workspace_slug
+						};
+					}
+				}
+			}
+			throw new MigrationValidationError(
+				`${label} references unknown board ${asString(boardRef)}`
+			);
+		};
 
 		for (const rec of asRecords(field(backup, 'kanbanTasks', 'kanban_tasks', 'tasks'))) {
 			const oldId = asString(field(rec, 'id')) || undefined;
 			const boardRef = field(rec, 'boardId', 'board_id');
-			let boardId = boardIdByOldId.get(asString(boardRef)) ?? resolveRef(boardRef);
-			if (!boardId) {
-				const boardMeta = asString(boardRef);
-				throw new Error(`Kanban task ${oldId ?? '(unknown)'} references unknown board ${boardMeta}`);
-			}
-			const wsId = await resolveWorkspace(field(rec, 'workspaceId', 'workspace_id'), legacyWorkspaceSlug);
+			const { boardId, wsId, wsSlug } = await resolveBoardForTask(
+				rec,
+				boardRef,
+				`Kanban task ${oldId ?? '(unknown)'}`
+			);
 			const columnKey = asString(field(rec, 'columnId', 'column_id'));
-			let columnId = idMap.get(`${asString(boardRef)}:${columnKey}`) ?? resolveRef(field(rec, 'columnIdUuid', 'column_id_uuid'));
+			let columnId: string | null = null;
+			if (typeof boardRef === 'string') {
+				columnId = idMap.get(scopeKey(wsSlug, `${boardRef}:${columnKey}`)) ?? null;
+			}
+			if (!columnId) {
+				columnId = resolveScopedRef(wsSlug, field(rec, 'columnIdUuid', 'column_id_uuid'));
+			}
 			if (!columnId) {
 				const colRow = await client.query<{ id: string }>(
 					'SELECT id FROM kanban_columns WHERE board_id = $1 AND key = $2 LIMIT 1',
@@ -1159,27 +1798,69 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 				columnId = colRow.rows[0]?.id ?? null;
 			}
 			if (!columnId) {
-				throw new Error(`Kanban task ${oldId ?? '(unknown)'} references unknown column ${columnKey}`);
+				throw new MigrationValidationError(
+					`Kanban task ${oldId ?? '(unknown)'} references unknown column ${columnKey}`
+				);
 			}
-			let resolvedLinkedPageId = resolveRef(field(rec, 'linkedPageId', 'linked_page_id'));
+
+			let resolvedLinkedPageId: string | null = null;
+			const linkedPageRef = field(rec, 'linkedPageId', 'linked_page_id');
+			if (typeof linkedPageRef === 'string' && linkedPageRef.trim()) {
+				const resolvedPage = await resolvePageInWorkspace(
+					wsSlug,
+					wsId,
+					linkedPageRef,
+					`Kanban task ${oldId ?? '(unknown)'}`
+				);
+				resolvedLinkedPageId = resolvedPage?.pageId ?? null;
+			}
 			if (!resolvedLinkedPageId) {
 				const pathValue = asString(field(rec, 'linkedPagePath', 'linked_page_path'));
 				if (pathValue) {
-					const wsSlug = workspaceSlugById.get(wsId) ?? legacyWorkspaceSlug;
-					resolvedLinkedPageId = pageIdByWorkspaceSlug.get(`${wsSlug}\u0000${pathValue}`) ?? null;
+					resolvedLinkedPageId =
+						pageIdByWorkspaceSlug.get(`${wsSlug}\u0000${pathValue}`) ?? null;
 				}
 			}
-			let linkedNoteId = resolveRef(field(rec, 'linkedNoteId', 'linked_note_id'));
-			if (!linkedNoteId) {
-				const noteRef = asString(field(rec, 'linkedNoteId', 'linked_note_id'));
-				if (noteRef) linkedNoteId = idMap.get(noteRef) ?? null;
+
+			let linkedNoteId: string | null = null;
+			const noteRef = field(rec, 'linkedNoteId', 'linked_note_id');
+			if (typeof noteRef === 'string' && noteRef.trim()) {
+				linkedNoteId = idMap.get(scopeKey(wsSlug, noteRef)) ?? null;
+				if (!linkedNoteId) {
+					for (const [key] of idMap.entries()) {
+						if (key.endsWith(`\u0000${noteRef}`)) {
+							const otherWs = key.slice(0, key.indexOf('\u0000'));
+							if (otherWs !== wsSlug) {
+								throw new MigrationValidationError(
+									`Kanban task ${oldId ?? '(unknown)'} workspace "${wsSlug}" does not match referenced note workspace "${otherWs}"`
+								);
+							}
+						}
+					}
+				}
+				if (!linkedNoteId && isUuidLike(noteRef)) {
+					const row = await client.query<{ id: string; workspace_id: string }>(
+						'SELECT id, workspace_id FROM notes WHERE id = $1 LIMIT 1',
+						[noteRef]
+					);
+					if (row.rows[0]) {
+						if (row.rows[0].workspace_id !== wsId) {
+							throw new MigrationValidationError(
+								`Kanban task ${oldId ?? '(unknown)'} workspace "${wsSlug}" does not match referenced note workspace`
+							);
+						}
+						linkedNoteId = row.rows[0].id;
+					}
+				}
 			}
+
 			const dueDate = asString(field(rec, 'dueDate', 'due_date')).trim();
 			const priorityRaw = asString(field(rec, 'priority'), 'medium');
 			const priority = ['low', 'medium', 'high', 'urgent'].includes(priorityRaw)
 				? priorityRaw
 				: 'medium';
 			const now = new Date().toISOString();
+			const fallbackKey = fallbackStableKey('kanban_tasks', wsId, rec);
 			const row = await client.query<{ id: string }>(
 				`INSERT INTO kanban_tasks (
 					id, workspace_id, board_id, column_id, position, title, description,
@@ -1187,6 +1868,7 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 					linked_page_id, linked_note_id, created_by, created_by_name, created_at, updated_at
 				 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12,$13::jsonb,$14,$15,$16,$17,$18,$19)
 				 ON CONFLICT (id) DO UPDATE SET
+					workspace_id = EXCLUDED.workspace_id,
 					board_id = EXCLUDED.board_id,
 					column_id = EXCLUDED.column_id,
 					position = EXCLUDED.position,
@@ -1202,7 +1884,7 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 					updated_at = EXCLUDED.updated_at
 				 RETURNING id`,
 				[
-					stableUuid(`kanban_tasks:${oldId ?? `${boardId}:${columnId}:${asString(field(rec, 'title'))}:${now}`}`),
+					stableUuid(oldId ? `kanban_tasks:${wsSlug}:${oldId}` : fallbackKey),
 					wsId,
 					boardId,
 					columnId,
@@ -1223,16 +1905,23 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 					asIso(field(rec, 'updatedAt', 'updated_at'), now)
 				]
 			);
-			remember(oldId, row.rows[0].id);
+			remember(wsSlug, oldId, row.rows[0].id);
+			incrementImport(wsSlug, 'kanban_tasks');
 		}
 
 		// 13. MCP tokens (hash only).
 		for (const rec of asRecords(field(backup, 'mcpTokens', 'mcp_tokens'))) {
 			const oldId = asString(field(rec, 'id')) || undefined;
-			const wsId = await resolveWorkspace(field(rec, 'workspaceId', 'workspace_id'), legacyWorkspaceSlug);
+			const { wsId, wsSlug } = await resolveRecordWorkspace(
+				rec,
+				legacyWorkspaceSlug,
+				`MCP token ${oldId ?? '(unknown)'}`
+			);
 			const userId = resolveUserId(field(rec, 'userId', 'user_id', 'ownerId', 'owner_id'));
 			if (!userId) {
-				throw new Error(`MCP token ${oldId ?? '(unknown)'} references unknown user`);
+				throw new MigrationValidationError(
+					`MCP token ${oldId ?? '(unknown)'} references unknown user`
+				);
 			}
 			const plaintext = asString(field(rec, 'plaintextToken', 'plaintext_token', 'token'));
 			const tokenHash =
@@ -1255,7 +1944,7 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 					is_revoked = EXCLUDED.is_revoked
 				 RETURNING id`,
 				[
-					stableUuid(`mcp_tokens:${oldId ?? tokenHash}`),
+					stableUuid(oldId ? `mcp_tokens:${wsSlug}:${oldId}` : `mcp_tokens:${tokenHash}`),
 					wsId,
 					userId,
 					asString(field(rec, 'ownerName', 'owner_name'), 'User'),
@@ -1270,12 +1959,12 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 					asIso(field(rec, 'createdAt', 'created_at'), now)
 				]
 			);
-			remember(oldId, row.rows[0].id);
+			remember(wsSlug, oldId, row.rows[0].id);
+			incrementImport(wsSlug, 'mcp_tokens');
 		}
 
-		await client.query('COMMIT');
-
-		// Reconciliation report.
+		// Reconciliation report is built BEFORE COMMIT so report write failures
+		// and validation failures roll back the entire migration transaction.
 		const tableCounts: Record<string, number> = {};
 		const existingTables = await client.query<{ table_name: string }>(
 			`SELECT table_name FROM information_schema.tables
@@ -1291,45 +1980,121 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 			tableCounts[table] = Number(result.rows[0]?.count ?? 0);
 		}
 
-		const workspaceIds = [...workspaceIdBySlug.values()];
-		const sampleSize = Math.min(Math.max(Math.trunc(options.sampleSize ?? 5), 1), 50);
-		let pageChecksums: MigrationReport['pageChecksums'] = [];
-		if (workspaceIds.length > 0) {
-			const sampleRows = await client.query<{ id: string; slug: string; content: string }>(
-				`SELECT id, slug, content FROM pages
-				 WHERE workspace_id = ANY($1::uuid[])
-				 ORDER BY random() LIMIT $2`,
-				[workspaceIds, sampleSize]
+		const processedSlugs = [...processedWorkspaceSlugs].sort();
+		const workspaceIds = processedSlugs
+			.map((slug) => workspaceIdBySlug.get(slug))
+			.filter((id): id is string => Boolean(id));
+
+		const pageChecksums: MigrationReport['pageChecksums'] = [];
+		for (const sourcePage of sourcePageContents.values()) {
+			const targetRow = await client.query<{ content: string }>(
+				'SELECT content FROM pages WHERE id = $1 LIMIT 1',
+				[sourcePage.pageId]
 			);
-			pageChecksums = sampleRows.rows.map((row) => ({
+			const targetContent = targetRow.rows[0]?.content ?? '';
+			const sourceChecksum = createHash('sha256')
+				.update(sourcePage.content, 'utf8')
+				.digest('hex');
+			const targetChecksum = createHash('sha256')
+				.update(targetContent, 'utf8')
+				.digest('hex');
+			pageChecksums.push({
+				workspaceSlug: sourcePage.workspaceSlug,
+				pageId: sourcePage.pageId,
+				slug: sourcePage.slug,
+				checksum: sourceChecksum,
+				sourceChecksum,
+				targetChecksum,
+				matches: sourceChecksum === targetChecksum,
+				bytes: Buffer.byteLength(sourcePage.content, 'utf8')
+			});
+		}
+		pageChecksums.sort(
+			(a, b) =>
+				a.workspaceSlug.localeCompare(b.workspaceSlug) || a.slug.localeCompare(b.slug)
+		);
+
+		let brokenLinks: MigrationReport['brokenLinks'] = [];
+		let orphanPages: MigrationReport['orphanPages'] = [];
+		if (workspaceIds.length > 0) {
+			const brokenRows = await client.query<{
+				source_page_id: string;
+				source_slug: string;
+				target_slug: string;
+				workspace_slug: string;
+			}>(
+				`SELECT l.source_page_id, sp.slug AS source_slug, l.target_slug,
+						w.slug AS workspace_slug
+				 FROM page_links l
+				 JOIN pages sp ON sp.id = l.source_page_id
+				 JOIN workspaces w ON w.id = l.workspace_id
+				 WHERE l.workspace_id = ANY($1::uuid[]) AND l.target_page_id IS NULL
+				 ORDER BY w.slug, sp.slug, l.target_slug`,
+				[workspaceIds]
+			);
+			brokenLinks = brokenRows.rows.map((row) => ({
+				workspaceSlug: row.workspace_slug,
+				sourcePageId: row.source_page_id,
+				sourceSlug: row.source_slug,
+				targetSlug: row.target_slug
+			}));
+
+			const orphanRows = await client.query<{
+				id: string;
+				slug: string;
+				workspace_slug: string;
+			}>(
+				`SELECT p.id, p.slug, w.slug AS workspace_slug
+				 FROM pages p
+				 JOIN workspaces w ON w.id = p.workspace_id
+				 WHERE p.workspace_id = ANY($1::uuid[])
+				   AND NOT EXISTS (
+					 SELECT 1 FROM page_links l
+					 WHERE l.workspace_id = p.workspace_id
+					   AND (l.source_page_id = p.id OR l.target_page_id = p.id)
+				   )
+				 ORDER BY w.slug, p.slug`,
+				[workspaceIds]
+			);
+			orphanPages = orphanRows.rows.map((row) => ({
+				workspaceSlug: row.workspace_slug,
 				pageId: row.id,
-				slug: row.slug,
-				checksum: createHash('sha256').update(row.content ?? '', 'utf8').digest('hex'),
-				bytes: Buffer.byteLength(row.content ?? '', 'utf8')
+				slug: row.slug
 			}));
 		}
 
-		let orphanLinks = 0;
-		if (workspaceIds.length > 0) {
-			const orphanRow = await client.query<{ count: number }>(
-				`SELECT count(*)::int AS count FROM page_links
-				 WHERE workspace_id = ANY($1::uuid[]) AND target_page_id IS NULL`,
-				[workspaceIds]
-			);
-			orphanLinks = Number(orphanRow.rows[0]?.count ?? 0);
-		}
+		const workspaceCounts = processedSlugs.map((workspaceSlug) => ({
+			workspaceSlug,
+			counts: { ...(importedCountsByWorkspace.get(workspaceSlug) ?? {}) }
+		}));
 
 		const report: MigrationReport = {
 			inputPath: options.inputPath ? path.resolve(options.inputPath) : null,
-			workspaceSlugs: [...processedWorkspaceSlugs].sort(),
-			mappedIdCount: idMap.size,
+			dryRun: Boolean(options.dryRun),
+			workspaceSlugs: processedSlugs,
+			mappedIdCount: globalIdMap.size + idMap.size,
 			tableCounts,
+			workspaceCounts,
 			pageChecksums,
-			orphanLinks
+			checksumMismatches: pageChecksums.filter((item) => !item.matches).length,
+			brokenLinks,
+			brokenLinkCount: brokenLinks.length,
+			orphanPages,
+			orphanPageCount: orphanPages.length
 		};
+
 		if (options.reportPath) {
-			await writeFile(options.reportPath, JSON.stringify(report, null, 2), 'utf8');
+			const resolvedReportPath = path.resolve(options.reportPath);
+			// Write report before COMMIT: a failure throws and rolls back the DB work.
+			await writeFile(resolvedReportPath, JSON.stringify(report, null, 2), 'utf8');
 		}
+
+		if (options.dryRun) {
+			await client.query('ROLLBACK');
+			return report;
+		}
+
+		await client.query('COMMIT');
 		return report;
 	} catch (error) {
 		try {
@@ -1344,26 +2109,84 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 	}
 }
 
-interface CliOptions {
+export interface CliOptions {
 	help: boolean;
 	inputPath?: string;
 	reportPath?: string;
 	databaseUrl?: string;
 	sampleSize?: number;
+	dryRun: boolean;
+	yes: boolean;
+	allowNonTestDb: boolean;
 }
 
-function parseArgs(argv: string[]): CliOptions {
-	const options: CliOptions = { help: false };
+export function parseArgs(argv: string[]): CliOptions {
+	const options: CliOptions = {
+		help: false,
+		dryRun: false,
+		yes: false,
+		allowNonTestDb: false
+	};
+	const requireValue = (index: number, flag: string): string => {
+		const value = argv[index];
+		if (value === undefined || value.startsWith('-')) {
+			throw new Error(`Option ${flag} requires a value`);
+		}
+		return value;
+	};
 	for (let i = 0; i < argv.length; i += 1) {
 		const arg = argv[i];
 		if (arg === '--help' || arg === '-h') options.help = true;
-		else if (arg === '--input' || arg === '-i') options.inputPath = argv[++i];
-		else if (arg === '--report' || arg === '-r') options.reportPath = argv[++i];
-		else if (arg === '--database-url') options.databaseUrl = argv[++i];
-		else if (arg === '--sample-size') options.sampleSize = Number(argv[++i]);
-		else if (!arg.startsWith('-') && !options.inputPath) options.inputPath = arg;
+		else if (arg === '--dry-run') options.dryRun = true;
+		else if (arg === '--yes' || arg === '-y') options.yes = true;
+		else if (arg === '--allow-non-test-db') options.allowNonTestDb = true;
+		else if (arg === '--input' || arg === '-i') {
+			options.inputPath = requireValue(++i, arg);
+		} else if (arg === '--report' || arg === '-r') {
+			options.reportPath = requireValue(++i, arg);
+		} else if (arg === '--database-url') {
+			options.databaseUrl = requireValue(++i, arg);
+		} else if (arg === '--sample-size') {
+			const raw = requireValue(++i, arg);
+			const parsed = Number(raw);
+			if (!Number.isFinite(parsed) || parsed <= 0 || !Number.isInteger(parsed)) {
+				throw new Error('Option --sample-size must be a positive integer');
+			}
+			options.sampleSize = parsed;
+		} else if (!arg.startsWith('-') && !options.inputPath) {
+			options.inputPath = arg;
+		} else {
+			throw new Error(`Unknown or unexpected argument: ${arg}`);
+		}
 	}
 	return options;
+}
+
+export function databaseNameFromUrl(databaseUrl: string): string {
+	try {
+		return decodeURIComponent(new URL(databaseUrl).pathname.replace(/^\/+/, ''));
+	} catch {
+		throw new Error('Invalid PostgreSQL DATABASE_URL');
+	}
+}
+
+export function assertDatabaseTargetAllowed(
+	databaseUrl: string,
+	options: Pick<CliOptions, 'allowNonTestDb' | 'yes'>,
+	source: 'flag' | 'env' | 'dotenv'
+): void {
+	const name = databaseNameFromUrl(databaseUrl);
+	if (/test/i.test(name)) return;
+	if (!options.allowNonTestDb || !options.yes) {
+		throw new Error(
+			`Refusing to target non-test database "${name || '(unknown)'}"; pass --allow-non-test-db and --yes to confirm`
+		);
+	}
+	if (source === 'dotenv') {
+		throw new Error(
+			`Refusing to auto-use non-test database "${name}" from .env; pass --database-url explicitly`
+		);
+	}
 }
 
 function printHelp(): void {
@@ -1372,8 +2195,11 @@ function printHelp(): void {
 Options:
   -i, --input <path>         SurrealDB backup/export JSON (required)
   -r, --report <path>        Write reconciliation report JSON to file
-      --database-url <url>   PostgreSQL URL (defaults to DATABASE_URL / .env)
-      --sample-size <n>      Random page content checksum sample size (default 5)
+      --database-url <url>   PostgreSQL URL (defaults to DATABASE_URL; .env only for test DBs)
+      --sample-size <n>      Accepted for compatibility (report checks all pages)
+      --dry-run              Run validation/report inside a rolled-back transaction (no writes)
+      --yes, -y              Confirm real database writes
+      --allow-non-test-db    Allow a non-test DB together with --yes (never from .env)
   -h, --help                 Show this help
 `);
 }
@@ -1389,11 +2215,41 @@ async function main(): Promise<void> {
 		process.exitCode = 1;
 		return;
 	}
+	if (!options.dryRun && !options.yes) {
+		throw new Error('Refusing to modify the database without --yes (use --dry-run to preview)');
+	}
+
+	let databaseUrl = options.databaseUrl?.trim();
+	let source: 'flag' | 'env' | 'dotenv' = 'flag';
+	if (!databaseUrl) {
+		const envUrl = process.env.DATABASE_URL?.trim();
+		if (envUrl) {
+			databaseUrl = envUrl;
+			source = 'env';
+		} else {
+			try {
+				process.loadEnvFile('.env');
+			} catch {
+				// No .env file; report missing URL below.
+			}
+			const dotEnvUrl = process.env.DATABASE_URL?.trim();
+			if (dotEnvUrl) {
+				databaseUrl = dotEnvUrl;
+				source = 'dotenv';
+			}
+		}
+	}
+	if (!databaseUrl) {
+		throw new Error('DATABASE_URL is required (pass --database-url or set DATABASE_URL)');
+	}
+	assertDatabaseTargetAllowed(databaseUrl, options, source);
+
 	const report = await migrateSurrealToPg({
 		inputPath: options.inputPath,
 		reportPath: options.reportPath,
-		databaseUrl: options.databaseUrl,
-		sampleSize: options.sampleSize
+		databaseUrl,
+		sampleSize: options.sampleSize,
+		dryRun: options.dryRun
 	});
 	console.log(JSON.stringify(report, null, 2));
 }

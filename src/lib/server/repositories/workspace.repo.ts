@@ -2,7 +2,7 @@ import { asc, desc, eq } from 'drizzle-orm';
 import type { WorkspaceSummary } from '../../domain/workspace/workspace.types.js';
 import { getDb } from '../db/bootstrap.js';
 import { isValidUuid } from '../db/record-id.js';
-import { workspaces, type WorkspaceRow } from '../db/schema.js';
+import { workspaceMembers, workspaces, type WorkspaceRow } from '../db/schema.js';
 
 export interface InsertWorkspaceInput {
 	slug: string;
@@ -58,6 +58,18 @@ export async function listAllWorkspaces(): Promise<WorkspaceSummary[]> {
 		.from(workspaces)
 		.orderBy(desc(workspaces.isDefault), asc(workspaces.createdAt));
 	return rows.map(mapRowToWorkspace);
+}
+
+export async function listWorkspacesByUser(userId: string): Promise<WorkspaceSummary[]> {
+	if (!isValidUuid(userId)) return [];
+	const db = await getDb();
+	const rows = await db
+		.select({ workspace: workspaces })
+		.from(workspaceMembers)
+		.innerJoin(workspaces, eq(workspaceMembers.workspaceId, workspaces.id))
+		.where(eq(workspaceMembers.userId, userId))
+		.orderBy(desc(workspaces.isDefault), asc(workspaces.createdAt));
+	return rows.map((row) => mapRowToWorkspace(row.workspace));
 }
 
 export async function findWorkspaceBySlug(slug: string): Promise<WorkspaceSummary | null> {

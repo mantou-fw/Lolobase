@@ -173,8 +173,8 @@ The Wiki KB automatically indexes \`[[...]]\` links into PostgreSQL \`page_links
 | **PlantUML** | \`\`\`plantuml ... \`\`\` |
 | **Kroki** | \`\`\`graphviz\`, \`\`\`d2\`, \`\`\`erd\`, or \`\`\`kroki:<diagram-type>\` |
 | **Excalidraw Embed** | \`\`\`excalidraw\` containing a saved drawing ID |
-| **Kanban Board Embed** | \`\`\`kanban\` containing a \`kanban_board:...\` ID |
-| **Note Embed** | \`\`\`note\` containing a \`note:...\` ID |
+| **Kanban Board Embed** | \`\`\`kanban\` containing a Kanban board UUID |
+| **Note Embed** | \`\`\`note\` containing a note UUID |
 
 ## 5. Available MCP Tools Reference
 

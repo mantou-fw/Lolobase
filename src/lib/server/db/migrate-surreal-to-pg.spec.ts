@@ -2,8 +2,20 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { migrateSurrealToPg } from '../../../../scripts/migrate-surreal-to-pg.js';
+import {
+	migrateSurrealToPg,
+	stableUuid
+} from '../../../../scripts/migrate-surreal-to-pg.js';
 import { getPool } from './client.js';
+import { isValidUuid } from './record-id.js';
+import { handleMcpRpcMessage } from '../mcp/protocol.js';
+import { getPageDetailByPath, updatePage } from '../services/page.service.js';
+import {
+	authenticateMcpBearerToken,
+	createMcpToken
+} from '../services/mcp-token.service.js';
+import { updateWorkspace } from '../services/workspace.service.js';
+import { listVersionsByPageId } from '../repositories/version.repo.js';
 import {
 	closeTestDatabase,
 	hasTestDatabaseUrl,
@@ -40,15 +52,44 @@ describe.skipIf(!hasTestDatabaseUrl())('migrate-surreal-to-pg script', () => {
 		expect(firstReport.workspaceSlugs).toContain('migration-fixture');
 		expect(firstReport.mappedIdCount).toBeGreaterThan(10);
 		expect(Object.keys(firstReport.tableCounts)).toHaveLength(23);
-		expect(firstReport.orphanLinks).toBe(1);
+		expect(firstReport.brokenLinkCount).toBe(1);
+		expect(firstReport.brokenLinks).toHaveLength(1);
+		expect(firstReport.brokenLinks[0]).toMatchObject({
+			workspaceSlug: 'migration-fixture',
+			sourceSlug: 'home',
+			targetSlug: 'missing/page'
+		});
+		expect(firstReport.orphanPageCount).toBe(0);
+		expect(firstReport.orphanPages).toEqual([]);
+		expect(firstReport.checksumMismatches).toBe(0);
+		expect(firstReport.dryRun).toBe(false);
+		expect(firstReport.workspaceSlugs).toEqual(['migration-fixture']);
+
+		const workspaceCounts = firstReport.workspaceCounts.find(
+			(item) => item.workspaceSlug === 'migration-fixture'
+		);
+		expect(workspaceCounts).toBeDefined();
+		expect(workspaceCounts!.counts.pages).toBe(2);
+		expect(workspaceCounts!.counts.page_versions).toBe(3);
+		expect(workspaceCounts!.counts.page_links).toBe(3);
+		expect(workspaceCounts!.counts.comments).toBe(2);
+		expect(workspaceCounts!.counts.approvals).toBe(1);
+		expect(workspaceCounts!.counts.notes).toBe(1);
+		expect(workspaceCounts!.counts.kanban_tasks).toBe(2);
+		// Seed pages in the default workspace are not counted as imported work.
+		expect(firstReport.workspaceCounts.some((item) => item.workspaceSlug === 'default')).toBe(false);
 
 		expect(firstReport.pageChecksums).toHaveLength(2);
 		for (const sourcePage of fixture.pages) {
 			const sampled = firstReport.pageChecksums.find((item) => item.slug === sourcePage.path);
 			expect(sampled).toBeDefined();
+			expect(sampled!.workspaceSlug).toBe('migration-fixture');
 			expect(sampled!.checksum).toBe(
 				createHash('sha256').update(sourcePage.content, 'utf8').digest('hex')
 			);
+			expect(sampled!.sourceChecksum).toBe(sampled!.checksum);
+			expect(sampled!.targetChecksum).toBe(sampled!.checksum);
+			expect(sampled!.matches).toBe(true);
 			expect(sampled!.bytes).toBe(Buffer.byteLength(sourcePage.content, 'utf8'));
 		}
 
@@ -87,9 +128,13 @@ describe.skipIf(!hasTestDatabaseUrl())('migrate-surreal-to-pg script', () => {
 			[wsId]
 		);
 		expect(pages.rows.map((row) => row.slug)).toEqual(['guide', 'home']);
+		for (const row of pages.rows) {
+			expect(isValidUuid(row.id)).toBe(true);
+		}
 		const pageIdBySlug = new Map(pages.rows.map((row) => [row.slug, row.id]));
 		const homeId = pageIdBySlug.get('home')!;
 		const guideId = pageIdBySlug.get('guide')!;
+		expect(homeId).toBe(stableUuid(`pages:${wsId}:home`));
 
 		const versions = await pool.query<{ count: number }>(
 			`SELECT count(*)::int AS count FROM page_versions WHERE workspace_id = $1`,
@@ -217,7 +262,9 @@ describe.skipIf(!hasTestDatabaseUrl())('migrate-surreal-to-pg script', () => {
 			sampleSize: 10
 		});
 		expect(secondReport.tableCounts).toEqual(firstReport.tableCounts);
-		expect(secondReport.orphanLinks).toBe(firstReport.orphanLinks);
+		expect(secondReport.brokenLinkCount).toBe(firstReport.brokenLinkCount);
+		expect(secondReport.orphanPageCount).toBe(firstReport.orphanPageCount);
+		expect(secondReport.workspaceCounts).toEqual(firstReport.workspaceCounts);
 		expect(secondReport.mappedIdCount).toBe(firstReport.mappedIdCount);
 
 		const checksumBySlug = (report: Awaited<ReturnType<typeof migrateSurrealToPg>>) =>
@@ -238,5 +285,89 @@ describe.skipIf(!hasTestDatabaseUrl())('migrate-surreal-to-pg script', () => {
 			[wsId]
 		);
 		expect(counts.rows[0]).toEqual({ pages: 2, links: 3, tasks: 2 });
+	});
+
+	it('produces deterministic RFC-4122 v4-shaped IDs accepted by app validators', () => {
+		const first = stableUuid('same-legacy-key');
+		const second = stableUuid('same-legacy-key');
+		expect(first).toBe(second);
+		expect(first).not.toBe(stableUuid('other-legacy-key'));
+		expect(isValidUuid(first)).toBe(true);
+		expect(first[14]).toBe('4');
+		expect(/[89ab]/.test(first[19] ?? '')).toBe(true);
+	});
+
+	it('supports repo/service edits, versions, backlinks, HTTP-workspace update, and migrated-user MCP auth', async () => {
+		const homeBefore = await getPageDetailByPath('home', 'migration-fixture');
+		expect(homeBefore).not.toBeNull();
+		expect(isValidUuid(homeBefore!.id)).toBe(true);
+		expect(homeBefore!.versionCount).toBe(2);
+		expect(homeBefore!.backlinks.map((item) => item.path)).toContain('guide');
+		expect(homeBefore!.outboundLinks.map((item) => item.path)).toContain('guide');
+
+		const edited = await updatePage(
+			{
+				currentPath: 'home',
+				path: 'home',
+				title: 'Migration Home Edited',
+				description: 'Edited migrated page',
+				icon: homeBefore!.icon,
+				content: '# Migration Home\n\nEdited migrated content with [[guide]].',
+				tags: ['welcome', 'fixture'],
+				publishState: 'published',
+				reason: 'QA migration edit'
+			},
+			'migration-fixture'
+		);
+		expect(edited.title).toBe('Migration Home Edited');
+		expect(edited.versionCount).toBe(3);
+		const versions = await listVersionsByPageId(edited.id, 'migration-fixture');
+		expect(versions.map((version) => version.versionNumber)).toEqual([3, 2, 1]);
+		expect(versions[0]?.reason).toBe('QA migration edit');
+		expect((await getPageDetailByPath('guide', 'migration-fixture'))?.outboundLinks.some((l) => l.path === 'home')).toBe(true);
+
+		const updatedWorkspace = await updateWorkspace({
+			slug: 'migration-fixture',
+			name: 'Migration Fixture Updated',
+			description: 'Updated migrated workspace',
+			icon: homeBefore!.icon,
+			homePath: 'home',
+			showDraftsInSidebar: true,
+			requireApprovalForEdits: true
+		});
+		expect(updatedWorkspace.name).toBe('Migration Fixture Updated');
+		expect(updatedWorkspace.requireApprovalForEdits).toBe(true);
+
+		const userRow = await getPool().query<{ id: string }>(
+			`SELECT id FROM users WHERE email = 'fixture-user@example.com'`
+		);
+		const userId = userRow.rows[0]?.id;
+		expect(isValidUuid(userId)).toBe(true);
+		const issued = await createMcpToken(
+			{
+				name: 'Migrated User Agent',
+				workspaceId: 'migration-fixture',
+				scopes: ['mcp:read', 'pages:read'],
+				expirationPreset: '1h',
+				customExpiresAt: ''
+			},
+			{ id: userId!, name: 'Fixture User', role: 'fixture-role' }
+		);
+		const auth = await authenticateMcpBearerToken(`Bearer ${issued.plaintextToken}`);
+		expect(auth.ok).toBe(true);
+		if (auth.ok) {
+			expect(auth.context.workspaceId).toBe('migration-fixture');
+			expect(auth.context.role.slug).toBe('fixture-role');
+			const listResult = await handleMcpRpcMessage(auth.context, {
+				jsonrpc: '2.0',
+				id: 1,
+				method: 'tools/call',
+				params: { name: 'list_pages', arguments: {} }
+			});
+			const payload = JSON.parse(
+				(listResult?.result as { content: { text: string }[] }).content[0].text
+			) as Array<{ path: string }>;
+			expect(payload.map((item) => item.path).sort()).toEqual(['guide', 'home']);
+		}
 	});
 });

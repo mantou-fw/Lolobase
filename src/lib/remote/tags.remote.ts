@@ -11,15 +11,15 @@ import {
 } from '#lib/server/services/tag.service.js';
 
 export const fetchAllTags = query(async () => {
-	await assertPermission('pages:read');
+	const actor = await assertPermission('pages:read');
 	const workspace = await resolveActiveWorkspaceSlug();
-	return listTagsWithCounts(workspace);
+	return listTagsWithCounts(workspace, actor.rbacRole);
 });
 
 export const fetchPagesByTags = query(z.array(z.string()), async (tags) => {
-	await assertPermission('pages:read');
+	const actor = await assertPermission('pages:read');
 	const workspace = await resolveActiveWorkspaceSlug();
-	return listPagesByTags(tags, workspace);
+	return listPagesByTags(tags, workspace, actor.rbacRole);
 });
 
 export const renameTagCommand = command(renameTagSchema, async ({ fromTag, toTag }) => {

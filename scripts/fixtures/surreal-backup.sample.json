@@ -31,7 +31,7 @@
       "slug": "fixture-role",
       "name": "Fixture Role",
       "description": "Custom role from SurrealDB",
-      "permissions": ["pages:read", "notes:write"],
+      "permissions": ["pages:read", "notes:write", "mcp:use"],
       "pageRules": [],
       "isSystem": false,
       "createdAt": "2026-12-22T00:00:00.000Z",

@@ -1,8 +1,9 @@
 import { redirect } from '@sveltejs/kit';
 import type { Handle } from '@sveltejs/kit/hooks';
 import { AUTH_COOKIE_NAME } from '#lib/server/security/auth-guard.js';
+import { WORKSPACE_COOKIE_NAME } from '#lib/server/security/workspace-context.js';
 import { verifyNativeAccessToken } from '#lib/server/services/auth.service.js';
-import { resolveRoleBySlug } from '#lib/server/services/rbac.service.js';
+import { resolveActiveWorkspaceMembership } from '#lib/server/repositories/membership.repo.js';
 
 const PUBLIC_EXACT_PATHS = new Set(['/_auth', '/_mcp', '/robots.txt', '/favicon.svg']);
 const PUBLIC_PREFIXES = ['/_auth/', '/_mcp/', '/_app/', '/_api/'];
@@ -21,9 +22,15 @@ function buildSafeRedirectTarget(pathname: string, search: string): string {
 export const handle: Handle = async ({ event, resolve }) => {
 	const token = event.cookies.get(AUTH_COOKIE_NAME);
 	const user = await verifyNativeAccessToken(token);
+	const rawWorkspaceCookie = event.cookies.get(WORKSPACE_COOKIE_NAME);
+	const membership = user
+		? await resolveActiveWorkspaceMembership(user.id, rawWorkspaceCookie)
+		: null;
 
 	event.locals.user = user;
-	event.locals.role = user ? await resolveRoleBySlug(user.role) : null;
+	// Workspace-scoped membership role is authoritative (never users.role).
+	event.locals.role = membership?.role ?? null;
+	event.locals.workspaceSlug = membership?.workspaceSlug ?? null;
 
 	if (!user && !isPublicPath(event.url.pathname)) {
 		const target = buildSafeRedirectTarget(event.url.pathname, event.url.search);

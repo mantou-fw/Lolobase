@@ -2,7 +2,7 @@ import { and, desc, eq, sql } from 'drizzle-orm';
 import type { PageVersion, VersionAction } from '../../domain/page/page.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { isValidUuid } from '../db/record-id.js';
-import { pageVersions, type PageVersionRow } from '../db/schema.js';
+import { pageVersions, pages, type PageVersionRow } from '../db/schema.js';
 import {
 	findWorkspaceScope,
 	openWorkspaceScope
@@ -127,6 +127,14 @@ export async function insertPageVersion(input: InsertVersionInput): Promise<Page
 	const { db, workspaceId: wsUuid } = await openWorkspaceScope(input.workspaceId);
 	if (!isValidUuid(input.pageId)) {
 		throw new Error('Invalid page id for version record');
+	}
+	const [page] = await db
+		.select({ id: pages.id })
+		.from(pages)
+		.where(and(eq(pages.workspaceId, wsUuid), eq(pages.id, input.pageId)))
+		.limit(1);
+	if (!page) {
+		throw new Error('Page not found in workspace');
 	}
 	const [created] = await db
 		.insert(pageVersions)

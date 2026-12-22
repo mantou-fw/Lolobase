@@ -29,8 +29,10 @@ import {
 	findWorkspaceBySlug,
 	insertWorkspace,
 	listAllWorkspaces,
+	listWorkspacesByUser,
 	updateWorkspaceRecord
 } from '../repositories/workspace.repo.js';
+import { upsertWorkspaceMember } from '../repositories/membership.repo.js';
 import { resolveSafeAssetPath } from '../security/path-guard.js';
 import { createPage } from './page.service.js';
 
@@ -61,6 +63,22 @@ export async function listWorkspacesWithCounts(): Promise<WorkspaceWithCounts[]>
 	}));
 }
 
+export async function listWorkspacesWithCountsForUser(
+	userId: string
+): Promise<WorkspaceWithCounts[]> {
+	const [workspaces, pageCounts, assetCounts] = await Promise.all([
+		listWorkspacesByUser(userId),
+		countPagesByWorkspace(),
+		countAssetsByWorkspace()
+	]);
+
+	return workspaces.map((ws) => ({
+		...ws,
+		pageCount: pageCounts.get(ws.slug) ?? 0,
+		assetCount: assetCounts.get(ws.slug) ?? 0
+	}));
+}
+
 export async function getWorkspaceBySlug(slug: string): Promise<WorkspaceSummary | null> {
 	return findWorkspaceBySlug(slug);
 }
@@ -73,7 +91,10 @@ export async function getWorkspaceOrDefault(slug: string): Promise<WorkspaceSumm
 	return fallback;
 }
 
-export async function createWorkspace(input: CreateWorkspaceInput): Promise<WorkspaceSummary> {
+export async function createWorkspace(
+	input: CreateWorkspaceInput,
+	creatorId?: string
+): Promise<WorkspaceSummary> {
 	const existing = await findWorkspaceBySlug(input.slug);
 	if (existing) {
 		throw new Error(`Workspace "${input.slug}" already exists`);
@@ -90,6 +111,16 @@ export async function createWorkspace(input: CreateWorkspaceInput): Promise<Work
 		isDefault: false,
 		now
 	});
+
+	if (creatorId) {
+		// The creator becomes the workspace admin/owner so the new tenant is not orphaned.
+		await upsertWorkspaceMember({
+			workspaceId: created.id,
+			userId: creatorId,
+			roleSlug: 'admin',
+			now
+		});
+	}
 
 	if (input.seedStarterPage) {
 		await createPage(

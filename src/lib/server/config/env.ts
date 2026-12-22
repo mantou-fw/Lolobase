@@ -38,9 +38,17 @@ function getOrCreateFallbackSecret(): string {
 	return store[FALLBACK_SESSION_SECRET_KEY] as string;
 }
 
-function resolveDatabaseUrl(rawUrl: string | undefined): string {
-	const trimmed = rawUrl?.trim();
-	return trimmed && trimmed.length > 0 ? trimmed : DEFAULT_DATABASE_URL;
+export function resolveDatabaseUrl(
+	rawUrl: string | undefined,
+	fallbackUrl: string | undefined = DATABASE_URL,
+	nodeEnv: string | undefined = process.env.NODE_ENV
+): string {
+	const trimmed = rawUrl?.trim() || fallbackUrl?.trim();
+	if (trimmed && trimmed.length > 0) return trimmed;
+	if (nodeEnv === 'production') {
+		throw new Error('DATABASE_URL is required in production; refusing to use an insecure fallback');
+	}
+	return DEFAULT_DATABASE_URL;
 }
 
 function resolvePositiveInt(rawValue: string | undefined, fallback: number): number {

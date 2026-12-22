@@ -90,10 +90,9 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 			}
 		},
 		execute: async (ctx, args) => {
-			const pages = await listPageSummaries(ctx.workspaceId);
+			const pages = await listPageSummaries(ctx.workspaceId, ctx.role);
 			const prefix = typeof args.prefix === 'string' ? normalizePagePath(args.prefix) : '';
 			return pages
-				.filter((p) => canAccessPage(ctx.role, 'pages:read', p.path))
 				.filter((p) => (!prefix ? true : p.path === prefix || p.path.startsWith(`${prefix}/`)))
 				.map((p) => ({
 					path: p.path,
@@ -147,7 +146,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		},
 		execute: async (ctx, args) => {
 			const pagePath = assertReadablePath(ctx, String(args.path ?? ''));
-			const detail = await getPageDetailByPath(pagePath, ctx.workspaceId);
+			const detail = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role);
 			if (!detail) {
 				throw new McpToolError(`Page not found or not accessible: /${pagePath}`);
 			}
@@ -173,7 +172,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		requiredPermissions: ['pages:read'],
 		inputSchema: { type: 'object', properties: {} },
 		execute: async (ctx) => {
-			return listTagsWithCounts(ctx.workspaceId);
+			return listTagsWithCounts(ctx.workspaceId, ctx.role);
 		}
 	},
 	{
@@ -202,7 +201,9 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		},
 		execute: async (ctx, args) => {
 			const pagePath = assertReadablePath(ctx, String(args.path ?? ''));
-			return getPageCommentThreads(pagePath, ctx.workspaceId);
+			const page = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role);
+			if (!page) throw new McpToolError(`Page not found or not accessible: /${pagePath}`);
+			return getPageCommentThreads(pagePath, ctx.workspaceId, ctx.role);
 		}
 	},
 	{
@@ -266,7 +267,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		},
 		execute: async (ctx, args) => {
 			const pagePath = assertWritablePath(ctx, String(args.path ?? ''));
-			const existing = await getPageDetailByPath(pagePath, ctx.workspaceId);
+			const existing = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role);
 			if (!existing) {
 				throw new McpToolError(`Page not found: /${pagePath}`);
 			}
@@ -344,7 +345,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		},
 		execute: async (ctx, args) => {
 			const pagePath = assertReadablePath(ctx, String(args.path ?? ''));
-			const existing = await getPageDetailByPath(pagePath, ctx.workspaceId);
+			const existing = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role);
 			if (!existing) throw new McpToolError(`Page not found: /${pagePath}`);
 
 			const proposal = await submitEditProposal(
@@ -399,7 +400,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 	},
 	{
 		name: 'get_note',
-		description: 'Read a note by its record ID including full Markdown content and checklist items.',
+		description: 'Read a note by its UUID including full Markdown content and checklist items.',
 		readOnly: true,
 		requiredScopes: ['mcp:read', 'notes:read'],
 		requiredPermissions: ['pages:read'],
@@ -407,7 +408,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 			type: 'object',
 			required: ['id'],
 			properties: {
-				id: { type: 'string', description: 'Note record ID (e.g. "note:...")' }
+				id: { type: 'string', description: 'Note UUID' }
 			}
 		},
 		execute: async (ctx, args) => {
@@ -556,7 +557,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 			type: 'object',
 			required: ['boardId'],
 			properties: {
-				boardId: { type: 'string', description: 'Kanban board ID (e.g. "kanban_board:...")' }
+				boardId: { type: 'string', description: 'Kanban board UUID' }
 			}
 		},
 		execute: async (ctx, args) => {

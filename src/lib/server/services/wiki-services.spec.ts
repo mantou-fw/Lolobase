@@ -337,13 +337,14 @@ describe('PostgreSQL wiki services integration', () => {
 	});
 
 	it('renders Mermaid, KaTeX, PlantUML, Kroki, and Excalidraw blocks safely', async () => {
+		const embedId = '11111111-1111-4111-8111-111111111111';
 		const md = [
 			'Inline math $E = mc^2$ and block:',
 			'$$\\sqrt{\\pi} = \\frac{1}{2}$$',
 			'```mermaid\nflowchart LR\n  A --> B\n```',
 			'```plantuml\n@startuml\nAlice -> Bob: Hi\n@enduml\n```',
 			'```graphviz\ndigraph G { A -> B }\n```',
-			'```excalidraw\ndrawing:sample123\n```'
+			`\`\`\`excalidraw\ndrawing:${embedId}\n\`\`\``
 		].join('\n\n');
 
 		const rendered = renderMarkdownDocument(md);
@@ -353,7 +354,12 @@ describe('PostgreSQL wiki services integration', () => {
 		expect(rendered.html).toContain('/_api/diagrams/kroki/plantuml/');
 		expect(rendered.html).toContain('/_api/diagrams/kroki/graphviz/');
 		expect(rendered.html).not.toMatch(/\/_api\/diagrams\/kroki\/graphviz\/[^"]*=/);
-		expect(rendered.html).toContain('data-drawing-id="drawing:sample123"');
+		// Legacy drawing: prefix is stripped; only a valid UUID is emitted.
+		expect(rendered.html).toContain(`data-drawing-id="${embedId}"`);
+		expect(rendered.html).not.toContain('drawing:sample123');
+
+		const legacyInvalid = renderMarkdownDocument('```excalidraw\ndrawing:sample123\n```');
+		expect(legacyInvalid.html).not.toContain('data-drawing-id="drawing:sample123"');
 
 		const drawing = await createDrawing(
 			{
@@ -425,7 +431,7 @@ describe('PostgreSQL wiki services integration', () => {
 		expect(threads[0].root.quoteText).toBe('PostgreSQL + pgvector');
 		expect(threads[0].replies.length).toBe(1);
 
-		await toggleCommentResolved(annotation.id, true);
+		await toggleCommentResolved(annotation.id, true, admin);
 		const resolvedThreads = await getPageCommentThreads('home');
 		expect(resolvedThreads[0].root.isResolved).toBe(true);
 		await removeComment(annotation.id, admin);
@@ -887,11 +893,12 @@ describe('PostgreSQL wiki services integration', () => {
 		expect(boardDetail?.tasks.every((t) => t.columnId === 'todo')).toBe(true);
 
 		// Verify Markdown ```kanban and ```note embed blocks survive HTML sanitization
+		const noteEmbedId = '33333333-3333-4333-8333-333333333333';
 		const renderedEmbed = renderMarkdownDocument(
-			`\`\`\`kanban\n${board.id}\n\`\`\`\n\n\`\`\`note\nnote:demo123\n\`\`\``
+			`\`\`\`kanban\n${board.id}\n\`\`\`\n\n\`\`\`note\n${noteEmbedId}\n\`\`\``
 		);
 		expect(renderedEmbed.html).toContain(`data-kanban-board-id="${board.id}"`);
-		expect(renderedEmbed.html).toContain('data-note-id="note:demo123"');
+		expect(renderedEmbed.html).toContain(`data-note-id="${noteEmbedId}"`);
 
 		// Verify unified search finds tasks and notes alongside pages
 		const quickNote = await createNote(

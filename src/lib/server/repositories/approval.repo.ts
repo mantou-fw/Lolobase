@@ -4,7 +4,12 @@ import type { PublishState } from '../../domain/page/page.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { isValidUuid } from '../db/record-id.js';
 import { approvals, pages, type ApprovalRow as ApprovalTableRow } from '../db/schema.js';
-import { findWorkspaceScope, openWorkspaceScope } from './workspace-scope.js';
+import type { DbTransaction } from '../db/client.js';
+import {
+	findWorkspaceScope,
+	openWorkspaceScope,
+	resolveWorkspaceIdBySlug
+} from './workspace-scope.js';
 
 export interface ProposalRow extends Omit<EditProposal, 'currentContent' | 'currentTitle'> {}
 
@@ -146,6 +151,65 @@ export async function insertEditProposal(input: {
 	return mapRowToProposal(created, input.workspaceId);
 }
 
+async function updateProposalReviewStatusWithTx(
+	executor: DbTransaction,
+	input: {
+		proposalId: string;
+		status: 'approved' | 'rejected';
+		reviewerId: string;
+		reviewerName: string;
+		reviewNote: string;
+		reviewedAt: string;
+	},
+	workspaceId: string
+): Promise<ProposalRow> {
+	if (!isValidUuid(input.proposalId)) throw new Error('Edit proposal not found');
+	const wsUuid = await resolveWorkspaceIdBySlug(executor, workspaceId);
+	if (!wsUuid) throw new Error('Edit proposal not found');
+	const [updated] = await executor
+		.update(approvals)
+		.set({
+			status: input.status,
+			reviewerId: toNullableUuid(input.reviewerId),
+			reviewerName: input.reviewerName,
+			reviewNote: input.reviewNote,
+			reviewedAt: new Date(input.reviewedAt)
+		})
+		.where(
+			and(
+				eq(approvals.workspaceId, wsUuid),
+				eq(approvals.id, input.proposalId),
+				eq(approvals.status, 'pending')
+			)
+		)
+		.returning();
+	if (!updated) {
+		const [existing] = await executor
+			.select({ status: approvals.status })
+			.from(approvals)
+			.where(and(eq(approvals.workspaceId, wsUuid), eq(approvals.id, input.proposalId)))
+			.limit(1);
+		if (!existing) throw new Error('Edit proposal not found');
+		throw new Error(`Edit proposal has already been ${existing.status}`);
+	}
+	return mapRowToProposal(updated, workspaceId);
+}
+
+export async function updateProposalReviewStatusTx(
+	tx: DbTransaction,
+	input: {
+		proposalId: string;
+		status: 'approved' | 'rejected';
+		reviewerId: string;
+		reviewerName: string;
+		reviewNote: string;
+		reviewedAt: string;
+	},
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<ProposalRow> {
+	return updateProposalReviewStatusWithTx(tx, input, workspaceId);
+}
+
 export async function updateProposalReviewStatus(
 	input: {
 		proposalId: string;
@@ -169,9 +233,23 @@ export async function updateProposalReviewStatus(
 			reviewNote: input.reviewNote,
 			reviewedAt: new Date(input.reviewedAt)
 		})
-		.where(and(eq(approvals.workspaceId, wsUuid), eq(approvals.id, input.proposalId)))
+		.where(
+			and(
+				eq(approvals.workspaceId, wsUuid),
+				eq(approvals.id, input.proposalId),
+				eq(approvals.status, 'pending')
+			)
+		)
 		.returning();
-	if (!updated) throw new Error('Edit proposal not found');
+	if (!updated) {
+		const [existing] = await db
+			.select({ status: approvals.status })
+			.from(approvals)
+			.where(and(eq(approvals.workspaceId, wsUuid), eq(approvals.id, input.proposalId)))
+			.limit(1);
+		if (!existing) throw new Error('Edit proposal not found');
+		throw new Error(`Edit proposal has already been ${existing.status}`);
+	}
 	return mapRowToProposal(updated, workspaceId);
 }
 

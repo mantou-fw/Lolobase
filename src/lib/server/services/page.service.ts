@@ -3,7 +3,7 @@ import { extractInternalLinks } from '../../domain/page/page-links.js';
 import { buildPageTree } from '../../domain/page/page-tree.js';
 import type { CreatePageInput, UpdatePageInput } from '../../domain/page/page.schema.js';
 import type { PageDetail, PageSummary, TreeNode } from '../../domain/page/page.types.js';
-import { canAccessPage } from '../../domain/rbac/rbac.policy.js';
+import { canViewPage } from '../../domain/page/page-access.js';
 import type { RbacRole } from '../../domain/rbac/rbac.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { deleteCommentsByPageId } from '../repositories/comment.repo.js';
@@ -13,6 +13,7 @@ import {
 	deletePageById,
 	findAllPages,
 	findPageByPath,
+	findPagesByPaths,
 	insertPage,
 	setPageLockedFlag,
 	setPagePinnedFlag,
@@ -24,14 +25,27 @@ import { readWorkspaceSettings } from '../repositories/settings.repo.js';
 import { listVersionsByPageId } from '../repositories/version.repo.js';
 import { renderMarkdownDocument } from './markdown.service.js';
 
-async function hydratePageDetail(row: PageRow): Promise<PageDetail> {
+async function hydratePageDetail(row: PageRow, role?: RbacRole | null): Promise<PageDetail> {
 	const rendered = renderMarkdownDocument(row.content);
 	const reading = estimateReadingTime(row.content);
-	const [versions, outboundLinks, backlinks] = await Promise.all([
+	const [versions, rawOutboundLinks, rawBacklinks] = await Promise.all([
 		listVersionsByPageId(row.id, row.workspaceId),
 		findOutboundLinks(row.id, row.workspaceId),
 		findBacklinks(row.id, row.workspaceId)
 	]);
+
+	let outboundLinks = rawOutboundLinks;
+	let backlinks = rawBacklinks;
+	if (role) {
+		const allRefs = [...rawOutboundLinks, ...rawBacklinks];
+		const refPaths = [...new Set(allRefs.map((ref) => ref.path))];
+		const refRows = await findPagesByPaths(refPaths, row.workspaceId);
+		const accessiblePaths = new Set(
+			refRows.filter((refRow) => canViewPage(role, refRow)).map((refRow) => refRow.path)
+		);
+		outboundLinks = rawOutboundLinks.filter((ref) => accessiblePaths.has(ref.path));
+		backlinks = rawBacklinks.filter((ref) => accessiblePaths.has(ref.path));
+	}
 
 	return {
 		...toPageSummary(row),
@@ -48,26 +62,30 @@ async function hydratePageDetail(row: PageRow): Promise<PageDetail> {
 
 export async function getPageDetailByPath(
 	pagePath: string,
-	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole | null
 ): Promise<PageDetail | null> {
 	const row = await findPageByPath(pagePath, workspaceId);
 	if (!row) return null;
-	return hydratePageDetail(row);
+	if (!canViewPage(role, row)) return null;
+	return hydratePageDetail(row, role);
 }
 
 export async function getHomePageDetail(
-	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole | null
 ): Promise<{ workspaceSlug: string; homePath: string; page: PageDetail | null }> {
 	const settings = await readWorkspaceSettings(workspaceId);
-	const page = await getPageDetailByPath(settings.homePath, workspaceId);
+	const page = await getPageDetailByPath(settings.homePath, workspaceId, role);
 	return { workspaceSlug: workspaceId, homePath: settings.homePath, page };
 }
 
 export async function listPageSummaries(
-	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole | null
 ): Promise<PageSummary[]> {
 	const rows = await findAllPages(workspaceId);
-	return rows.map(toPageSummary);
+	return rows.filter((row) => canViewPage(role, row)).map(toPageSummary);
 }
 
 export async function getSidebarTree(
@@ -82,9 +100,7 @@ export async function getSidebarTree(
 	let visible = settings.showDraftsInSidebar
 		? rows
 		: rows.filter((row) => row.publishState === 'published');
-	if (role) {
-		visible = visible.filter((row) => canAccessPage(role, 'pages:read', row.path));
-	}
+	visible = visible.filter((row) => canViewPage(role, row));
 	return buildPageTree(visible.map(toPageSummary), folders);
 }
 

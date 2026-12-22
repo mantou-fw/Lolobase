@@ -53,7 +53,7 @@ function parsePageRules(raw: unknown): PageAccessRule[] {
 	return rules;
 }
 
-function mapRowToRole(row: RoleRow): RbacRole {
+export function mapRoleRowToRbacRole(row: RoleRow): RbacRole {
 	return {
 		id: row.id,
 		slug: row.slug,
@@ -101,7 +101,7 @@ export async function listAllRoles(
 		.from(roles)
 		.where(roleScope(workspaceId))
 		.orderBy(desc(roles.isSystem), asc(roles.createdAt));
-	return rows.map(mapRowToRole);
+	return rows.map(mapRoleRowToRbacRole);
 }
 
 export async function findRoleBySlug(
@@ -115,7 +115,7 @@ export async function findRoleBySlug(
 		.from(roles)
 		.where(and(eq(roles.slug, slug), roleScope(workspaceId)))
 		.limit(1);
-	return row ? mapRowToRole(row) : null;
+	return row ? mapRoleRowToRbacRole(row) : null;
 }
 
 export async function insertRole(input: InsertRoleInput): Promise<RbacRole> {
@@ -146,7 +146,7 @@ export async function insertRole(input: InsertRoleInput): Promise<RbacRole> {
 		.returning();
 
 	if (!created) throw new Error('Failed to create role');
-	return mapRowToRole(created);
+	return mapRoleRowToRbacRole(created);
 }
 
 export async function updateRoleRecord(input: UpdateRoleRecordInput): Promise<RbacRole> {
@@ -170,7 +170,7 @@ export async function updateRoleRecord(input: UpdateRoleRecordInput): Promise<Rb
 		.returning();
 
 	if (!updated) throw new Error('Role not found');
-	return mapRowToRole(updated);
+	return mapRoleRowToRbacRole(updated);
 }
 
 export async function deleteRoleById(

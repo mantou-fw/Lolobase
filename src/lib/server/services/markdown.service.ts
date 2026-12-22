@@ -55,6 +55,19 @@ function preprocessInlineMath(markdown: string): string {
 		.join('');
 }
 
+function parseEmbedUuid(raw: string, legacyPrefixes: string[]): string | null {
+	const trimmed = raw.trim();
+	let candidate = trimmed;
+	for (const prefix of legacyPrefixes) {
+		if (candidate.startsWith(prefix)) {
+			candidate = candidate.slice(prefix.length).trim();
+			break;
+		}
+	}
+	const normalized = candidate.toLowerCase();
+	return isValidUuid(normalized) ? normalized : null;
+}
+
 function renderSpecialCodeBlock(langRaw: string | undefined, text: string): string | null {
 	const lang = (langRaw ?? '').trim().toLowerCase();
 	if (!lang) return null;
@@ -70,23 +83,16 @@ function renderSpecialCodeBlock(langRaw: string | undefined, text: string): stri
 
 	if (lang === 'excalidraw') {
 		const trimmed = text.trim();
-		if (trimmed.startsWith('drawing:')) {
-			return `<div class="wiki-diagram wiki-excalidraw" data-diagram-type="excalidraw" data-drawing-id="${escapeHtml(trimmed)}"></div>\n`;
+		const drawingId = parseEmbedUuid(trimmed, ['drawing:']);
+		if (drawingId) {
+			return `<div class="wiki-diagram wiki-excalidraw" data-diagram-type="excalidraw" data-drawing-id="${escapeHtml(drawingId)}"></div>\n`;
 		}
 		const encoded = Buffer.from(trimmed, 'utf8').toString('base64');
 		return `<div class="wiki-diagram wiki-excalidraw" data-diagram-type="excalidraw" data-excalidraw-source="${encoded}"></div>\n`;
 	}
 
 	if (lang === 'kanban') {
-		const trimmed = text.trim();
-		const candidate = trimmed.startsWith('kanban_board:')
-			? trimmed.slice('kanban_board:'.length)
-			: trimmed;
-		const boardId = isValidUuid(candidate)
-			? candidate
-			: trimmed.startsWith('kanban_board:')
-				? trimmed
-				: '';
+		const boardId = parseEmbedUuid(text, ['kanban_board:']);
 		if (boardId) {
 			return `<div class="wiki-embed wiki-kanban" data-embed-type="kanban" data-kanban-board-id="${escapeHtml(boardId)}"></div>\n`;
 		}
@@ -94,13 +100,7 @@ function renderSpecialCodeBlock(langRaw: string | undefined, text: string): stri
 	}
 
 	if (lang === 'note') {
-		const trimmed = text.trim();
-		const candidate = trimmed.startsWith('note:') ? trimmed.slice('note:'.length) : trimmed;
-		const noteId = isValidUuid(candidate)
-			? candidate
-			: trimmed.startsWith('note:')
-				? trimmed
-				: '';
+		const noteId = parseEmbedUuid(text, ['note:']);
 		if (noteId) {
 			return `<div class="wiki-embed wiki-note" data-embed-type="note" data-note-id="${escapeHtml(noteId)}"></div>\n`;
 		}

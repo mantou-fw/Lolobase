@@ -308,4 +308,64 @@ describe.skipIf(!hasTestDatabaseUrl())('page.repo (PostgreSQL)', () => {
 			expect.objectContaining({ sourcePath: 'referrer', targetPath: 'moved/source' })
 		);
 	});
+
+	it('M-02: reconnect inbound links that already pointed at the new slug when a page is renamed', async () => {
+		const now = new Date().toISOString();
+		const target = await insertPage({
+			workspaceId: ws,
+			path: 'rename-old',
+			title: 'Rename Target',
+			description: '',
+			icon: '',
+			content: 'target',
+			tags: [],
+			publishState: 'published',
+			outboundTargets: [],
+			now
+		});
+		const referrer = await insertPage({
+			workspaceId: ws,
+			path: 'rename-referrer',
+			title: 'Rename Referrer',
+			description: '',
+			icon: '',
+			content: 'Links to [[rename-new]]',
+			tags: [],
+			publishState: 'published',
+			outboundTargets: ['rename-new'],
+			now
+		});
+		const before = await getPool().query<{ target_page_id: string | null; target_slug: string }>(
+			`SELECT target_page_id, target_slug FROM page_links
+			 WHERE source_page_id = $1 AND target_slug = 'rename-new'`,
+			[referrer.id]
+		);
+		expect(before.rows[0]).toEqual({ target_page_id: null, target_slug: 'rename-new' });
+
+		await updatePageRecord({
+			workspaceId: ws,
+			id: target.id,
+			path: 'rename-new',
+			title: 'Rename Target',
+			description: '',
+			icon: '',
+			content: 'target',
+			tags: [],
+			publishState: 'published',
+			outboundTargets: [],
+			now: new Date().toISOString(),
+			action: 'moved',
+			reason: 'Rename to reconnect link'
+		});
+
+		const after = await getPool().query<{ target_page_id: string | null; target_slug: string }>(
+			`SELECT target_page_id, target_slug FROM page_links
+			 WHERE source_page_id = $1 AND target_slug = 'rename-new'`,
+			[referrer.id]
+		);
+		expect(after.rows[0]).toEqual({ target_page_id: target.id, target_slug: 'rename-new' });
+		expect((await findBacklinks(target.id, ws)).map((link) => link.path)).toEqual([
+			'rename-referrer'
+		]);
+	});
 });

@@ -11,7 +11,9 @@ import {
 import { workspaceSlugSchema } from '#lib/domain/workspace/workspace.schema.js';
 import {
 	assertPagePermission,
-	assertPermission
+	assertPermission,
+	assertWorkspacePagePermission,
+	assertWorkspacePermission
 } from '#lib/server/security/auth-guard.js';
 import { resolveActiveWorkspaceSlug } from '#lib/server/security/workspace-context.js';
 import { renderMarkdownDocument } from '#lib/server/services/markdown.service.js';
@@ -29,20 +31,20 @@ import {
 } from '#lib/server/services/page.service.js';
 
 export const fetchHomePage = query(async () => {
-	await assertPermission('pages:read');
+	const actor = await assertPermission('pages:read');
 	const workspace = await resolveActiveWorkspaceSlug();
-	return getHomePageDetail(workspace);
+	return getHomePageDetail(workspace, actor.rbacRole);
 });
 
 export const fetchPageByPath = query(pagePathSchema, async (path) => {
-	await assertPagePermission('pages:read', path);
+	const actor = await assertPagePermission('pages:read', path);
 	const workspace = await resolveActiveWorkspaceSlug();
-	return getPageDetailByPath(path, workspace);
+	return getPageDetailByPath(path, workspace, actor.rbacRole);
 });
 
 export const fetchWorkspaceHomePage = query(workspaceSlugSchema, async (workspaceSlug) => {
-	await assertPermission('pages:read');
-	return getHomePageDetail(workspaceSlug);
+	const access = await assertWorkspacePermission(workspaceSlug, 'pages:read');
+	return getHomePageDetail(workspaceSlug, access.membership.role);
 });
 
 export const fetchWorkspacePageByPath = query(
@@ -51,8 +53,8 @@ export const fetchWorkspacePageByPath = query(
 		path: pagePathSchema
 	}),
 	async ({ workspaceSlug, path }) => {
-		await assertPagePermission('pages:read', path);
-		return getPageDetailByPath(path, workspaceSlug);
+		const access = await assertWorkspacePagePermission(workspaceSlug, 'pages:read', path);
+		return getPageDetailByPath(path, workspaceSlug, access.membership.role);
 	}
 );
 
@@ -63,9 +65,9 @@ export const fetchSidebarTree = query(async () => {
 });
 
 export const fetchAllPageSummaries = query(async () => {
-	await assertPermission('pages:read');
+	const actor = await assertPermission('pages:read');
 	const workspace = await resolveActiveWorkspaceSlug();
-	return listPageSummaries(workspace);
+	return listPageSummaries(workspace, actor.rbacRole);
 });
 
 async function refreshPageState(...paths: string[]): Promise<void> {

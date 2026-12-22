@@ -4,8 +4,13 @@ import type { AuthSessionState, PublicUser } from '../../domain/auth/auth.types.
 import { canAccessPage, hasPermission } from '../../domain/rbac/rbac.policy.js';
 import type { PageRulePermission, Permission, RbacRole } from '../../domain/rbac/rbac.types.js';
 import type { AuthStatus } from '../../domain/settings/settings.types.js';
+import {
+	findUserWorkspaceMembership,
+	resolveActiveWorkspaceMembership,
+	type UserWorkspaceMembership
+} from '../repositories/membership.repo.js';
+import { findPublicUserById } from '../repositories/user.repo.js';
 import { hasRegisteredUsers, verifyNativeAccessToken } from '../services/auth.service.js';
-import { resolveRoleBySlug } from '../services/rbac.service.js';
 import {
 	createSessionToken,
 	isPassphraseProtectionEnabled,
@@ -13,6 +18,7 @@ import {
 	verifyAdminPassphrase,
 	verifySessionToken
 } from './session.js';
+import { WORKSPACE_COOKIE_NAME } from './workspace-context.js';
 
 /**
  * Native session token cookie. Browser sessions are opaque PostgreSQL-backed
@@ -31,6 +37,31 @@ export interface RequestActor {
 	name: string;
 	role: string;
 	rbacRole: RbacRole;
+	workspaceSlug?: string;
+}
+
+export interface WorkspaceAccess {
+	actor: RequestActor;
+	workspaceSlug: string;
+	membership: UserWorkspaceMembership;
+}
+
+function actorFromMembership(
+	user: PublicUser,
+	membership: UserWorkspaceMembership
+): WorkspaceAccess {
+	return {
+		workspaceSlug: membership.workspaceSlug,
+		membership,
+		actor: {
+			id: user.id,
+			name: user.name,
+			// Membership role is authoritative; never fall back to global users.role.
+			role: membership.role.slug,
+			rbacRole: membership.role,
+			workspaceSlug: membership.workspaceSlug
+		}
+	};
 }
 
 export function setNativeAuthCookie(accessToken: string): void {
@@ -61,7 +92,40 @@ export async function getAuthenticatedRole(): Promise<RbacRole | null> {
 	if (event.locals.role) return event.locals.role;
 	const user = await getAuthenticatedUser();
 	if (!user) return null;
-	return resolveRoleBySlug(user.role);
+	const rawCookie = event.cookies.get(WORKSPACE_COOKIE_NAME);
+	const membership = await resolveActiveWorkspaceMembership(user.id, rawCookie);
+	return membership?.role ?? null;
+}
+
+export async function getActiveWorkspaceAccess(): Promise<WorkspaceAccess | null> {
+	const event = getRequestEvent();
+	const user = await getAuthenticatedUser();
+	if (!user) return null;
+	const rawCookie = event.cookies.get(WORKSPACE_COOKIE_NAME);
+	const membership = await resolveActiveWorkspaceMembership(user.id, rawCookie);
+	if (!membership) return null;
+	event.locals.workspaceSlug = membership.workspaceSlug;
+	event.locals.role = membership.role;
+	return actorFromMembership(user, membership);
+}
+
+/**
+ * Resolves a signed-in user's membership in an explicitly requested workspace.
+ * Used by remotes that accept a client-provided workspace slug.
+ */
+export async function resolveWorkspaceAccess(
+	userId: string,
+	workspaceSlug: string
+): Promise<WorkspaceAccess | null> {
+	const user = await getPublicUserById(userId);
+	if (!user) return null;
+	const membership = await findUserWorkspaceMembership(userId, workspaceSlug);
+	if (!membership) return null;
+	return actorFromMembership(user, membership);
+}
+
+async function getPublicUserById(userId: string): Promise<PublicUser | null> {
+	return findPublicUserById(userId);
 }
 
 export function readAuthStatus(): AuthStatus {
@@ -103,16 +167,15 @@ export async function readAuthSessionState(): Promise<AuthSessionState> {
 }
 
 export async function assertAuthenticated(): Promise<RequestActor> {
-	const [user, rbacRole] = await Promise.all([getAuthenticatedUser(), getAuthenticatedRole()]);
-	if (!user || !rbacRole) {
+	const user = await getAuthenticatedUser();
+	if (!user) {
 		error(401, 'Sign in or sign up to access this wiki');
 	}
-	return {
-		id: user.id,
-		name: user.name,
-		role: user.role,
-		rbacRole
-	};
+	const access = await getActiveWorkspaceAccess();
+	if (!access) {
+		error(403, 'You do not have access to any workspace');
+	}
+	return access.actor;
 }
 
 function assertPassphraseUnlocked(): void {
@@ -145,6 +208,47 @@ export async function assertPagePermission(
 		error(403, `Access denied (${permission}) for path "/${pagePath}"`);
 	}
 	return actor;
+}
+
+export async function assertWorkspaceAccess(workspaceSlug: string): Promise<WorkspaceAccess> {
+	const user = await getAuthenticatedUser();
+	if (!user) {
+		error(401, 'Sign in or sign up to access this wiki');
+	}
+	const access = await resolveWorkspaceAccess(user.id, workspaceSlug);
+	if (!access) {
+		error(403, `Access denied for workspace "${workspaceSlug}"`);
+	}
+	return access;
+}
+
+export async function assertWorkspacePermission(
+	workspaceSlug: string,
+	permission: Permission
+): Promise<WorkspaceAccess> {
+	const access = await assertWorkspaceAccess(workspaceSlug);
+	if (permission !== 'pages:read' && permission !== 'comments:read') {
+		assertPassphraseUnlocked();
+	}
+	if (!hasPermission(access.membership.role, permission)) {
+		error(403, `Missing required permission: ${permission}`);
+	}
+	return access;
+}
+
+export async function assertWorkspacePagePermission(
+	workspaceSlug: string,
+	permission: PageRulePermission,
+	pagePath: string
+): Promise<WorkspaceAccess> {
+	const access = await assertWorkspaceAccess(workspaceSlug);
+	if (permission !== 'pages:read') {
+		assertPassphraseUnlocked();
+	}
+	if (!canAccessPage(access.membership.role, permission, pagePath)) {
+		error(403, `Access denied (${permission}) for path "/${pagePath}"`);
+	}
+	return access;
 }
 
 export async function assertWriteAuthorized(): Promise<RequestActor> {

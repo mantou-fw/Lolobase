@@ -1,5 +1,5 @@
 import type { BrokenLinkItem, GraphNode, KnowledgeGraph } from '../../domain/graph/graph.types.js';
-import { canAccessPage } from '../../domain/rbac/rbac.policy.js';
+import { canViewPage } from '../../domain/page/page-access.js';
 import type { RbacRole } from '../../domain/rbac/rbac.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { findBrokenLinksByWorkspace, listAllGraphEdges } from '../repositories/link.repo.js';
@@ -14,9 +14,7 @@ export async function buildKnowledgeGraph(
 		listAllGraphEdges(workspaceId),
 		findBrokenLinksByWorkspace(workspaceId)
 	]);
-	const pages = role
-		? allPages.filter((page) => canAccessPage(role, 'pages:read', page.path))
-		: allPages;
+	const pages = allPages.filter((page) => canViewPage(role, page));
 	const existingPaths = new Set(pages.map((page) => page.path));
 	const edges = allEdges.filter(
 		(edge) => existingPaths.has(edge.sourcePath) && existingPaths.has(edge.targetPath)
