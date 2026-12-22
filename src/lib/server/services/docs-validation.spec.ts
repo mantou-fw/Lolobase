@@ -1,0 +1,211 @@
+import { spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import {
+	formatDocsValidationReport,
+	mapDocsFilePathToPagePath,
+	parseDocFile,
+	validateDocsSet
+} from './docs-validation.service.js';
+
+const VALID_OPENAPI = `openapi: 3.0.3
+info:
+  title: Sample API
+  version: 1.0.0
+paths:
+  /pets:
+    get:
+      summary: List pets
+      responses:
+        '200':
+          description: OK
+`;
+
+const VALID_MANIFEST = JSON.stringify({
+	name: 'Docs Site',
+	navigation: { groups: [{ group: 'Guides', pages: ['guide', 'api/reference'] }] },
+	openapi: {
+		sources: {
+			sample: { content: VALID_OPENAPI }
+		}
+	}
+});
+
+function validDocsFiles(): Array<{ path: string; content: string }> {
+	return [
+		{ path: 'docs/docs.json', content: VALID_MANIFEST },
+		{
+			path: 'docs/guide.md',
+			content: [
+				'---',
+				'title: Guide',
+				'description: Start here',
+				'tags:',
+				'  - guide',
+				'visibility: public',
+				'---',
+				'# Guide',
+				'',
+				'See [API](api/reference.md), [[guides/start]], [existing](/w/default/existing/page) and [external](https://example.com/docs).'
+			].join('\n')
+		},
+		{
+			path: 'docs/api/reference.md',
+			content: '---\ntitle: API Reference\ndescription: API docs\n---\n# API Reference\n\nBack to [Guide](../guide.md).'
+		},
+		{
+			path: 'docs/guides/start.mdx',
+			content: '---\ntitle: Start\ndescription: Getting started\n---\n# Start\n\n<Callout type="info">Safe MDX</Callout>'
+		},
+		{ path: 'docs/openapi.yaml', content: VALID_OPENAPI }
+	];
+}
+
+describe('docs validation service and CLI', () => {
+	it('validates a clean docs set including manifest, OpenAPI, links and frontmatter', () => {
+		const result = validateDocsSet(validDocsFiles(), {
+			docsRoot: 'docs',
+			existingPagePaths: ['existing/page']
+		});
+		expect(result.ok).toBe(true);
+		expect(result.errorCount).toBe(0);
+		expect(result.issues).toEqual([]);
+		expect(result.manifestPath).toBe('docs/docs.json');
+		expect(result.openApiFiles).toEqual(['docs/openapi.yaml']);
+		expect(mapDocsFilePathToPagePath('docs/guides/start.mdx', 'docs')).toBe('guides/start');
+		const parsed = parseDocFile(
+			'docs/guide.md',
+			'---\ntitle: "Hello"\ndescription: Desc\n---\nBody'
+		);
+		expect(parsed.metadata).toMatchObject({
+			title: 'Hello',
+			description: 'Desc'
+		});
+	});
+
+	it('reports dead internal links and malformed external URLs deterministically', () => {
+		const files = [
+			{
+				path: 'docs/guide.md',
+				content: [
+					'# Guide',
+					'',
+					'[missing](missing.md)',
+					'[[missing/page]]',
+					'[bad external](https://)',
+					'[unsupported](ftp://example.com/file)',
+					'[ok](https://example.com/ok)',
+					'`[not a link](ignored.md)`'
+				].join('\n')
+			}
+		];
+		const first = validateDocsSet(files, { docsRoot: 'docs' });
+		const second = validateDocsSet(files, { docsRoot: 'docs' });
+		expect(first.ok).toBe(false);
+		expect(first.issues.some((item) => item.code === 'dead_link' && item.message.includes('missing.md'))).toBe(true);
+		expect(first.issues.some((item) => item.code === 'dead_link' && item.message.includes('missing/page'))).toBe(true);
+		expect(first.issues.filter((item) => item.code === 'invalid_link')).toHaveLength(2);
+		expect(first.issues.some((item) => item.message.includes('ignored.md'))).toBe(false);
+		expect(first.issues.some((item) => item.path === 'docs/guide.md' && item.line === 3)).toBe(true);
+		expect(formatDocsValidationReport(first, 'json')).toBe(
+			formatDocsValidationReport(second, 'json')
+		);
+		expect(formatDocsValidationReport(first, 'text')).toContain(
+			'docs validation: FAIL'
+		);
+	});
+
+	it('rejects invalid frontmatter, duplicates, unsafe paths, invalid manifest and OpenAPI', () => {
+		const files = [
+			{ path: '../escape.md', content: '# Escape' },
+			{
+				path: 'docs/docs.json',
+				content: JSON.stringify({ branding: { colors: { primary: 'bad' } } })
+			},
+			{ path: 'docs/bad-yaml.md', content: '---\ntitle: [broken\n---\n# Bad' },
+			{ path: 'docs/missing-title.md', content: 'No heading or title here.' },
+			{
+				path: 'docs/bad-frontmatter.md',
+				content: '---\ntitle: ""\ndescription: 123\ntags: {}\n---\n# Bad'
+			},
+			{ path: 'docs/guide.md', content: '---\ntitle: Guide\n---\n# Guide' },
+			{ path: 'docs/Guide.mdx', content: '---\ntitle: Guide 2\n---\n# Guide 2' },
+			{ path: 'docs/openapi.json', content: '{"openapi":"2.0","info":{},"paths":{}}' },
+			{
+				path: 'docs/manifest-openapi.md',
+				content: '---\ntitle: Manifest OpenAPI\n---\n# Manifest OpenAPI'
+			}
+		];
+		const result = validateDocsSet(files, { docsRoot: 'docs' });
+		expect(result.ok).toBe(false);
+		const codes = new Set(result.issues.map((item) => item.code));
+		expect(codes.has('invalid_path')).toBe(true);
+		expect(codes.has('invalid_manifest')).toBe(true);
+		expect(codes.has('invalid_openapi')).toBe(true);
+		expect(codes.has('invalid_frontmatter')).toBe(true);
+		expect(codes.has('duplicate_page_path')).toBe(true);
+		expect(
+			result.issues.filter(
+				(item) => item.path === 'docs/bad-frontmatter.md' && item.code === 'invalid_frontmatter'
+			).length
+		).toBeGreaterThanOrEqual(2);
+	});
+
+	it('runs as a standalone CLI with zero/non-zero exit codes and JSON output', async () => {
+		const dir = await mkdtemp(path.join(os.tmpdir(), 'lolobase-check-docs-'));
+		try {
+			await writeFile(
+				path.join(dir, 'guide.md'),
+				'---\ntitle: CLI Guide\n---\n# CLI Guide\n\n[API](api/reference.md)\n'
+			);
+			await writeFile(path.join(dir, 'openapi.yaml'), VALID_OPENAPI);
+			const apiDir = path.join(dir, 'api');
+			await mkdir(apiDir, { recursive: true });
+			await writeFile(
+				path.join(apiDir, 'reference.md'),
+				'---\ntitle: API Reference\n---\n# API Reference'
+			);
+			const validRun = spawnSync(
+				process.execPath,
+				[
+					'--experimental-strip-types',
+					path.resolve('scripts/check-docs.ts'),
+					'--dir',
+					dir,
+					'--format',
+					'json'
+				],
+				{ encoding: 'utf8', timeout: 30_000 }
+			);
+			expect(validRun.status).toBe(0);
+			const validJson = JSON.parse(validRun.stdout) as { ok: boolean; errorCount: number };
+			expect(validJson.ok).toBe(true);
+			expect(validJson.errorCount).toBe(0);
+
+			await writeFile(path.join(dir, 'broken.md'), '# Broken\n\n[missing](nope.md)\n');
+			const invalidRun = spawnSync(
+				process.execPath,
+				[
+					'--experimental-strip-types',
+					path.resolve('scripts/check-docs.ts'),
+					'--dir',
+					dir,
+					'--format',
+					'json'
+				],
+				{ encoding: 'utf8', timeout: 30_000 }
+			);
+			expect(invalidRun.status).toBe(1);
+			const invalidJson = JSON.parse(invalidRun.stdout) as {
+				ok: boolean;
+				issues: Array<{ code: string }>;
+			};
+			expect(invalidJson.ok).toBe(false);
+			expect(invalidJson.issues.some((item) => item.code === 'dead_link')).toBe(true);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+});

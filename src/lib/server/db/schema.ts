@@ -436,6 +436,9 @@ export const approvals = pgTable(
 		reviewerId: uuid('reviewer_id').references(() => users.id, { onDelete: 'set null' }),
 		reviewerName: text('reviewer_name').notNull().default(''),
 		reviewNote: text('review_note').notNull().default(''),
+		source: text('source').notNull().default(''),
+		sourceKey: text('source_key'),
+		sourceMetadata: jsonb('source_metadata').$type<Record<string, unknown>>().notNull().default({}),
 		createdAt: timestampWithTimezone('created_at').notNull().defaultNow(),
 		reviewedAt: timestampWithTimezone('reviewed_at')
 	},
@@ -443,7 +446,10 @@ export const approvals = pgTable(
 		index('approvals_workspace_idx').on(t.workspaceId),
 		index('approvals_workspace_status_idx').on(t.workspaceId, t.status),
 		index('approvals_page_idx').on(t.pageId),
-		index('approvals_author_idx').on(t.authorId)
+		index('approvals_author_idx').on(t.authorId),
+		uniqueIndex('approvals_workspace_source_key_unique')
+			.on(t.workspaceId, t.sourceKey)
+			.where(sql`source_key IS NOT NULL`)
 	]
 );
 

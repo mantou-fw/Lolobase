@@ -16,7 +16,12 @@ import {
 	updateProposalReviewStatusTx,
 	type ProposalRow
 } from '../repositories/approval.repo.js';
-import { findPageById, findPageByPath, updatePageRecordTx } from '../repositories/page.repo.js';
+import {
+	findPageById,
+	findPageByPath,
+	insertPageRecordTx,
+	updatePageRecordTx
+} from '../repositories/page.repo.js';
 import { getNextVersionNumber } from '../repositories/version.repo.js';
 import { resolveWorkspaceIdBySlug } from '../repositories/workspace-scope.js';
 
@@ -115,21 +120,26 @@ export async function reviewEditProposal(
 			.where(pageConditions)
 			.limit(1)
 			.for('update');
-		if (!page) {
+		if (!page && (proposal.pageId || proposal.baseVersionNumber !== 0)) {
 			throw new Error(`Page not found at "${proposal.pagePath}"`);
 		}
-		const [latestVersion] = await txTyped
-			.select({
-				maxVersion: sql<number>`coalesce(max(${pageVersions.versionNumber}), 0)::int`
-			})
-			.from(pageVersions)
-			.where(
-				and(
-					eq(pageVersions.workspaceId, wsUuid),
-					eq(pageVersions.pageId, page.id)
+		const currentVersion = page
+			? Number(
+					(
+						await txTyped
+							.select({
+								maxVersion: sql<number>`coalesce(max(${pageVersions.versionNumber}), 0)::int`
+							})
+							.from(pageVersions)
+							.where(
+								and(
+									eq(pageVersions.workspaceId, wsUuid),
+									eq(pageVersions.pageId, page.id)
+								)
+							)
+					)[0]?.maxVersion ?? 0
 				)
-			);
-		const currentVersion = Number(latestVersion?.maxVersion ?? 0);
+			: 0;
 		if (currentVersion !== proposal.baseVersionNumber) {
 			throw new Error(
 				`Edit proposal is stale: it was based on version ${proposal.baseVersionNumber}, ` +
@@ -151,24 +161,46 @@ export async function reviewEditProposal(
 		);
 
 		if (input.decision === 'approve') {
-			if (page.isLocked) {
-				throw new Error('This page is locked for editing');
+			if (page) {
+				if (page.isLocked) {
+					throw new Error('This page is locked for editing');
+				}
+				await updatePageRecordTx(txTyped, {
+					workspaceId,
+					id: page.id,
+					path: page.slug,
+					title: proposal.proposedTitle,
+					description: proposal.proposedDescription,
+					icon: proposal.proposedIcon,
+					content: proposal.proposedContent,
+					tags: proposal.proposedTags,
+					publishState: proposal.proposedPublishState,
+					outboundTargets: extractInternalLinks(proposal.proposedContent),
+					now,
+					action: 'updated',
+					reason: `Approved edit by ${proposal.authorName}${proposal.reason ? `: ${proposal.reason}` : ''}`
+				});
+			} else {
+				await insertPageRecordTx(txTyped, {
+					workspaceId,
+					path: proposal.pagePath,
+					title: proposal.proposedTitle,
+					description: proposal.proposedDescription,
+					icon: proposal.proposedIcon,
+					content: proposal.proposedContent,
+					tags: proposal.proposedTags,
+					publishState: proposal.proposedPublishState,
+					outboundTargets: extractInternalLinks(proposal.proposedContent),
+					now,
+					reason: `Approved edit by ${proposal.authorName}${proposal.reason ? `: ${proposal.reason}` : ''}`,
+					visibility:
+						proposal.sourceMetadata?.visibility === 'public' ||
+						proposal.sourceMetadata?.visibility === 'private' ||
+						proposal.sourceMetadata?.visibility === 'workspace'
+							? proposal.sourceMetadata.visibility
+							: 'workspace'
+				});
 			}
-			await updatePageRecordTx(txTyped, {
-				workspaceId,
-				id: page.id,
-				path: page.slug,
-				title: proposal.proposedTitle,
-				description: proposal.proposedDescription,
-				icon: proposal.proposedIcon,
-				content: proposal.proposedContent,
-				tags: proposal.proposedTags,
-				publishState: proposal.proposedPublishState,
-				outboundTargets: extractInternalLinks(proposal.proposedContent),
-				now,
-				action: 'updated',
-				reason: `Approved edit by ${proposal.authorName}${proposal.reason ? `: ${proposal.reason}` : ''}`
-			});
 		}
 
 		return reviewed;

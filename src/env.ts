@@ -76,5 +76,30 @@ export const variables = defineEnvVars({
 		public: false,
 		schema: optionalString(''),
 		description: 'Comma-separated allowlist of base URLs permitted for optional OpenAPI Try-it-out server-side proxy'
+	},
+	GITHUB_WEBHOOK_SECRET: {
+		public: false,
+		schema: optionalString(''),
+		description: 'GitHub webhook HMAC-SHA256 secret (fail closed when empty)'
+	},
+	GITHUB_SYNC_TOKEN: {
+		public: false,
+		schema: optionalString(''),
+		description: 'Optional GitHub API token for private repository contents reads'
+	},
+	GITHUB_API_URL: {
+		public: false,
+		schema: optionalString('https://api.github.com'),
+		description: 'GitHub API base URL (override for tests or GitHub Enterprise)'
+	},
+	GITHUB_SYNC_REPOS_JSON: {
+		public: false,
+		schema: optionalString(''),
+		description: 'JSON mapping of GitHub full_name to workspace sync config'
+	},
+	GITHUB_SYNC_WORKSPACE_SLUG: {
+		public: false,
+		schema: optionalString('default'),
+		description: 'Default workspace slug for GitHub sync when a repository mapping omits workspaceSlug'
 	}
 });

@@ -8,7 +8,12 @@ import {
 	WIKI_KROKI_URL,
 	WIKI_SESSION_SECRET,
 	OPENAPI_ALLOWED_BASE_URLS,
-	PUBLIC_SITE_URL
+	PUBLIC_SITE_URL,
+	GITHUB_WEBHOOK_SECRET,
+	GITHUB_SYNC_TOKEN,
+	GITHUB_API_URL,
+	GITHUB_SYNC_REPOS_JSON,
+	GITHUB_SYNC_WORKSPACE_SLUG
 } from '$app/env/private';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
@@ -30,6 +35,11 @@ export interface ServerConfig {
 	pgvectorEnabled: boolean;
 	publicSiteUrl: string;
 	openApiAllowedBaseUrls: string[];
+	githubWebhookSecret: string;
+	githubSyncToken: string;
+	githubApiUrl: string;
+	githubSyncReposJson: string;
+	githubSyncWorkspaceSlug: string;
 }
 
 const FALLBACK_SESSION_SECRET_KEY = '__wikiFallbackSessionSecret' as const;
@@ -115,6 +125,21 @@ export function getServerConfig(): ServerConfig {
 	const rawSessionSecret = process.env.WIKI_SESSION_SECRET?.trim() || WIKI_SESSION_SECRET;
 	const rawPassphrase = process.env.WIKI_ADMIN_PASSPHRASE?.trim() || WIKI_ADMIN_PASSPHRASE;
 	const rawKrokiUrl = process.env.WIKI_KROKI_URL?.trim() || WIKI_KROKI_URL;
+	const rawGithubApiUrl =
+		process.env.GITHUB_API_URL?.trim() || GITHUB_API_URL?.trim() || 'https://api.github.com';
+	let githubApiUrl = 'https://api.github.com';
+	try {
+		const parsed = new URL(rawGithubApiUrl);
+		if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+			githubApiUrl = parsed.toString().replace(/\/+$/, '');
+		}
+	} catch {
+		// Keep the safe default when the override is invalid.
+	}
+	const githubSyncWorkspaceSlug =
+		process.env.GITHUB_SYNC_WORKSPACE_SLUG?.trim() ||
+		GITHUB_SYNC_WORKSPACE_SLUG?.trim() ||
+		'default';
 
 	const configuredPoolMax = resolvePositiveInt(
 		process.env.PG_POOL_MAX,
@@ -140,6 +165,13 @@ export function getServerConfig(): ServerConfig {
 			typeof PGVECTOR_ENABLED === 'boolean' ? PGVECTOR_ENABLED : true
 		),
 		publicSiteUrl: resolvePublicSiteUrl(),
-		openApiAllowedBaseUrls: resolveOpenApiAllowedBaseUrls()
+		openApiAllowedBaseUrls: resolveOpenApiAllowedBaseUrls(),
+		githubWebhookSecret:
+			process.env.GITHUB_WEBHOOK_SECRET?.trim() || GITHUB_WEBHOOK_SECRET?.trim() || '',
+		githubSyncToken: process.env.GITHUB_SYNC_TOKEN?.trim() || GITHUB_SYNC_TOKEN?.trim() || '',
+		githubApiUrl,
+		githubSyncReposJson:
+			process.env.GITHUB_SYNC_REPOS_JSON?.trim() || GITHUB_SYNC_REPOS_JSON?.trim() || '',
+		githubSyncWorkspaceSlug
 	};
 }

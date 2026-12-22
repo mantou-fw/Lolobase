@@ -3,6 +3,7 @@
 // Re-runnable: truncates test DB before, seeds through bootstrap, cleans up, then
 // resets the test DB back to the seeded baseline (via phase1-live spec).
 import { spawn, spawnSync } from 'node:child_process';
+import { createHmac } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
@@ -172,11 +173,16 @@ async function main() {
   const fakeKrokiUrl = `http://127.0.0.1:${krokiPort}`;
   const port = await getFreePort();
   const base = `http://127.0.0.1:${port}`;
+  const testWebhookSecret = 'smoke-test-webhook-secret';
   const env = {
     ...process.env,
     DATABASE_URL: databaseUrl,
     WIKI_ASSETS_DIR: assetsDir,
     WIKI_KROKI_URL: fakeKrokiUrl,
+    GITHUB_WEBHOOK_SECRET: testWebhookSecret,
+    GITHUB_SYNC_REPOS_JSON: JSON.stringify({
+      'smoke/docs': { workspaceSlug: 'default', branches: ['main'], docsRoot: 'docs' }
+    }),
     HOST: '127.0.0.1',
     PORT: String(port),
     ORIGIN: base,
@@ -972,6 +978,77 @@ async function main() {
     assert(!authCookie, 'final signout did not clear cookie');
     const response = await get('/home', { cookie: false });
     assert(response.status === 303, `post-logout /home expected 303, got ${response.status}`);
+  });
+
+  // 9. Phase 6A GitHub webhook HMAC rejection/acceptance + docs:check CLI.
+  await check('GitHub webhook signature rejection/acceptance + docs:check', async () => {
+    const webhookUrl = `${base}/_api/webhooks/github`;
+    const pingBody = JSON.stringify({ zen: 'Keep it logically awesome.' });
+    const sign = (body, secret) => `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`;
+
+    const unsigned = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: { 'x-github-event': 'ping' },
+      body: pingBody
+    });
+    assert(unsigned.status === 401, `unsigned webhook expected 401, got ${unsigned.status}`);
+
+    const wrongSignature = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: {
+        'x-github-event': 'ping',
+        'x-hub-signature-256': sign(pingBody, 'wrong-smoke-secret')
+      },
+      body: pingBody
+    });
+    assert(
+      wrongSignature.status === 401,
+      `wrong-signature webhook expected 401, got ${wrongSignature.status}`
+    );
+
+    const signedPing = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: {
+        'x-github-event': 'ping',
+        'x-hub-signature-256': sign(pingBody, testWebhookSecret)
+      },
+      body: pingBody
+    });
+    assert(signedPing.status === 200, `signed ping expected 200, got ${signedPing.status}`);
+    const pingJson = await signedPing.json();
+    assert(pingJson.event === 'ping' && pingJson.status === 'pong', 'signed ping response unexpected');
+
+    const pushBody = JSON.stringify({
+      repository: { full_name: 'smoke/unmapped' },
+      ref: 'refs/heads/main',
+      after: 'smoke-sha',
+      commits: []
+    });
+    const signedPush = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: {
+        'x-github-event': 'push',
+        'x-hub-signature-256': sign(pushBody, testWebhookSecret)
+      },
+      body: pushBody
+    });
+    assert(signedPush.status === 202, `unmapped signed push expected 202, got ${signedPush.status}`);
+    const pushJson = await signedPush.json();
+    assert(pushJson.status === 'ignored', `unmapped signed push expected ignored, got ${pushJson.status}`);
+
+    const docsCheck = spawnSync(pnpmCommand, ['run', 'docs:check'], {
+      cwd: ROOT,
+      encoding: 'utf8',
+      shell: isWindows
+    });
+    assert(
+      docsCheck.status === 0,
+      `docs:check exited ${docsCheck.status}: ${(docsCheck.stderr || docsCheck.stdout || '').trim()}`
+    );
+    assert(
+      (docsCheck.stdout || '').includes('docs validation: PASS'),
+      'docs:check did not report PASS'
+    );
   });
 
   const packageJson = JSON.parse(

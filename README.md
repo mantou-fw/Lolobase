@@ -43,6 +43,13 @@
 - **Unauthenticated, read-only endpoints** - Expose **only `visibility=public` pages** from a single workspace (default workspace unless a valid `?workspace=<slug>` is provided), with no private/internal metadata or secrets and public `Cache-Control` headers.
 - **Mintlify-style discovery** - `GET /llms.txt` returns a Markdown link index (titles, canonical `.md` URLs, descriptions), `GET /llms-full.txt` returns merged full Markdown for the workspace, `GET /skill.md` returns product capabilities + API/MCP usage guide, and `GET /w/<workspace>/<path>.md` returns raw Markdown for a single public page (all non-public/missing pages return a uniform `404`).
 
+### GitHub Webhook Docs Sync, CI `docs:check` & Autopilot Approvals
+- **Signed GitHub webhook** - `POST /_api/webhooks/github` is the only public `/_api/` route allowlisted in `hooks.server.ts`; every other `/_api/` route keeps its own auth/guards. Requests require a valid `X-Hub-Signature-256` HMAC-SHA256 over the raw body using `GITHUB_WEBHOOK_SECRET` (timing-safe compare; fails closed with `503` when the secret is unset). Oversized bodies are rejected (`413`), only `ping`, `push`, and `pull_request` are processed, unknown events return `202 ignored`, and invalid JSON returns `400`.
+- **Repository routing** - `GITHUB_SYNC_REPOS_JSON` maps GitHub `full_name` to `{ workspaceSlug?, branches?, docsRoot? }` (full names case-insensitive; when set it is an allowlist; omitted repos are ignored; fallback workspace `GITHUB_SYNC_WORKSPACE_SLUG`/`default`). The payload can never choose a workspace, and missing workspaces are rejected (`400`). Branch pushes follow the configured `branches` allowlist; optional `GITHUB_SYNC_TOKEN` authenticates GitHub Contents API reads (`GITHUB_API_URL` supports GitHub Enterprise/tests).
+- **Push sync** - Reads changed paths from commits/head, fetches file contents through the GitHub Contents API, validates and imports `docs.json` through the strict manifest schema (invalid manifests never overwrite the stored manifest), syncs `*.md`/`*.mdx` under `docsRoot` to pages with YAML frontmatter parsing/validation (MDX body preserved), rejects path traversal/unsafe paths, unpublishes removed docs to `draft` without hard-deleting pages, and skips unchanged pages so no redundant versions are created. Returns a structured JSON report (`files`, `pages`, `manifest`, `validation`, `errors`).
+- **PR Autopilot suggestions** - Pull requests use the head repo/SHA for contents reads, validate changed docs/OpenAPI files, and never mutate pages directly. Pull requests changing OpenAPI specs (`openapi*.json|yaml|yml`, `docs/api/**`, `*.openapi.*`) or core code (`src/**`) create a deterministic pending approval proposal (`source: github_pr_autopilot`, source key `github_pr:<repo>#<number>:<headSha>`, metadata with repo/PR/SHA/title/suggested diff/endpoints); docs-only PRs create none. Repeated deliveries are idempotent. Approving through the existing approvals flow (`approvals:review`) updates an existing page or creates the target page with a new version; rejecting changes nothing.
+- **CI docs validation** - `pnpm docs:check` (`scripts/check-docs.ts`, alongside the same `docs-validation.service.ts` used by the webhook) validates dead internal/wiki links (external URLs are format-checked only, never fetched), frontmatter, strict `docs.json`, and OpenAPI 3.x documents, with deterministic text/JSON output and non-zero exit on errors. Supports `--dir`, `--format text|json`, `--docs-root`, `--manifest`, and `--pages-file`.
+
 ### Native MCP Server for AI Agents (`/_mcp` & `/_tokens`)
 - **Streamable HTTP JSON-RPC 2.0 MCP Server** (`2025-03-26`) - Supports `initialize`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`, and `prompts/get`.
 - **Agent navigation tools** - `search_docs`, `get_page_by_slug`, `list_nav_tree`, `list_api_endpoints` in addition to page/comment/approval/note/Kanban tools; every tool enforces the token workspace, visibility, and live RBAC page rules.
@@ -128,6 +135,7 @@ Open **http://127.0.0.1:5173** and create your first account (automatically gran
 ```bash
 pnpm dev             # Start local dev server
 pnpm test            # Run full Vitest suite (requires lolobase_test in .env/DATABASE_URL)
+pnpm docs:check      # Validate docs/ links, frontmatter, docs.json manifest and OpenAPI specs
 pnpm smoke           # Repeatable smoke test (temp dev server + lolobase_test, resets DB after)
 pnpm check           # svelte-kit sync + svelte-check type checking
 pnpm exec drizzle-kit check  # Validate migration snapshots
@@ -168,6 +176,11 @@ All secrets are strictly **server-only** (`src/env.ts` → `$app/env/private`) a
 | `HOST` / `PORT` / `ORIGIN` | `127.0.0.1` / `3000` / `http://$HOST:$PORT` | Production Node server bind & SvelteKit origin |
 | `PUBLIC_SITE_URL` | *(empty; falls back to `ORIGIN` or `http://localhost:3000`)* | Public origin used for sitemap, canonical, OpenGraph/Twitter URLs |
 | `OPENAPI_ALLOWED_BASE_URLS` | *(empty)* | Operator-only comma-separated http(s) base URL allowlist for optional OpenAPI Try-it-out server-side proxy (workspace manifests can only narrow, never expand; empty disables Try-it-out) |
+| `GITHUB_WEBHOOK_SECRET` | *(empty; webhook fails closed)* | HMAC-SHA256 secret verifying `X-Hub-Signature-256` on `/_api/webhooks/github` |
+| `GITHUB_SYNC_TOKEN` | *(empty)* | Optional GitHub token for Contents API reads during push/PR sync |
+| `GITHUB_API_URL` | `https://api.github.com` | GitHub API base URL (GitHub Enterprise or tests) |
+| `GITHUB_SYNC_REPOS_JSON` | *(empty; all repos use default workspace)* | JSON map of `full_name` to `{ workspaceSlug?, branches?, docsRoot? }`; when set acts as an allowlist |
+| `GITHUB_SYNC_WORKSPACE_SLUG` | `default` | Default workspace slug for synced repositories when a mapping omits `workspaceSlug` |
 
 ---
 

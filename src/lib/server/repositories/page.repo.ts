@@ -32,6 +32,7 @@ export interface PageRow extends PageSummary {
 	workspaceId: string;
 	content: string;
 	visibility: PageVisibility;
+	frontmatter: PageFrontmatter;
 	outboundTargets: string[];
 }
 
@@ -200,6 +201,10 @@ async function hydratePageRows(
 		tags: tagsByPage.get(row.id) ?? [],
 		publishState: row.status === 'draft' ? 'draft' : 'published',
 		visibility: row.visibility,
+		frontmatter:
+			row.frontmatter && typeof row.frontmatter === 'object' && !Array.isArray(row.frontmatter)
+				? row.frontmatter
+				: {},
 		isPinned: row.isPinned,
 		isLocked: row.isLocked,
 		outboundTargets: outboundByPage.get(row.id) ?? [],
@@ -439,73 +444,76 @@ export async function findPagesByPaths(
 }
 
 /**
+ * Inserts the page, normalized tags, initial version, outbound links, and
+ * inbound resolution inside a caller-owned transaction.
+ */
+export async function insertPageRecordTx(
+	tx: DbTransaction,
+	input: CreatePageRecordInput
+): Promise<PageRow> {
+	const now = toDate(input.now);
+	const normalizedTags = normalizeTags(input.tags);
+	const wsUuid = await requireWorkspaceIdBySlug(tx, input.workspaceId);
+	const [created] = await tx
+		.insert(pages)
+		.values({
+			workspaceId: wsUuid,
+			slug: input.path,
+			title: input.title,
+			description: input.description,
+			icon: input.icon,
+			content: input.content,
+			status: input.publishState,
+			visibility: input.visibility ?? 'workspace',
+			frontmatter: { ...input.frontmatter, tags: normalizedTags },
+			createdAt: now,
+			updatedAt: now
+		})
+		.returning();
+
+	if (!created) throw new Error('Failed to create page record');
+
+	await syncPageTagsTx(tx, wsUuid, created.id, normalizedTags, now);
+	await tx.insert(pageVersions).values({
+		workspaceId: wsUuid,
+		pageId: created.id,
+		versionNumber: 1,
+		action: 'created',
+		slug: created.slug,
+		title: created.title,
+		description: created.description,
+		content: created.content,
+		tags: normalizedTags,
+		frontmatter: { ...created.frontmatter, tags: normalizedTags },
+		reason: input.reason || 'Initial version',
+		createdAt: now
+	});
+	await replaceOutboundLinksTx(tx, wsUuid, created.id, created.slug, input.outboundTargets, now);
+	await tx
+		.update(pageLinks)
+		.set({ targetPageId: created.id })
+		.where(
+			and(
+				eq(pageLinks.workspaceId, wsUuid),
+				eq(pageLinks.targetSlug, created.slug),
+				isNull(pageLinks.targetPageId)
+			)
+		);
+
+	const hydrated = await hydratePageRows(tx, [created], wsUuid, input.workspaceId);
+	if (!hydrated[0]) throw new Error('Failed to create page record');
+	return hydrated[0];
+}
+
+/**
  * Creates the page, normalized tags, initial version, all outbound links
  * (resolved + broken), and resolves inbound links atomically in one transaction.
  */
 export async function insertPage(input: CreatePageRecordInput): Promise<PageRow> {
 	await getDb();
-	const now = toDate(input.now);
-	const normalizedTags = normalizeTags(input.tags);
-
-	const createdRow = await withTx(async (tx) => {
-		const wsUuid = await requireWorkspaceIdBySlug(tx, input.workspaceId);
-		const [created] = await tx
-			.insert(pages)
-			.values({
-				workspaceId: wsUuid,
-				slug: input.path,
-				title: input.title,
-				description: input.description,
-				icon: input.icon,
-				content: input.content,
-				status: input.publishState,
-				visibility: input.visibility ?? 'workspace',
-				frontmatter: { ...input.frontmatter, tags: normalizedTags },
-				createdAt: now,
-				updatedAt: now
-			})
-			.returning();
-
-		if (!created) throw new Error('Failed to create page record');
-
-		await syncPageTagsTx(tx, wsUuid, created.id, normalizedTags, now);
-		await tx.insert(pageVersions).values({
-			workspaceId: wsUuid,
-			pageId: created.id,
-			versionNumber: 1,
-			action: 'created',
-			slug: created.slug,
-			title: created.title,
-			description: created.description,
-			content: created.content,
-			tags: normalizedTags,
-			frontmatter: { ...created.frontmatter, tags: normalizedTags },
-			reason: input.reason || 'Initial version',
-			createdAt: now
-		});
-		await replaceOutboundLinksTx(
-			tx,
-			wsUuid,
-			created.id,
-			created.slug,
-			input.outboundTargets,
-			now
-		);
-		await tx
-			.update(pageLinks)
-			.set({ targetPageId: created.id })
-			.where(
-				and(
-					eq(pageLinks.workspaceId, wsUuid),
-					eq(pageLinks.targetSlug, created.slug),
-					isNull(pageLinks.targetPageId)
-				)
-			);
-
-		const hydrated = await hydratePageRows(tx, [created], wsUuid, input.workspaceId);
-		return hydrated[0];
-	});
-
+	const createdRow = await withTx((tx) =>
+		insertPageRecordTx(tx as DbTransaction, input)
+	);
 	if (!createdRow) throw new Error('Failed to create page record');
 	return createdRow;
 }

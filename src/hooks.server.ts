@@ -14,9 +14,11 @@ const PUBLIC_EXACT_PATHS = new Set([
 	'/skill.md',
 	'/sitemap.xml',
 	'/robots.txt',
-	'/favicon.svg'
+	'/favicon.svg',
+	'/_api/webhooks/github'
 ]);
-const PUBLIC_PREFIXES = ['/_auth/', '/_mcp/', '/_app/', '/_api/'];
+const PUBLIC_PREFIXES = ['/_auth/', '/_mcp/', '/_app/'];
+const API_PREFIX = '/_api/';
 
 function isPublicPath(pathname: string): boolean {
 	const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
@@ -25,6 +27,10 @@ function isPublicPath(pathname: string): boolean {
 	// published, non-excluded pages and returns a uniform 404 otherwise.
 	if (normalized === '/w' || normalized.startsWith('/w/')) return true;
 	return PUBLIC_PREFIXES.some((prefix) => pathname.startsWith(prefix));
+}
+
+function isApiRoute(pathname: string): boolean {
+	return pathname === '/_api' || pathname.startsWith(API_PREFIX);
 }
 
 function buildSafeRedirectTarget(pathname: string, search: string): string {
@@ -46,7 +52,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 	event.locals.role = membership?.role ?? null;
 	event.locals.workspaceSlug = membership?.workspaceSlug ?? null;
 
-	if (!user && !isPublicPath(event.url.pathname)) {
+	if (!user && !isPublicPath(event.url.pathname) && !isApiRoute(event.url.pathname)) {
 		const target = buildSafeRedirectTarget(event.url.pathname, event.url.search);
 		const query =
 			target === '/'

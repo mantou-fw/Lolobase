@@ -23,6 +23,9 @@ export interface EditProposal {
 	reviewerId: string;
 	reviewerName: string;
 	reviewNote: string;
+	source: string;
+	sourceKey: string;
+	sourceMetadata: Record<string, unknown>;
 	createdAt: string;
 	reviewedAt: string;
 }

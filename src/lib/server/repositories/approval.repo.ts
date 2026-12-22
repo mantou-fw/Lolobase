@@ -46,6 +46,12 @@ function mapRowToProposal(row: ApprovalTableRow, workspaceSlug: string): Proposa
 		reviewerId: row.reviewerId ?? '',
 		reviewerName: row.reviewerName ?? '',
 		reviewNote: row.reviewNote ?? '',
+		source: row.source ?? '',
+		sourceKey: row.sourceKey ?? '',
+		sourceMetadata:
+			row.sourceMetadata && typeof row.sourceMetadata === 'object' && !Array.isArray(row.sourceMetadata)
+				? row.sourceMetadata
+				: {},
 		createdAt: row.createdAt.toISOString(),
 		reviewedAt: row.reviewedAt ? row.reviewedAt.toISOString() : ''
 	};
@@ -96,6 +102,26 @@ export async function findProposalById(
 	return row ? mapRowToProposal(row, workspaceId) : null;
 }
 
+export async function findProposalBySourceKey(
+	sourceKey: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<ProposalRow | null> {
+	if (!sourceKey) return null;
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return null;
+	const [row] = await db
+		.select()
+		.from(approvals)
+		.where(
+			and(
+				eq(approvals.workspaceId, wsUuid),
+				eq(approvals.sourceKey, sourceKey)
+			)
+		)
+		.limit(1);
+	return row ? mapRowToProposal(row, workspaceId) : null;
+}
+
 export async function insertEditProposal(input: {
 	workspaceId: string;
 	pageId: string;
@@ -110,6 +136,9 @@ export async function insertEditProposal(input: {
 	reason: string;
 	authorId: string;
 	authorName: string;
+	source?: string;
+	sourceKey?: string;
+	sourceMetadata?: Record<string, unknown>;
 	now: string;
 }): Promise<ProposalRow> {
 	const { db, workspaceId: wsUuid } = await openWorkspaceScope(input.workspaceId);
@@ -143,6 +172,9 @@ export async function insertEditProposal(input: {
 			reviewerId: null,
 			reviewerName: '',
 			reviewNote: '',
+			source: input.source ?? '',
+			sourceKey: input.sourceKey || null,
+			sourceMetadata: input.sourceMetadata ?? {},
 			createdAt: new Date(input.now),
 			reviewedAt: null
 		})

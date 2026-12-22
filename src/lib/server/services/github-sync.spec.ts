@@ -1,0 +1,888 @@
+import { createHmac } from 'node:crypto';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { RbacRole } from '../../domain/rbac/rbac.types.js';
+import { hasPermission } from '../../domain/rbac/rbac.policy.js';
+import { SYSTEM_ROLE_SEEDS } from '../../domain/rbac/rbac.policy.js';
+import {
+	closeTestDatabase,
+	hasTestDatabaseUrl,
+	loadTestEnv,
+	resetTestDatabase
+} from '../db/test-helpers.js';
+import { reviewEditProposal, getPendingProposalCount, listWorkspaceProposals } from './approval.service.js';
+import {
+	findPageByPath,
+	insertPage
+} from '../repositories/page.repo.js';
+import { getNextVersionNumber } from '../repositories/version.repo.js';
+import { findWorkspaceDocsManifestBySlug } from '../repositories/workspace.repo.js';
+import { processGitHubEvent, verifyGitHubWebhookSignature } from './github-sync.service.js';
+import { POST as githubWebhookPost } from '../../../routes/_api/webhooks/github/+server.js';
+
+loadTestEnv();
+
+const SECRET = 'phase6a-test-webhook-secret';
+const API_BASE = 'https://github.test';
+const REPO = 'acme/docs';
+const FORK_REPO = 'fork/docs';
+const NOW = new Date().toISOString();
+
+const VALID_OPENAPI_YAML = `openapi: 3.0.3
+info:
+  title: Synced Pets API
+  version: 1.0.0
+paths:
+  /pets:
+    get:
+      summary: List pets
+      responses:
+        '200':
+          description: OK
+`;
+
+const VALID_MANIFEST = JSON.stringify({
+	name: 'Synced Docs Site',
+	navigation: {
+		groups: [{ group: 'Guides', pages: ['guide', 'api/reference'] }]
+	}
+});
+
+const GUIDE_MD = `---
+title: Synced Guide
+description: Synced from GitHub
+tags:
+  - synced
+visibility: public
+---
+# Synced Guide
+
+Read the [API](api/reference.md) and the [Start](guides/start.mdx).
+`;
+
+const UPDATED_GUIDE_MD = `---
+title: Synced Guide
+description: Synced from GitHub
+tags:
+  - synced
+visibility: public
+---
+# Synced Guide
+
+Read the [API](api/reference.md) and the [Start](guides/start.mdx).
+
+Updated body from GitHub push.
+`;
+
+const API_REFERENCE_MD = `---
+title: API Reference
+description: Synced API reference
+---
+# API Reference
+
+Back to the [Guide](../guide.md).
+`;
+
+const START_MDX = `---
+title: Start
+description: Getting started guide
+---
+# Start
+
+<Callout type="info">Safe MDX Callout</Callout>
+`;
+
+const PR_OPENAPI_YAML = `openapi: 3.0.3
+info:
+  title: Pets API
+  version: 1.0.0
+paths:
+  /pets:
+    get:
+      summary: List pets
+      responses:
+        '200':
+          description: OK
+`;
+
+const PR_DOC_MD = `---
+title: API Reference
+description: API reference docs
+---
+# API Reference
+
+Pets endpoints.
+`;
+
+interface MockConfig {
+	contents: Record<string, string>;
+	prFiles?: Record<string, Array<{ filename: string; status?: string }>>;
+}
+
+interface RecordedRequest {
+	url: string;
+	authorization: string | null;
+}
+
+function makeMockFetch(config: MockConfig) {
+	const requests: RecordedRequest[] = [];
+	const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		const url =
+			typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+		const headers = new Headers(init?.headers);
+		requests.push({ url, authorization: headers.get('authorization') });
+		const parsed = new URL(url);
+		const contentsMatch = /^\/repos\/([^/]+\/[^/]+)\/contents\/(.+)$/.exec(parsed.pathname);
+		if (contentsMatch) {
+			const repo = contentsMatch[1]!;
+			const filePath = decodeURIComponent(contentsMatch[2]!);
+			const content = config.contents[`${repo}:${filePath}`];
+			if (content === undefined) {
+				return new Response(JSON.stringify({ message: 'Not Found' }), {
+					status: 404,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(
+				JSON.stringify({
+					type: 'file',
+					encoding: 'base64',
+					content: Buffer.from(content, 'utf8').toString('base64')
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+		const prFilesMatch = /^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/files$/.exec(parsed.pathname);
+		if (prFilesMatch) {
+			const key = `${prFilesMatch[1]}#${prFilesMatch[2]}`;
+			const files = config.prFiles?.[key];
+			if (!files) {
+				return new Response(JSON.stringify({ message: 'Not Found' }), {
+					status: 404,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(JSON.stringify(files), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+		return new Response(JSON.stringify({ message: 'Unexpected URL' }), {
+			status: 500,
+			headers: { 'content-type': 'application/json' }
+		});
+	}) as unknown as typeof fetch;
+	return { fetchImpl, requests };
+}
+
+function signPayload(rawBody: string, secret = SECRET): string {
+	return `sha256=${createHmac('sha256', secret).update(Buffer.from(rawBody, 'utf8')).digest('hex')}`;
+}
+
+async function invokeWebhook(options: {
+	rawBody: string;
+	event?: string;
+	signature?: string | null;
+	headers?: Record<string, string>;
+}): Promise<Response> {
+	const headers = new Headers(options.headers);
+	if (options.event !== undefined) headers.set('x-github-event', options.event);
+	const signature = options.signature === undefined ? signPayload(options.rawBody) : options.signature;
+	if (signature) headers.set('x-hub-signature-256', signature);
+	const request = new Request('http://localhost/_api/webhooks/github', {
+		method: 'POST',
+		headers,
+		body: options.rawBody
+	});
+	const handler = githubWebhookPost as unknown as (event: { request: Request }) => Promise<Response>;
+	return handler({ request });
+}
+
+function pushPayload(
+	repo: string,
+	ref: string,
+	sha: string,
+	changes: { added?: string[]; modified?: string[]; removed?: string[] }
+): Record<string, unknown> {
+	return {
+		repository: { full_name: repo },
+		ref,
+		after: sha,
+		commits: [
+			{
+				added: changes.added ?? [],
+				modified: changes.modified ?? [],
+				removed: changes.removed ?? []
+			}
+		]
+	};
+}
+
+function pullRequestPayload(options: {
+	number: number;
+	title: string;
+	headSha: string;
+	headRepo?: string;
+	baseRepo?: string;
+	baseRef?: string;
+}): Record<string, unknown> {
+	const baseRepo = options.baseRepo ?? REPO;
+	const headRepo = options.headRepo ?? baseRepo;
+	return {
+		action: 'opened',
+		repository: { full_name: baseRepo },
+		pull_request: {
+			number: options.number,
+			title: options.title,
+			head: {
+				sha: options.headSha,
+				ref: `feature/pr-${options.number}`,
+				repo: { full_name: headRepo }
+			},
+			base: {
+				ref: options.baseRef ?? 'main',
+				repo: { full_name: baseRepo }
+			}
+		}
+	};
+}
+
+const savedEnv: Record<string, string | undefined> = {};
+const ENV_KEYS = [
+	'GITHUB_WEBHOOK_SECRET',
+	'GITHUB_SYNC_TOKEN',
+	'GITHUB_API_URL',
+	'GITHUB_SYNC_REPOS_JSON',
+	'GITHUB_SYNC_WORKSPACE_SLUG'
+] as const;
+
+function applySyncEnv(): void {
+	process.env.GITHUB_WEBHOOK_SECRET = SECRET;
+	process.env.GITHUB_SYNC_TOKEN = 'ghp_test_token';
+	process.env.GITHUB_API_URL = API_BASE;
+	process.env.GITHUB_SYNC_WORKSPACE_SLUG = 'default';
+	process.env.GITHUB_SYNC_REPOS_JSON = JSON.stringify({
+		[REPO]: { workspaceSlug: 'default', branches: ['main'], docsRoot: 'docs' },
+		[FORK_REPO]: { workspaceSlug: 'default', branches: ['main'], docsRoot: 'docs' },
+		'acme/bad-ws': { workspaceSlug: 'missing-workspace', docsRoot: 'docs' }
+	});
+}
+
+async function pageVersionCount(pageId: string): Promise<number> {
+	return Math.max(0, (await getNextVersionNumber(pageId, 'default')) - 1);
+}
+
+describe.skipIf(!hasTestDatabaseUrl())('GitHub webhook docs sync and Autopilot PR flow', () => {
+	beforeAll(() => {
+		for (const key of ENV_KEYS) savedEnv[key] = process.env[key];
+		applySyncEnv();
+	});
+
+	beforeEach(async () => {
+		applySyncEnv();
+		await resetTestDatabase();
+	});
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		vi.restoreAllMocks();
+	});
+
+	afterAll(async () => {
+		for (const key of ENV_KEYS) {
+			if (savedEnv[key] === undefined) delete process.env[key];
+			else process.env[key] = savedEnv[key];
+		}
+		await closeTestDatabase();
+	});
+
+	it('verifies webhook HMAC signatures, fails closed without secret, and handles ping/unknown/size/invalid JSON', async () => {
+		const body = JSON.stringify({ zen: 'Keep it logically awesome.' });
+		expect(verifyGitHubWebhookSignature(body, signPayload(body), SECRET)).toBe(true);
+		expect(verifyGitHubWebhookSignature(body, signPayload(body, 'wrong'), SECRET)).toBe(false);
+		expect(verifyGitHubWebhookSignature(body, 'sha256=nothex', SECRET)).toBe(false);
+		expect(verifyGitHubWebhookSignature(body, null, SECRET)).toBe(false);
+
+		delete process.env.GITHUB_WEBHOOK_SECRET;
+		const noSecret = await invokeWebhook({
+			rawBody: body,
+			event: 'ping',
+			signature: signPayload(body)
+		});
+		expect(noSecret.status).toBe(503);
+		expect(await noSecret.json()).toMatchObject({ error: expect.stringContaining('secret') });
+
+		process.env.GITHUB_WEBHOOK_SECRET = SECRET;
+		const badSignature = await invokeWebhook({
+			rawBody: body,
+			event: 'ping',
+			signature: signPayload(body, 'wrong-secret')
+		});
+		expect(badSignature.status).toBe(401);
+		const missingSignature = await invokeWebhook({
+			rawBody: body,
+			event: 'ping',
+			signature: null
+		});
+		expect(missingSignature.status).toBe(401);
+
+		const ping = await invokeWebhook({ rawBody: body, event: 'ping' });
+		expect(ping.status).toBe(200);
+		expect(ping.headers.get('cache-control')).toBe('no-store');
+		expect(await ping.json()).toMatchObject({ event: 'ping', status: 'pong' });
+
+		const unsupported = await invokeWebhook({ rawBody: '{}', event: 'issues' });
+		expect(unsupported.status).toBe(202);
+		expect(await unsupported.json()).toMatchObject({
+			event: 'issues',
+			status: 'ignored'
+		});
+
+		const missingEvent = await invokeWebhook({ rawBody: '{}' });
+		expect(missingEvent.status).toBe(202);
+		expect(await missingEvent.json()).toMatchObject({ status: 'ignored' });
+
+		const invalidJson = await invokeWebhook({ rawBody: '{broken', event: 'push' });
+		expect(invalidJson.status).toBe(400);
+		expect(await invalidJson.json()).toMatchObject({ error: 'Invalid JSON payload' });
+
+		const tooLarge = await invokeWebhook({
+			rawBody: body,
+			event: 'push',
+			signature: signPayload(body),
+			headers: { 'content-length': String(1_000_001) }
+		});
+		expect(tooLarge.status).toBe(413);
+	});
+
+	it('syncs valid manifest, markdown, MDX, and OpenAPI through the webhook route and only within docsRoot', async () => {
+		const mock = makeMockFetch({
+			contents: {
+				[`${REPO}:docs/docs.json`]: VALID_MANIFEST,
+				[`${REPO}:docs/guide.md`]: GUIDE_MD,
+				[`${REPO}:docs/api/reference.md`]: API_REFERENCE_MD,
+				[`${REPO}:docs/guides/start.mdx`]: START_MDX,
+				[`${REPO}:docs/openapi.yaml`]: VALID_OPENAPI_YAML
+			}
+		});
+		vi.stubGlobal('fetch', mock.fetchImpl);
+		const payload = pushPayload(REPO, 'refs/heads/main', 'push-sha-1', {
+			added: [
+				'docs/docs.json',
+				'docs/guide.md',
+				'docs/api/reference.md',
+				'docs/guides/start.mdx',
+				'docs/openapi.yaml',
+				'README.md',
+				'src/docs/outside.md'
+			]
+		});
+		const rawBody = JSON.stringify(payload);
+		const response = await invokeWebhook({ rawBody, event: 'push' });
+		expect(response.status).toBe(200);
+		const report = (await response.json()) as Record<string, any>;
+		expect(report).toMatchObject({
+			event: 'push',
+			status: 'processed',
+			ok: true,
+			workspace: 'default',
+			repo: REPO,
+			branch: 'main',
+			sha: 'push-sha-1'
+		});
+		expect(report.pages.created).toEqual(['api/reference', 'guide', 'guides/start']);
+		expect(report.files.ignored).toEqual(['README.md', 'src/docs/outside.md']);
+		expect(report.manifest).toMatchObject({
+			path: 'docs/docs.json',
+			updated: true,
+			errors: []
+		});
+		expect(report.validation.ok).toBe(true);
+
+		const guide = await findPageByPath('guide', 'default');
+		expect(guide).not.toBeNull();
+		expect(guide).toMatchObject({
+			title: 'Synced Guide',
+			description: 'Synced from GitHub',
+			visibility: 'public',
+			publishState: 'published',
+			tags: ['synced']
+		});
+		expect(guide?.content).toContain('Read the [API](api/reference.md)');
+		expect(guide?.content).not.toContain('title: Synced Guide');
+		expect(guide?.frontmatter.visibility).toBe('public');
+		expect(await pageVersionCount(guide!.id)).toBe(1);
+
+		const apiPage = await findPageByPath('api/reference', 'default');
+		expect(apiPage?.title).toBe('API Reference');
+		expect(apiPage?.visibility).toBe('workspace');
+
+		const mdxPage = await findPageByPath('guides/start', 'default');
+		expect(mdxPage?.content).toContain('<Callout type="info">Safe MDX Callout</Callout>');
+
+		const manifestRow = await findWorkspaceDocsManifestBySlug('default');
+		expect(manifestRow?.docsManifest).toMatchObject({ name: 'Synced Docs Site' });
+
+		const contentRequests = mock.requests.filter((item) => item.url.includes('/contents/'));
+		expect(contentRequests).toHaveLength(5);
+		expect(contentRequests.every((item) => item.url.includes('ref=push-sha-1'))).toBe(true);
+		expect(contentRequests.every((item) => item.authorization === 'Bearer ghp_test_token')).toBe(true);
+		expect(
+			contentRequests.some(
+				(item) =>
+					item.url.endsWith('/docs/guide.md?ref=push-sha-1') ||
+					item.url.includes('/contents/docs/guide.md?ref=push-sha-1')
+			)
+		).toBe(true);
+		expect(
+			contentRequests.some(
+				(item) => item.url.includes('README.md') || item.url.includes('outside.md')
+			)
+		).toBe(false);
+	});
+
+	it('is idempotent for unchanged pushes, versions updates, and unpublishes removed docs without hard delete', async () => {
+		const contents: Record<string, string> = {
+			[`${REPO}:docs/docs.json`]: VALID_MANIFEST,
+			[`${REPO}:docs/guide.md`]: GUIDE_MD,
+			[`${REPO}:docs/api/reference.md`]: API_REFERENCE_MD,
+			[`${REPO}:docs/guides/start.mdx`]: START_MDX
+		};
+		const firstMock = makeMockFetch({ contents });
+		const firstPush = pushPayload(REPO, 'refs/heads/main', 'push-sha-1', {
+			added: ['docs/docs.json', 'docs/guide.md', 'docs/api/reference.md', 'docs/guides/start.mdx']
+		});
+		const first = await processGitHubEvent('push', firstPush, { fetchImpl: firstMock.fetchImpl });
+		expect(first.ok).toBe(true);
+		expect(first.pages.created).toEqual(['api/reference', 'guide', 'guides/start']);
+
+		const repeatMock = makeMockFetch({ contents });
+		const repeat = await processGitHubEvent('push', firstPush, { fetchImpl: repeatMock.fetchImpl });
+		expect(repeat.ok).toBe(true);
+		expect(repeat.pages.created).toEqual([]);
+		expect(repeat.pages.unchanged).toEqual(['api/reference', 'guide', 'guides/start']);
+		expect(repeat.manifest).toMatchObject({ path: 'docs/docs.json', updated: false, errors: [] });
+		const guideAfterRepeat = await findPageByPath('guide', 'default');
+		expect(await pageVersionCount(guideAfterRepeat!.id)).toBe(1);
+		expect(repeatMock.requests.every((item) => item.url.includes('ref=push-sha-1'))).toBe(true);
+
+		const updatedMock = makeMockFetch({
+			contents: {
+				...contents,
+				[`${REPO}:docs/guide.md`]: UPDATED_GUIDE_MD
+			}
+		});
+		const updated = await processGitHubEvent(
+			'push',
+			pushPayload(REPO, 'refs/heads/main', 'push-sha-2', {
+				modified: ['docs/guide.md']
+			}),
+			{ fetchImpl: updatedMock.fetchImpl }
+		);
+		expect(updated.ok).toBe(true);
+		expect(updated.pages.updated).toEqual(['guide']);
+		expect(updated.pages.created).toEqual([]);
+		expect(updated.manifest).toBeNull();
+		const guideAfterUpdate = await findPageByPath('guide', 'default');
+		expect(guideAfterUpdate?.content).toContain('Updated body from GitHub push.');
+		expect(guideAfterUpdate?.title).toBe('Synced Guide');
+		expect(await pageVersionCount(guideAfterUpdate!.id)).toBe(2);
+
+		const removedMock = makeMockFetch({ contents: {} });
+		const removePush = pushPayload(REPO, 'refs/heads/main', 'push-sha-3', {
+			removed: ['docs/guide.md', 'docs/api/reference.md']
+		});
+		const removed = await processGitHubEvent('push', removePush, {
+			fetchImpl: removedMock.fetchImpl
+		});
+		expect(removed.ok).toBe(true);
+		expect(removed.pages.deleted).toEqual(['api/reference', 'guide']);
+		expect(removedMock.requests).toEqual([]);
+		const guideAfterRemove = await findPageByPath('guide', 'default');
+		expect(guideAfterRemove).not.toBeNull();
+		expect(guideAfterRemove?.publishState).toBe('draft');
+		expect(await pageVersionCount(guideAfterRemove!.id)).toBe(3);
+		const apiAfterRemove = await findPageByPath('api/reference', 'default');
+		expect(apiAfterRemove?.publishState).toBe('draft');
+		expect(await pageVersionCount(apiAfterRemove!.id)).toBe(2);
+
+		const repeatRemove = await processGitHubEvent('push', removePush, {
+			fetchImpl: removedMock.fetchImpl
+		});
+		expect(repeatRemove.ok).toBe(true);
+		expect(repeatRemove.pages.deleted).toEqual(['api/reference', 'guide']);
+		expect(await pageVersionCount(guideAfterRemove!.id)).toBe(3);
+	});
+
+	it('never persists an invalid manifest, skips invalid frontmatter, rejects unsafe paths, ignores unmapped repos/branches, and rejects missing workspaces', async () => {
+		const validManifestMock = makeMockFetch({
+			contents: { [`${REPO}:docs/docs.json`]: VALID_MANIFEST }
+		});
+		const importManifest = await processGitHubEvent(
+			'push',
+			pushPayload(REPO, 'refs/heads/main', 'push-manifest-1', {
+				added: ['docs/docs.json']
+			}),
+			{ fetchImpl: validManifestMock.fetchImpl }
+		);
+		expect(importManifest.ok).toBe(true);
+		const originalManifest = (await findWorkspaceDocsManifestBySlug('default'))?.docsManifest;
+		expect(originalManifest).toMatchObject({ name: 'Synced Docs Site' });
+
+		const invalidManifestJson = JSON.stringify({
+			branding: { colors: { primary: 'not-a-color' } }
+		});
+		const invalidManifestMock = makeMockFetch({
+			contents: {
+				[`${REPO}:docs/docs.json`]: invalidManifestJson,
+				[`${REPO}:docs/bad.md`]: '---\ntitle: ""\n---\n# Bad\n'
+			}
+		});
+		const invalid = await processGitHubEvent(
+			'push',
+			pushPayload(REPO, 'refs/heads/main', 'push-manifest-2', {
+				modified: ['docs/docs.json'],
+				added: ['docs/bad.md']
+			}),
+			{ fetchImpl: invalidManifestMock.fetchImpl }
+		);
+		expect(invalid.ok).toBe(false);
+		expect(invalid.manifest).toMatchObject({
+			path: 'docs/docs.json',
+			updated: false
+		});
+		expect(invalid.manifest?.errors.length).toBeGreaterThan(0);
+		expect(invalid.errors.some((message) => message.includes('invalid_manifest'))).toBe(true);
+		expect(invalid.validation?.ok).toBe(false);
+		expect(await findWorkspaceDocsManifestBySlug('default')).toMatchObject({
+			docsManifest: originalManifest
+		});
+		expect(await findPageByPath('bad', 'default')).toBeNull();
+		expect(invalid.errors.some((message) => message.includes('Skipped docs/bad.md'))).toBe(true);
+
+		const unsafeMock = makeMockFetch({ contents: {} });
+		const unsafe = await processGitHubEvent(
+			'push',
+			pushPayload(REPO, 'refs/heads/main', 'push-unsafe', {
+				added: ['../escape.md', 'docs/../evil.md']
+			}),
+			{ fetchImpl: unsafeMock.fetchImpl }
+		);
+		expect(unsafe.ok).toBe(false);
+		expect(unsafe.status).toBe('processed');
+		expect(unsafe.errors.filter((message) => message.includes('Rejected unsafe file path')).length).toBe(2);
+		expect(unsafe.pages.created).toEqual([]);
+		expect(unsafeMock.requests).toEqual([]);
+
+		const ignoredRepo = await processGitHubEvent(
+			'push',
+			pushPayload('acme/unmapped', 'refs/heads/main', 'push-unmapped', {
+				added: ['docs/docs.json']
+			}),
+			{ fetchImpl: makeMockFetch({ contents: {} }).fetchImpl }
+		);
+		expect(ignoredRepo.status).toBe('ignored');
+		expect(ignoredRepo.ok).toBe(true);
+		expect(ignoredRepo.pages.created).toEqual([]);
+
+		const ignoredBranch = await processGitHubEvent(
+			'push',
+			pushPayload(REPO, 'refs/heads/feature', 'push-branch', {
+				added: ['docs/docs.json']
+			}),
+			{ fetchImpl: makeMockFetch({ contents: {} }).fetchImpl }
+		);
+		expect(ignoredBranch.status).toBe('ignored');
+		expect(ignoredBranch.branch).toBe('feature');
+
+		const missingWorkspace = await processGitHubEvent(
+			'push',
+			pushPayload('acme/bad-ws', 'refs/heads/main', 'push-bad-ws', {
+				added: ['docs/docs.json']
+			}),
+			{ fetchImpl: makeMockFetch({ contents: {} }).fetchImpl }
+		);
+		expect(missingWorkspace.status).toBe('rejected');
+		expect(missingWorkspace.ok).toBe(false);
+		expect(missingWorkspace.errors.join(' ')).toContain('missing-workspace');
+	});
+
+	it('validates docs-only PRs without creating Autopilot proposals or mutating pages', async () => {
+		const mock = makeMockFetch({
+			contents: {
+				[`${FORK_REPO}:docs/guide.md`]: PR_DOC_MD
+			},
+			prFiles: {
+				[`${REPO}#11`]: [{ filename: 'docs/guide.md', status: 'modified' }]
+			}
+		});
+		const result = await processGitHubEvent(
+			'pull_request',
+			pullRequestPayload({
+				number: 11,
+				title: 'Docs only update',
+				headSha: 'pr-docs-sha',
+				headRepo: FORK_REPO
+			}),
+			{ fetchImpl: mock.fetchImpl }
+		);
+		expect(result.status).toBe('processed');
+		expect(result.ok).toBe(true);
+		expect(result.autopilot).toMatchObject({ triggered: false });
+		expect(await getPendingProposalCount('default')).toBe(0);
+		expect(await listWorkspaceProposals('default', 'all')).toEqual([]);
+		expect(await findPageByPath('guide', 'default')).toBeNull();
+		expect(result.validation?.ok).toBe(true);
+		expect(mock.requests.some((item) => item.url === `${API_BASE}/repos/${REPO}/pulls/11/files?per_page=100&page=1`)).toBe(true);
+		expect(
+			mock.requests.some(
+				(item) =>
+					item.url.includes(`/repos/${FORK_REPO}/contents/docs/guide.md`) &&
+					item.url.includes('ref=pr-docs-sha')
+			)
+		).toBe(true);
+
+		const unmappedFork = await processGitHubEvent(
+			'pull_request',
+			pullRequestPayload({
+				number: 12,
+				title: 'Unmapped fork',
+				headSha: 'pr-fork-sha',
+				headRepo: 'unmapped/fork'
+			}),
+			{ fetchImpl: makeMockFetch({ contents: {} }).fetchImpl }
+		);
+		expect(unmappedFork.status).toBe('ignored');
+		expect(unmappedFork.autopilot).toBeNull();
+	});
+
+	it('creates deterministic idempotent Autopilot proposals for API/core PRs and honors reject/approve lifecycle for new pages', async () => {
+		const mockConfig: MockConfig = {
+			contents: {
+				[`${FORK_REPO}:docs/api/reference.md`]: PR_DOC_MD,
+				[`${FORK_REPO}:docs/openapi.yaml`]: PR_OPENAPI_YAML
+			},
+			prFiles: {
+				[`${REPO}#7`]: [
+					{ filename: 'src/lib/foo.ts', status: 'modified' },
+					{ filename: 'docs/api/reference.md', status: 'added' },
+					{ filename: 'docs/openapi.yaml', status: 'added' }
+				]
+			}
+		};
+		const mock = makeMockFetch(mockConfig);
+		const payload = pullRequestPayload({
+			number: 7,
+			title: 'Add pets API',
+			headSha: 'pr-7-sha-a',
+			headRepo: FORK_REPO
+		});
+		const first = await processGitHubEvent('pull_request', payload, { fetchImpl: mock.fetchImpl });
+		expect(first.ok).toBe(true);
+		expect(first.autopilot).toMatchObject({
+			triggered: true,
+			created: true,
+			proposalStatus: 'pending',
+			targetPagePath: 'api/reference'
+		});
+		const proposalId = first.autopilot!.proposalId!;
+		expect(proposalId).toBeTruthy();
+		expect(await getPendingProposalCount('default')).toBe(1);
+		const proposals = await listWorkspaceProposals('default', 'pending');
+		expect(proposals).toHaveLength(1);
+		expect(proposals[0]).toMatchObject({
+			id: proposalId,
+			pagePath: 'api/reference',
+			baseVersionNumber: 0,
+			status: 'pending',
+			source: 'github_pr_autopilot',
+			sourceKey: `github_pr:${REPO}#7:pr-7-sha-a`,
+			authorName: 'GitHub Autopilot'
+		});
+		expect(proposals[0]!.sourceMetadata).toMatchObject({
+			kind: 'github_pr_autopilot',
+			repo: REPO,
+			headRepo: FORK_REPO,
+			prNumber: 7,
+			headSha: 'pr-7-sha-a',
+			title: 'Add pets API',
+			targetPagePath: 'api/reference',
+			changedFiles: ['docs/api/reference.md', 'docs/openapi.yaml', 'src/lib/foo.ts'],
+			endpoints: ['GET /pets'],
+			visibility: 'workspace'
+		});
+		const metadata = proposals[0]!.sourceMetadata as Record<string, any>;
+		expect(metadata.suggestedDiff).toContain('Add pets API');
+		expect(metadata.suggestedDiff).toContain('GET /pets');
+		expect(proposals[0]!.proposedContent).toContain('## Autopilot PR suggestions');
+		expect(await findPageByPath('api/reference', 'default')).toBeNull();
+
+		const repeat = await processGitHubEvent('pull_request', payload, {
+			fetchImpl: makeMockFetch(mockConfig).fetchImpl
+		});
+		expect(repeat.autopilot).toMatchObject({
+			triggered: true,
+			created: false,
+			proposalId,
+			proposalStatus: 'pending',
+			targetPagePath: 'api/reference'
+		});
+		expect(await getPendingProposalCount('default')).toBe(1);
+		expect(await listWorkspaceProposals('default', 'all')).toHaveLength(1);
+
+		const roleBySlug = new Map(
+			SYSTEM_ROLE_SEEDS.map((seed) => [seed.slug, seed as unknown as RbacRole])
+		);
+		expect(hasPermission(roleBySlug.get('viewer') ?? null, 'approvals:review')).toBe(false);
+		expect(hasPermission(roleBySlug.get('reviewer') ?? null, 'approvals:review')).toBe(true);
+		expect(hasPermission(roleBySlug.get('admin') ?? null, 'approvals:review')).toBe(true);
+
+		const reviewer = { id: '', name: 'Reviewer', role: 'reviewer' };
+		const rejected = await reviewEditProposal(
+			{ proposalId, decision: 'reject', reviewNote: 'Not needed' },
+			reviewer,
+			'default'
+		);
+		expect(rejected.status).toBe('rejected');
+		expect(await findPageByPath('api/reference', 'default')).toBeNull();
+		expect(await getPendingProposalCount('default')).toBe(0);
+		const repeatAfterReject = await processGitHubEvent('pull_request', payload, {
+			fetchImpl: makeMockFetch(mockConfig).fetchImpl
+		});
+		expect(repeatAfterReject.autopilot).toMatchObject({
+			triggered: true,
+			created: false,
+			proposalId,
+			proposalStatus: 'rejected'
+		});
+		expect(await listWorkspaceProposals('default', 'all')).toHaveLength(1);
+		expect(await findPageByPath('api/reference', 'default')).toBeNull();
+
+		const nextSha = 'pr-7-sha-b';
+		const nextPayload = pullRequestPayload({
+			number: 7,
+			title: 'Add pets API',
+			headSha: nextSha,
+			headRepo: FORK_REPO
+		});
+		const second = await processGitHubEvent('pull_request', nextPayload, {
+			fetchImpl: makeMockFetch(mockConfig).fetchImpl
+		});
+		expect(second.autopilot).toMatchObject({
+			triggered: true,
+			created: true,
+			proposalStatus: 'pending',
+			targetPagePath: 'api/reference'
+		});
+		const secondId = second.autopilot!.proposalId!;
+		expect(secondId).not.toBe(proposalId);
+		const approved = await reviewEditProposal(
+			{ proposalId: secondId, decision: 'approve', reviewNote: 'Looks good' },
+			reviewer,
+			'default'
+		);
+		expect(approved.status).toBe('approved');
+		expect(approved.reviewerName).toBe('Reviewer');
+		const createdPage = await findPageByPath('api/reference', 'default');
+		expect(createdPage).not.toBeNull();
+		expect(createdPage?.content).toContain('## Autopilot PR suggestions');
+		expect(createdPage?.title).toBe('API Documentation Updates (PR #7)');
+		expect(createdPage?.visibility).toBe('workspace');
+		expect(createdPage?.publishState).toBe('draft');
+		expect(await pageVersionCount(createdPage!.id)).toBe(1);
+		expect(await getPendingProposalCount('default')).toBe(0);
+	});
+
+	it('targets an existing page for Autopilot proposals and only updates it on approval', async () => {
+		const existing = await insertPage({
+			workspaceId: 'default',
+			path: 'docs/api',
+			title: 'API Docs',
+			description: 'Existing API docs',
+			icon: '',
+			content: '# API Docs\n\nOriginal content.',
+			tags: ['api'],
+			publishState: 'published',
+			visibility: 'public',
+			outboundTargets: [],
+			now: NOW,
+			reason: 'Seed existing target'
+		});
+		const mockConfig: MockConfig = {
+			contents: {},
+			prFiles: {
+				[`${REPO}#9`]: [{ filename: 'src/lib/server/service.ts', status: 'modified' }]
+			}
+		};
+		const payload = pullRequestPayload({
+			number: 9,
+			title: 'Update server service',
+			headSha: 'pr-9-sha-a'
+		});
+		const first = await processGitHubEvent('pull_request', payload, {
+			fetchImpl: makeMockFetch(mockConfig).fetchImpl
+		});
+		expect(first.ok).toBe(true);
+		expect(first.autopilot).toMatchObject({
+			triggered: true,
+			created: true,
+			targetPagePath: 'docs/api',
+			proposalStatus: 'pending'
+		});
+		const proposalId = first.autopilot!.proposalId!;
+		const proposal = (await listWorkspaceProposals('default', 'pending')).find(
+			(item) => item.id === proposalId
+		);
+		expect(proposal).toMatchObject({
+			pageId: existing.id,
+			pagePath: 'docs/api',
+			baseVersionNumber: 1,
+			proposedTitle: 'API Docs',
+			proposedPublishState: 'published'
+		});
+		const before = await findPageByPath('docs/api', 'default');
+		expect(before?.content).toBe('# API Docs\n\nOriginal content.');
+		expect(before?.publishState).toBe('published');
+		expect(await pageVersionCount(existing.id)).toBe(1);
+
+		const reviewer = { id: '', name: 'Reviewer', role: 'reviewer' };
+		const approved = await reviewEditProposal(
+			{ proposalId, decision: 'approve', reviewNote: 'Update docs' },
+			reviewer,
+			'default'
+		);
+		expect(approved.status).toBe('approved');
+		const updated = await findPageByPath('docs/api', 'default');
+		expect(updated?.title).toBe('API Docs');
+		expect(updated?.publishState).toBe('published');
+		expect(updated?.visibility).toBe('public');
+		expect(updated?.content).toContain('Original content.');
+		expect(updated?.content).toContain('## Autopilot PR suggestions');
+		expect(updated?.content).toContain('Update server service');
+		expect(await pageVersionCount(existing.id)).toBe(2);
+
+		const rejectPayload = pullRequestPayload({
+			number: 10,
+			title: 'Another service change',
+			headSha: 'pr-10-sha-a'
+		});
+		const rejectConfig: MockConfig = {
+			contents: {},
+			prFiles: {
+				[`${REPO}#10`]: [{ filename: 'src/lib/server/other.ts', status: 'modified' }]
+			}
+		};
+		const second = await processGitHubEvent('pull_request', rejectPayload, {
+			fetchImpl: makeMockFetch(rejectConfig).fetchImpl
+		});
+		expect(second.autopilot).toMatchObject({ triggered: true, created: true });
+		const rejected = await reviewEditProposal(
+			{ proposalId: second.autopilot!.proposalId!, decision: 'reject', reviewNote: 'Skip' },
+			reviewer,
+			'default'
+		);
+		expect(rejected.status).toBe('rejected');
+		const afterReject = await findPageByPath('docs/api', 'default');
+		expect(afterReject?.content).toBe(updated?.content);
+		expect(await pageVersionCount(existing.id)).toBe(2);
+	});
+});
