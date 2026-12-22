@@ -1,14 +1,8 @@
 import path from 'node:path';
+import { parseDocument } from 'htmlparser2';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import { parseDocsManifest, type DocsManifest } from '../../domain/docs/docs-manifest.js';
-import {
-	extractExplicitHeadingIds,
-	firstMarkdownHeadingTitle,
-	maskMarkdownCode,
-	scanMarkdownHeadings
-} from '../../domain/docs/markdown-scan.js';
-import { getHtmlAttribute, scanHtmlStartTags } from '../../domain/docs/html-scan.js';
 import { getManifestNavGroups } from '../../domain/docs/docs-manifest.js';
 import {
 	isReservedPath,
@@ -16,6 +10,7 @@ import {
 	normalizePagePath
 } from '../../domain/page/page-path.js';
 import { tagListSchema } from '../../domain/page/page.schema.js';
+import { renderMarkdownDocument } from './markdown.service.js';
 import { parseOpenApiDocument } from './openapi.service.js';
 
 export interface DocsValidationFile {
@@ -100,6 +95,13 @@ const DOC_FRONTMATTER_SCHEMA = z
 		openapi: z.string().trim().max(160).optional()
 	})
 	.passthrough();
+
+const MAX_VALIDATED_MARKDOWN_CHARS = 2_000_000;
+const MAX_MARKDOWN_NESTING_DEPTH = 64;
+const MAX_MARKDOWN_INDENT_COLUMNS = 256;
+const MAX_MDX_TAG_COUNT = 20_000;
+const DOC_ANALYSIS_CACHE_ENTRIES = 512;
+const DOC_ANALYSIS_CACHE_CHARS = 16_000_000;
 
 export function normalizeDocsInputPath(raw: string): string | null {
 	const trimmed = raw.replace(/^\uFEFF/, '').trim().replace(/\\/g, '/');
@@ -233,6 +235,354 @@ export function parseMarkdownFrontmatter(
 	};
 }
 
+interface HtmlDomNode {
+	type?: string;
+	name?: string;
+	attribs?: Record<string, string>;
+	data?: string;
+	children?: HtmlDomNode[];
+	startIndex?: number | null;
+}
+
+interface DocLink {
+	raw: string;
+	line: number;
+}
+
+interface DocAnalysisSuccess {
+	ok: true;
+	html: string;
+	headings: Array<{ depth: number; id: string }>;
+	headingIds: Set<string>;
+	links: DocLink[];
+	firstH1: string;
+}
+
+interface DocAnalysisFailure {
+	ok: false;
+	error: string;
+}
+
+type DocAnalysisResult = DocAnalysisSuccess | DocAnalysisFailure;
+
+const docAnalysisCache = new Map<string, { result: DocAnalysisResult; chars: number }>();
+let docAnalysisCacheChars = 0;
+
+function markdownParseErrorMessage(error: unknown): string {
+	const detail =
+		error instanceof Error && error.message
+			? error.message
+			: typeof error === 'string'
+				? error
+				: 'parse failed';
+	return `Unable to parse Markdown structure: ${detail}`;
+}
+
+function guardMdxLine(
+	line: string,
+	state: { depth: number; tags: number }
+): string | null {
+	let cursor = 0;
+	while (cursor < line.length) {
+		const next = line.indexOf('<', cursor);
+		if (next < 0) return null;
+		let scan = next + 1;
+		if (line[scan] === '/') scan += 1;
+		if (!line[scan] || !/[A-Z]/.test(line[scan]!)) {
+			cursor = next + 1;
+			continue;
+		}
+		const nameStart = scan;
+		while (scan < line.length && /[A-Za-z0-9]/.test(line[scan]!)) scan += 1;
+		const name = line.slice(nameStart, scan);
+		let quote: string | null = null;
+		let closed = false;
+		let selfClosing = false;
+		while (scan < line.length) {
+			const ch = line[scan]!;
+			if (quote) {
+				if (ch === quote) quote = null;
+				scan += 1;
+				continue;
+			}
+			if (ch === '"' || ch === "'") {
+				quote = ch;
+				scan += 1;
+				continue;
+			}
+			if (ch === '>') {
+				selfClosing = /\/\s*$/.test(line.slice(nameStart, scan));
+				scan += 1;
+				closed = true;
+				break;
+			}
+			scan += 1;
+		}
+		if (!closed) {
+			cursor = next + 1;
+			continue;
+		}
+		if (!name || !/^[A-Z]/.test(name)) {
+			cursor = scan;
+			continue;
+		}
+		state.tags += 1;
+		if (state.tags > MAX_MDX_TAG_COUNT) {
+			return `Markdown component usage exceeds ${MAX_MDX_TAG_COUNT} tags`;
+		}
+		const closing = line[next + 1] === '/';
+		if (!selfClosing) {
+			if (closing) {
+				state.depth = Math.max(0, state.depth - 1);
+			} else {
+				state.depth += 1;
+				if (state.depth > MAX_MARKDOWN_NESTING_DEPTH) {
+					return `Markdown component nesting exceeds ${MAX_MARKDOWN_NESTING_DEPTH} levels`;
+				}
+			}
+		}
+		cursor = scan;
+	}
+	return null;
+}
+
+function guardLineDepth(line: string): string | null {
+	let columns = 0;
+	let cursor = 0;
+	while (cursor < line.length) {
+		const ch = line[cursor]!;
+		if (ch === ' ') columns += 1;
+		else if (ch === '\t') columns += 4;
+		else break;
+		cursor += 1;
+		if (columns > MAX_MARKDOWN_INDENT_COLUMNS) {
+			return `Markdown indentation exceeds ${MAX_MARKDOWN_INDENT_COLUMNS} columns`;
+		}
+	}
+	// Count leading blockquote markers without scanning the entire long line.
+	let quoteCursor = 0;
+	let quoteDepth = 0;
+	while (quoteDepth <= MAX_MARKDOWN_NESTING_DEPTH) {
+		while (line[quoteCursor] === ' ' || line[quoteCursor] === '\t') quoteCursor += 1;
+		if (line[quoteCursor] !== '>') break;
+		quoteDepth += 1;
+		quoteCursor += 1;
+		if (line[quoteCursor] === ' ' || line[quoteCursor] === '\t') quoteCursor += 1;
+	}
+	if (quoteDepth > MAX_MARKDOWN_NESTING_DEPTH) {
+		return `Markdown blockquote nesting exceeds ${MAX_MARKDOWN_NESTING_DEPTH} levels`;
+	}
+	// Count repeated nested list markers on the same line.
+	let listCursor = 0;
+	let listDepth = 0;
+	while (listDepth <= MAX_MARKDOWN_NESTING_DEPTH) {
+		while (line[listCursor] === ' ' || line[listCursor] === '\t') listCursor += 1;
+		const marker = line[listCursor];
+		let markerEnd = listCursor;
+		if (marker === '-' || marker === '+' || marker === '*') {
+			markerEnd = listCursor + 1;
+		} else if (marker && /[0-9]/.test(marker)) {
+			while (markerEnd < line.length && /[0-9]/.test(line[markerEnd]!)) markerEnd += 1;
+			if (line[markerEnd] !== '.' && line[markerEnd] !== ')') break;
+			markerEnd += 1;
+		} else {
+			break;
+		}
+		if (line[markerEnd] !== ' ' && line[markerEnd] !== '\t') break;
+		while (line[markerEnd] === ' ' || line[markerEnd] === '\t') markerEnd += 1;
+		listDepth += 1;
+		listCursor = markerEnd;
+	}
+	if (listDepth > MAX_MARKDOWN_NESTING_DEPTH) {
+		return `Markdown list nesting exceeds ${MAX_MARKDOWN_NESTING_DEPTH} levels`;
+	}
+	return null;
+}
+
+function validateMarkdownComplexity(body: string): string | null {
+	if (body.length > MAX_VALIDATED_MARKDOWN_CHARS) {
+		return `Markdown document is too large to validate (${body.length} characters exceeds ${MAX_VALIDATED_MARKDOWN_CHARS})`;
+	}
+	let fenceChar = '';
+	let fenceLen = 0;
+	let mdxState = { depth: 0, tags: 0 };
+	let start = 0;
+	while (start <= body.length) {
+		const newline = body.indexOf('\n', start);
+		const end = newline < 0 ? body.length : newline;
+		const rawLine = body.slice(start, end);
+		const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+		const fenceMatch = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(line);
+		if (fenceChar) {
+			if (fenceMatch && fenceMatch[1]![0] === fenceChar && fenceMatch[1]!.length >= fenceLen && /^[ \t]*$/.test(fenceMatch[2] ?? '')) {
+				fenceChar = '';
+				fenceLen = 0;
+			}
+		} else if (fenceMatch && !(fenceMatch[1]!.startsWith('`') && (fenceMatch[2] ?? '').includes('`'))) {
+			fenceChar = fenceMatch[1]![0]!;
+			fenceLen = fenceMatch[1]!.length;
+		} else {
+			const lineError = guardLineDepth(line);
+			if (lineError) return lineError;
+			const mdxError = guardMdxLine(line, mdxState);
+			if (mdxError) return mdxError;
+		}
+		if (newline < 0) break;
+		start = newline + 1;
+	}
+	return null;
+}
+
+function computeLineStarts(text: string): number[] {
+	const starts = [0];
+	let cursor = 0;
+	while (cursor < text.length) {
+		const newline = text.indexOf('\n', cursor);
+		if (newline < 0) break;
+		starts.push(newline + 1);
+		cursor = newline + 1;
+	}
+	return starts;
+}
+
+function lineNumberAtOffset(lineStarts: number[], offset: number): number {
+	let low = 0;
+	let high = lineStarts.length - 1;
+	let line = 1;
+	while (low <= high) {
+		const mid = (low + high) >>> 1;
+		if (lineStarts[mid]! <= offset) {
+			line = mid + 1;
+			low = mid + 1;
+		} else {
+			high = mid - 1;
+		}
+	}
+	return line;
+}
+
+function collectNodeText(root: HtmlDomNode): string {
+	const parts: string[] = [];
+	const stack = [...(root.children ?? [])].reverse();
+	while (stack.length > 0) {
+		const node = stack.pop()!;
+		if (node.type === 'text' && typeof node.data === 'string') {
+			parts.push(node.data);
+		}
+		if (node.children && node.children.length > 0) {
+			for (let index = node.children.length - 1; index >= 0; index -= 1) {
+				stack.push(node.children[index]!);
+			}
+		}
+	}
+	return parts.join('').replace(/\s+/g, ' ').trim();
+}
+
+function parseRenderedHtml(html: string): Omit<DocAnalysisSuccess, 'ok' | 'html'> {
+	const lineStarts = computeLineStarts(html);
+	const document = parseDocument(html, {
+		withStartIndices: true,
+		decodeEntities: true
+	}) as unknown as HtmlDomNode;
+	const headingIds = new Set<string>();
+	const headings: Array<{ depth: number; id: string }> = [];
+	const links: DocLink[] = [];
+	let firstH1 = '';
+	let foundH1 = false;
+	const stack = [...(document.children ?? [])].reverse();
+	while (stack.length > 0) {
+		const node = stack.pop()!;
+		if (
+			typeof node.name === 'string' &&
+			Array.isArray(node.children) // element nodes (text/comment nodes have no children array)
+		) {
+			const name = node.name.toLowerCase();
+			if (/^h[1-6]$/.test(name)) {
+				const id = (node.attribs?.id ?? '').trim();
+				if (id) {
+					headingIds.add(id);
+					headings.push({ depth: Number(name.slice(1)), id });
+				}
+				if (!foundH1 && name === 'h1') {
+					foundH1 = true;
+					firstH1 = collectNodeText(node);
+				}
+			}
+			if (name === 'a') {
+				const href = (node.attribs?.href ?? '').trim();
+				if (href) {
+					links.push({
+						raw: href,
+						line: lineNumberAtOffset(lineStarts, node.startIndex ?? 0)
+					});
+				}
+			}
+		}
+		if (node.children && node.children.length > 0) {
+			for (let index = node.children.length - 1; index >= 0; index -= 1) {
+				stack.push(node.children[index]!);
+			}
+		}
+	}
+	return { headings, headingIds, links, firstH1 };
+}
+
+function rememberAnalysisResult(key: string, result: DocAnalysisResult): DocAnalysisResult {
+	const chars = key.length;
+	const existing = docAnalysisCache.get(key);
+	if (existing) {
+		docAnalysisCacheChars -= existing.chars;
+		docAnalysisCache.delete(key);
+	}
+	docAnalysisCache.set(key, { result, chars });
+	docAnalysisCacheChars += chars;
+	while (
+		docAnalysisCache.size > DOC_ANALYSIS_CACHE_ENTRIES ||
+		docAnalysisCacheChars > DOC_ANALYSIS_CACHE_CHARS
+	) {
+		const oldest = docAnalysisCache.entries().next().value;
+		if (!oldest) break;
+		docAnalysisCache.delete(oldest[0]);
+		docAnalysisCacheChars -= oldest[1].chars;
+	}
+	return result;
+}
+
+/** Render a doc body once with the production renderer and extract HTML data. */
+function analyzeMarkdownBody(body: string): DocAnalysisResult {
+	const cached = docAnalysisCache.get(body);
+	if (cached) {
+		docAnalysisCache.delete(body);
+		docAnalysisCache.set(body, cached);
+		return cached.result;
+	}
+	const complexityError = validateMarkdownComplexity(body);
+	if (complexityError) {
+		return rememberAnalysisResult(body, {
+			ok: false,
+			error: markdownParseErrorMessage(complexityError)
+		});
+	}
+	let html: string;
+	try {
+		html = renderMarkdownDocument(body).html;
+	} catch (error) {
+		return rememberAnalysisResult(body, {
+			ok: false,
+			error: markdownParseErrorMessage(error)
+		});
+	}
+	try {
+		const parsed = parseRenderedHtml(html);
+		return rememberAnalysisResult(body, { ok: true, html, ...parsed });
+	} catch (error) {
+		return rememberAnalysisResult(body, {
+			ok: false,
+			error: markdownParseErrorMessage(error)
+		});
+	}
+}
+
 export function parseDocFile(filePath: string, content: string): ParsedDocFile {
 	const parsed = parseMarkdownFrontmatter(filePath, content);
 	const issues = [...parsed.issues];
@@ -248,17 +598,15 @@ export function parseDocFile(filePath: string, content: string): ParsedDocFile {
 	} else {
 		data = schemaParsed.data;
 	}
+	const analysis = analyzeMarkdownBody(parsed.body);
 	let title = data.title?.trim() ?? '';
-	let titleScanFailed = false;
-	if (!title) {
-		try {
-			title = firstMarkdownHeadingTitle(parsed.body);
-		} catch (error) {
-			titleScanFailed = true;
-			issues.push(issue('invalid_markdown', filePath, markdownParseErrorMessage(error)));
-		}
+	const analysisFailed = !analysis.ok;
+	if (analysisFailed) {
+		issues.push(issue('invalid_markdown', filePath, analysis.error));
+	} else if (!title) {
+		title = analysis.firstH1;
 	}
-	if (!title && !titleScanFailed) {
+	if (!title && !analysisFailed) {
 		issues.push(
 			issue(
 				'invalid_frontmatter',
@@ -292,108 +640,6 @@ export function parseDocFile(filePath: string, content: string): ParsedDocFile {
 		metadata,
 		issues
 	};
-}
-
-function lineNumberAt(source: string, index: number, offset = 0): number {
-	return offset + source.slice(0, index).split('\n').length;
-}
-
-function markdownParseErrorMessage(error: unknown): string {
-	const detail =
-		error instanceof Error && error.message
-			? error.message
-			: typeof error === 'string'
-				? error
-				: 'parse failed';
-	return `Unable to parse Markdown structure: ${detail}`;
-}
-
-interface ExtractedDocLink {
-	raw: string;
-	line: number;
-}
-
-function extractHeadingIdSet(content: string): Set<string> {
-	const ids = new Set<string>();
-	for (const heading of scanMarkdownHeadings(content)) ids.add(heading.id);
-	for (const explicitId of extractExplicitHeadingIds(content)) ids.add(explicitId);
-	return ids;
-}
-
-/** Blank out escaped `[` (odd backslash run) while preserving line positions. */
-function neutralizeEscapedBrackets(source: string): string {
-	const chars = source.split('');
-	for (let index = 0; index < source.length; index += 1) {
-		if (source[index] !== '[') continue;
-		let backslashes = 0;
-		for (let cursor = index - 1; cursor >= 0 && source[cursor] === '\\'; cursor -= 1) {
-			backslashes += 1;
-		}
-		if (backslashes % 2 === 1) chars[index] = ' ';
-	}
-	return chars.join('');
-}
-
-/** Mask image syntax while preserving positions so linked images expose outer links. */
-function maskMarkdownImages(source: string): string {
-	const chars = source.split('');
-	const imageRe =
-		/!\[[^\]]*\]\(\s*<?[^)\s>]+>?(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g;
-	for (const match of source.matchAll(imageRe)) {
-		const start = match.index ?? 0;
-		const end = start + match[0].length;
-		for (let index = start; index < end; index += 1) {
-			if (chars[index] !== '\n') chars[index] = ' ';
-		}
-	}
-	return chars.join('');
-}
-
-function extractDocLinks(body: string, lineOffset: number): ExtractedDocLink[] {
-	const source = maskMarkdownCode(body);
-	const neutralized = neutralizeEscapedBrackets(source);
-	const linkSource = maskMarkdownImages(neutralized);
-	const links: ExtractedDocLink[] = [];
-	const wikiRe = /\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/g;
-	for (const match of neutralized.matchAll(wikiRe)) {
-		links.push({
-			raw: match[1]!.trim(),
-			line: lineNumberAt(neutralized, match.index ?? 0, lineOffset)
-		});
-	}
-	const markdownRe =
-		/(?<!!)\[((?:[^\]\\]|\\.)*)\]\(\s*(?:<((?:[^<>\\]|\\.)*)>|((?:[^()\s\\]|\\.)+))(?:\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:[^()\\]|\\.)*\)))?\s*\)/g;
-	for (const match of linkSource.matchAll(markdownRe)) {
-		const raw = (match[2] ?? match[3] ?? '').trim();
-		if (!raw) continue;
-		links.push({
-			raw,
-			line: lineNumberAt(linkSource, match.index ?? 0, lineOffset)
-		});
-	}
-	for (const tag of scanHtmlStartTags(source)) {
-		if (tag.name !== 'a') continue;
-		const raw = (getHtmlAttribute(tag, 'href') ?? '').trim();
-		if (raw) {
-			links.push({
-				raw,
-				line: lineNumberAt(source, tag.start, lineOffset)
-			});
-		}
-	}
-	const referenceDefinitionRe =
-		/^[ \t]*(?:>[ \t]?)*[ \t]*\[([^\]]+)\]:[ \t]*<?([^\s>]+)>?[^\r\n]*$/gm;
-	for (const match of linkSource.matchAll(referenceDefinitionRe)) {
-		const raw = match[2]!.trim();
-		if (raw) {
-			links.push({
-				raw,
-				line: lineNumberAt(linkSource, match.index ?? 0, lineOffset)
-			});
-		}
-	}
-	links.sort((a, b) => a.line - b.line || a.raw.localeCompare(b.raw));
-	return links;
 }
 
 function validateExternalLink(raw: string): { ok: boolean; message?: string } {
@@ -691,80 +937,57 @@ export function validateDocsSet(
 		);
 	}
 
-	const headingsByPage = new Map<string, Set<string>>();
+	const analyzedDocs = new Map<
+		string,
+		{
+			markdown: ParsedDocMarkdown;
+			doc: ParsedDocFile;
+			analysis: DocAnalysisResult;
+		}
+	>();
+	const openApiFiles: string[] = [];
 	for (const file of normalizedFiles) {
-		if (!isMarkdownDocPath(file.path)) continue;
-		if (docsRoot && !file.path.startsWith(`${docsRoot}/`)) continue;
-		const pagePath = mapDocsFilePathToPagePath(file.path, docsRoot);
-		if (pagePath) {
-			const parsedMarkdown = parseMarkdownFrontmatter(file.path, file.content);
+		if (isMarkdownDocPath(file.path)) {
+			if (docsRoot && !file.path.startsWith(`${docsRoot}/`)) continue;
+			const markdown = parseMarkdownFrontmatter(file.path, file.content);
+			let doc: ParsedDocFile;
 			try {
-				headingsByPage.set(pagePath, extractHeadingIdSet(parsedMarkdown.body));
+				doc = parseDocFile(file.path, file.content);
 			} catch (error) {
-				headingsByPage.set(pagePath, new Set());
-				issues.push(
-					issue('invalid_markdown', file.path, markdownParseErrorMessage(error))
-				);
+				issues.push(issue('invalid_markdown', file.path, markdownParseErrorMessage(error)));
+				continue;
 			}
+			for (const item of doc.issues) issues.push(item);
+			const analysis = analyzeMarkdownBody(markdown.body);
+			analyzedDocs.set(file.path, { markdown, doc, analysis });
+			continue;
+		}
+		if (!isOpenApiSpecPath(file.path, file.content)) continue;
+		try {
+			parseOpenApiDocument(file.content);
+			openApiFiles.push(file.path);
+		} catch (error) {
+			issues.push(
+				issue(
+					'invalid_openapi',
+					file.path,
+					error instanceof Error ? error.message : 'Invalid OpenAPI document'
+				)
+			);
 		}
 	}
 
-	const openApiFiles: string[] = [];
-	for (const file of normalizedFiles) {
-		if (isMarkdownDocPath(file.path) && docsRoot && !file.path.startsWith(`${docsRoot}/`)) {
-			continue;
-		}
-		if (!isMarkdownDocPath(file.path) && !isOpenApiSpecPath(file.path, file.content)) {
-			continue;
-		}
-		if (!isMarkdownDocPath(file.path)) {
-			try {
-				parseOpenApiDocument(file.content);
-				openApiFiles.push(file.path);
-			} catch (error) {
-				issues.push(
-					issue(
-						'invalid_openapi',
-						file.path,
-						error instanceof Error ? error.message : 'Invalid OpenAPI document'
-					)
-				);
-			}
-			continue;
-		}
-		const markdown = parseMarkdownFrontmatter(file.path, file.content);
-		let doc: ParsedDocFile;
-		try {
-			doc = parseDocFile(file.path, file.content);
-		} catch (error) {
-			issues.push(issue('invalid_markdown', file.path, markdownParseErrorMessage(error)));
-			continue;
-		}
-		for (const item of doc.issues) issues.push(item);
-		const markdownFailed = doc.issues.some((item) => item.code === 'invalid_markdown');
-		const lineOffset = file.content.length - markdown.body.length > 0
-			? file.content.slice(0, file.content.length - markdown.body.length).split('\n').length - 1
-			: 0;
-		const currentPagePath = mapDocsFilePathToPagePath(file.path, docsRoot);
-		const linkHeadings = new Map(headingsByPage);
-		if (currentPagePath && !markdownFailed) {
-			try {
-				linkHeadings.set(currentPagePath, extractHeadingIdSet(markdown.body));
-			} catch (error) {
-				issues.push(
-					issue('invalid_markdown', file.path, markdownParseErrorMessage(error))
-				);
-			}
-		}
-		if (markdownFailed) continue;
-		let docLinks: ExtractedDocLink[];
-		try {
-			docLinks = extractDocLinks(markdown.body, lineOffset);
-		} catch (error) {
-			issues.push(issue('invalid_markdown', file.path, markdownParseErrorMessage(error)));
-			continue;
-		}
-		for (const link of docLinks) {
+	const headingsByPage = new Map<string, Set<string>>();
+	for (const [filePath, entry] of analyzedDocs) {
+		if (!entry.analysis.ok) continue;
+		const pagePath = mapDocsFilePathToPagePath(filePath, docsRoot);
+		if (pagePath) headingsByPage.set(pagePath, entry.analysis.headingIds);
+	}
+
+	for (const [filePath, entry] of analyzedDocs) {
+		if (!entry.analysis.ok) continue;
+		const currentPagePath = mapDocsFilePathToPagePath(filePath, docsRoot);
+		for (const link of entry.analysis.links) {
 			const raw = link.raw;
 			if (!raw) continue;
 			if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
@@ -773,7 +996,7 @@ export function validateDocsSet(
 					issues.push(
 						issue(
 							'invalid_link',
-							file.path,
+							filePath,
 							checked.message ?? 'Invalid external URL',
 							link.line
 						)
@@ -787,13 +1010,13 @@ export function validateDocsSet(
 					currentPagePath,
 					docsRoot,
 					knownPagePaths,
-					linkHeadings
+					headingsByPage
 				)
 			) {
 				issues.push(
 					issue(
 						'dead_link',
-						file.path,
+						filePath,
 						`Internal link target not found: "${raw}"`,
 						link.line
 					)

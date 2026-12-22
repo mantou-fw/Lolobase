@@ -3,14 +3,12 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { scanMarkdownHeadings } from '../../domain/docs/markdown-scan.js';
 import {
 	formatDocsValidationReport,
 	mapDocsFilePathToPagePath,
 	parseDocFile,
 	validateDocsSet
 } from './docs-validation.service.js';
-import { renderMarkdownDocument } from './markdown.service.js';
 
 const VALID_OPENAPI = `openapi: 3.0.3
 info:
@@ -97,7 +95,8 @@ describe('docs validation service and CLI', () => {
 					'[missing](missing.md)',
 					'[[missing/page]]',
 					'[bad external](https://)',
-					'[unsupported](ftp://example.com/file)',
+					'[unsupported ftp](ftp://example.com/file)',
+					'[bad mailto](mailto:)',
 					'[ok](https://example.com/ok)',
 					'`[not a link](ignored.md)`'
 				].join('\n')
@@ -851,7 +850,7 @@ describe('docs validation service and CLI', () => {
 			.filter((item) => item.code === 'dead_link')
 			.map((item) => item.message);
 		expect(edgeDead.some((message) => message.includes('missing-escaped-close.md'))).toBe(false);
-		expect(edgeDead.some((message) => message.includes('missing space.md'))).toBe(true);
+		expect(edgeDead.some((message) => /missing(?:\s|%20)space\.md/.test(message))).toBe(true);
 		expect(edgeDead.some((message) => message.includes('missing-inline-code-tag.md'))).toBe(true);
 		expect(edgeDead.some((message) => message.includes('missing-inline-pre.md'))).toBe(true);
 		expect(edgeDead.some((message) => message.includes('missing-block-pre.md'))).toBe(false);
@@ -873,22 +872,268 @@ describe('docs validation service and CLI', () => {
 					item.message.includes('Unable to parse Markdown structure')
 			)
 		).toBe(true);
+	});
 
-		const exactBudgetDoc = `<Callout>\n${'<Callout>x</Callout>'.repeat(2000)}## After Exact Budget\n</Callout>\n`;
-		const exactRendered = renderMarkdownDocument(exactBudgetDoc);
-		expect(exactRendered.toc).toEqual([]);
-		expect(scanMarkdownHeadings(exactBudgetDoc).map((heading) => heading.id)).toEqual(
-			exactRendered.toc.map((heading) => heading.id)
+	it('uses renderer HTML output for raw HTML/script/style/textarea/MDX Card and list/blockquote code probes', () => {
+		const rawHtml = validateDocsSet(
+			[
+				{
+					path: 'docs/raw.md',
+					content: [
+						'# Raw HTML',
+						'',
+						'<script>const a = \'<a href="missing-script.md">x</a>\';</script>',
+						'',
+						'<script><h2 id="script-heading">Fake</h2></script>',
+						'',
+						'<style>.x { background: url("missing-style.md"); }</style>',
+						'',
+						'<style><h2 id="style-heading">Fake</h2></style>',
+						'',
+						'<textarea><a href="missing-textarea.md">x</a></textarea>',
+						'',
+						'<textarea><h2 id="textarea-heading">Fake</h2></textarea>',
+						'',
+						'<!-- <a href="missing-comment.md">x</a> -->',
+						'',
+						'<!-- <h2 id="comment-heading">Fake</h2> -->',
+						'',
+						'<!DOCTYPE html>',
+						'',
+						'<?xml version="1.0"?>',
+						'',
+						'<![CDATA[<a href="missing-cdata.md">x</a>]]>',
+						'',
+						'<div>[div markdown](missing-div-md.md)</div>',
+						'',
+						'<div><a href="missing-div-html.md">x</a></div>',
+						'',
+						'<Foo href="missing-foo-attr.md">[foo markdown](missing-foo-md.md)</Foo>',
+						'',
+						'<Foo><h2 id="foo-heading">Foo Heading</h2></Foo>',
+						'',
+						'<Foo><a href="missing-foo-html.md">x</a></Foo>',
+						'',
+						'<a data-href="missing-data-href.md" xlink:href="missing-xlink.md" title="href=missing-title">x</a>',
+						'',
+						'<A HREF="missing-upper.md">upper</A>',
+						'',
+						'[Script anchor](#script-heading) [Style anchor](#style-heading) [Textarea anchor](#textarea-heading)'
+					].join('\n')
+				}
+			],
+			{ docsRoot: 'docs' }
 		);
-		const overBudgetDoc = `# Start\n\n${'<Callout>tag</Callout>\n'.repeat(2100)}\n## End Heading\n`;
-		const overRendered = renderMarkdownDocument(overBudgetDoc);
-		const overRenderedIds = [
-			...overRendered.html.matchAll(/<h[1-6] id="([^"]+)"/g)
-		].map((match) => match[1]!);
-		expect(scanMarkdownHeadings(overBudgetDoc).map((heading) => heading.id)).toEqual(
-			overRenderedIds
+		const rawDead = rawHtml.issues
+			.filter((item) => item.code === 'dead_link')
+			.map((item) => item.message);
+		for (const notLink of [
+			'missing-script.md',
+			'missing-style.md',
+			'missing-textarea.md',
+			'missing-comment.md',
+			'missing-cdata.md',
+			'missing-div-md.md',
+			'missing-foo-attr.md',
+			'missing-data-href.md',
+			'missing-xlink.md',
+			'missing-title',
+			'missing-upper.md'
+		]) {
+			expect(rawDead.some((message) => message.includes(notLink)), notLink).toBe(false);
+		}
+		for (const realLink of [
+			'missing-div-html.md',
+			'missing-foo-md.md',
+			'missing-foo-html.md',
+			'#script-heading',
+			'#style-heading',
+			'#textarea-heading'
+		]) {
+			expect(rawDead.some((message) => message.includes(realLink)), realLink).toBe(true);
+		}
+
+		const mdxCards = validateDocsSet(
+			[
+				{
+					path: 'docs/cards.md',
+					content: [
+						'# Cards',
+						'',
+						'<CardGroup>',
+						'<Card title="Missing" href="missing-card.md">Body</Card>',
+						'<Card title="External" href="https://example.com/card">Body</Card>',
+						'<Card title="Anchor" href="#cards">Body</Card>',
+						'<Card title="Unsafe" href="javascript:alert(1)">Body</Card>',
+						'</CardGroup>',
+						'',
+						'<Callout>',
+						'',
+						'See [callout missing](missing-callout-link.md) and `code [ignored](ignored-callout.md)`.',
+						'',
+						'</Callout>'
+					].join('\n')
+				}
+			],
+			{ docsRoot: 'docs' }
 		);
-		expect(overRenderedIds).toEqual(expect.arrayContaining(['start', 'end-heading']));
+		const cardDead = mdxCards.issues
+			.filter((item) => item.code === 'dead_link')
+			.map((item) => item.message);
+		expect(cardDead.some((message) => message.includes('missing-card.md'))).toBe(true);
+		expect(cardDead.some((message) => message.includes('missing-callout-link.md'))).toBe(true);
+		expect(cardDead.some((message) => message.includes('ignored-callout.md'))).toBe(false);
+		expect(cardDead.some((message) => message.includes('example.com/card'))).toBe(false);
+		expect(cardDead.some((message) => message.includes('javascript:'))).toBe(false);
+		expect(
+			mdxCards.issues.some(
+				(item) => item.code === 'invalid_link' && item.message.includes('javascript:')
+			)
+		).toBe(false);
+
+		const listNoBlank = validateDocsSet(
+			[
+				{
+					path: 'docs/list-no-blank.md',
+					content: [
+						'# List No Blank',
+						'',
+						'- item',
+						'  ```',
+						'  [list fence no blank](missing-list-fence-no-blank.md)',
+						'  ```',
+						'## Immediately After',
+						'- item',
+						'  ~~~',
+						'  [tilde no blank](missing-tilde-no-blank.md)',
+						'  ~~~',
+						'Paragraph immediately',
+						'- item',
+						'  > ```',
+						'  > [list blockquote code](missing-list-bq-code.md)',
+						'  > ```',
+						'  > [list blockquote real link](missing-list-bq-real.md)',
+						'> `inline bq code [ignored](missing-bq-inline.md)`',
+						'>\t[tab bq indented](missing-bq-tab.md)',
+						''
+					].join('\n')
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		const listNoBlankDead = listNoBlank.issues
+			.filter((item) => item.code === 'dead_link')
+			.map((item) => item.message);
+		for (const masked of [
+			'missing-list-fence-no-blank.md',
+			'missing-tilde-no-blank.md',
+			'missing-list-bq-code.md',
+			'missing-bq-inline.md'
+		]) {
+			expect(listNoBlankDead.some((message) => message.includes(masked)), masked).toBe(false);
+		}
+		expect(
+			listNoBlankDead.some((message) => message.includes('missing-bq-tab.md'))
+		).toBe(true);
+		expect(
+			listNoBlankDead.some((message) => message.includes('missing-list-bq-real.md'))
+		).toBe(true);
+
+		const rendererSyntax = validateDocsSet(
+			[
+				{
+					path: 'docs/renderer-syntax.md',
+					content: [
+						'# Renderer Syntax',
+						'',
+						'[nested [bracket] label](missing-nested-bracket.md)',
+						'[balanced parens](missing(paren).md)',
+						'',
+						'- [list reference][list-ref]',
+						'',
+						'  [list-ref]: missing-list-ref.md',
+						'',
+						'<a title=\'href="missing-attribute-text.md"\'>attribute text</a>'
+					].join('\n')
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		const rendererSyntaxDead = rendererSyntax.issues
+			.filter((item) => item.code === 'dead_link')
+			.map((item) => item.message);
+		expect(rendererSyntaxDead.some((message) => message.includes('missing-nested-bracket.md'))).toBe(true);
+		expect(rendererSyntaxDead.some((message) => /missing(?:\(|%28)paren(?:\)|%29)\.md/.test(message))).toBe(true);
+		expect(rendererSyntaxDead.some((message) => message.includes('missing-list-ref.md'))).toBe(true);
+		expect(rendererSyntaxDead.some((message) => message.includes('missing-attribute-text.md'))).toBe(false);
+	});
+
+	it('guards deep/adversarial documents quickly and still validates >2000 sibling MDX tags', () => {
+		const nestedLists = Array.from(
+			{ length: 800 },
+			(_, index) => `${'  '.repeat(index)}- item ${index}`
+		).join('\n');
+		const repeatedListLine = `- `.repeat(800) + 'item\n';
+		const deepBlockquote = `${'> '.repeat(4000)}[deep](missing.md)\n`;
+		const hugeDeep = `${'> '.repeat(4000)}${'x'.repeat(1_500_000)}\n`;
+		const hugeDocument = 'x'.repeat(2_100_000);
+		const cases = [
+			{ name: '800 nested lists', content: `# Deep\n\n${nestedLists}\n`, expected: /nesting|indentation/i },
+			{ name: '800 repeated list markers', content: `# Deep\n\n${repeatedListLine}`, expected: /list nesting/i },
+			{ name: '4000 blockquotes', content: `# Deep\n\n${deepBlockquote}`, expected: /blockquote nesting/i },
+			{ name: '1.5MB line with deep blockquote', content: `# Deep\n\n${hugeDeep}`, expected: /blockquote nesting/i },
+			{ name: '>2MB document', content: `# Huge\n\n${hugeDocument}`, expected: /too large/i }
+		];
+		for (const scenario of cases) {
+			const started = performance.now();
+			const result = validateDocsSet(
+				[{ path: 'docs/deep.md', content: scenario.content }],
+				{ docsRoot: 'docs' }
+			);
+			const elapsed = performance.now() - started;
+			expect(result.ok, scenario.name).toBe(false);
+			expect(
+				result.issues.some(
+					(item) =>
+						item.code === 'invalid_markdown' &&
+						scenario.expected.test(item.message) &&
+						item.message.includes('Unable to parse Markdown structure')
+				),
+				scenario.name
+			).toBe(true);
+			expect(elapsed, `${scenario.name} took ${elapsed.toFixed(1)}ms`).toBeLessThan(2000);
+		}
+
+		const manyTagsDoc = [
+			'# Many Tags',
+			'',
+			...Array.from({ length: 2100 }, (_, index) => `<Callout>Tag ${index}</Callout>`),
+			'',
+			'[valid](#many-tags)'
+		].join('\n');
+		const tagsStarted = performance.now();
+		const manyTagsResult = validateDocsSet(
+			[{ path: 'docs/many-tags.md', content: manyTagsDoc }],
+			{ docsRoot: 'docs' }
+		);
+		const tagsElapsed = performance.now() - tagsStarted;
+		expect(manyTagsResult.ok).toBe(true);
+		expect(tagsElapsed, `2100 MDX tags took ${tagsElapsed.toFixed(1)}ms`).toBeLessThan(3000);
+
+		const nestedMdx = `# Deep MDX\n\n${'<Callout>'.repeat(100)}x${'</Callout>'.repeat(100)}\n`;
+		const nestedMdxStarted = performance.now();
+		const nestedMdxResult = validateDocsSet(
+			[{ path: 'docs/nested-mdx.md', content: nestedMdx }],
+			{ docsRoot: 'docs' }
+		);
+		const nestedMdxElapsed = performance.now() - nestedMdxStarted;
+		expect(nestedMdxResult.ok).toBe(false);
+		expect(
+			nestedMdxResult.issues.some(
+				(item) => item.code === 'invalid_markdown' && /component nesting/i.test(item.message)
+			)
+		).toBe(true);
+		expect(nestedMdxElapsed).toBeLessThan(2000);
 	});
 
 	it('runs as a standalone CLI with zero/non-zero exit codes and JSON output', async () => {

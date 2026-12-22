@@ -2007,6 +2007,7 @@ FRESH_RETRY_BODY
 			name: 'Missing Nav Pages',
 			navigation: { groups: [{ group: 'Guides', pages: ['ghost/page'] }] }
 		});
+		const storedBefore = (await findWorkspaceDocsManifestBySlug('default'))?.docsManifest ?? null;
 		const pushMock = makeMockFetch({
 			contents: { [`${REPO}:docs/docs.json`]: missingManifest }
 		});
@@ -2021,7 +2022,7 @@ FRESH_RETRY_BODY
 			),
 			{ fetchImpl: pushMock.fetchImpl, deliveryId: 'manifest-only-push' }
 		);
-		expect(push.status).toBe('processed');
+		expect(push.status).toBe('failed');
 		expect(push.ok).toBe(false);
 		expect(push.validation?.ok).toBe(false);
 		expect(
@@ -2032,6 +2033,65 @@ FRESH_RETRY_BODY
 					item.message.includes('ghost/page')
 			)
 		).toBe(true);
+		expect(push.manifest?.updated).toBe(false);
+		expect((await findWorkspaceDocsManifestBySlug('default'))?.docsManifest ?? null).toEqual(
+			storedBefore
+		);
+		expect(await getGitHubSyncState(REPO, 'main')).toBeNull();
+
+		// The failed delivery can be retried (same delivery ID) with corrected refs.
+		const validManifest = JSON.stringify({
+			name: 'Valid Nav Pages',
+			navigation: { groups: [{ group: 'Guides', pages: ['home'] }] }
+		});
+		const retryMock = makeMockFetch({
+			contents: { [`${REPO}:docs/docs.json`]: validManifest }
+		});
+		const retried = await processGitHubEvent(
+			'push',
+			pushPayload(
+				REPO,
+				'refs/heads/main',
+				'manifest-only-sha',
+				{ added: ['docs/docs.json'] },
+				{ before: 'manifest-only-base' }
+			),
+			{ fetchImpl: retryMock.fetchImpl, deliveryId: 'manifest-only-push' }
+		);
+		expect(retried.status).toBe('processed');
+		expect(retried.ok).toBe(true);
+		expect((await findWorkspaceDocsManifestBySlug('default'))?.docsManifest).toMatchObject({
+			name: 'Valid Nav Pages'
+		});
+		expect((await getGitHubSyncState(REPO, 'main'))?.lastSha).toBe('manifest-only-sha');
+
+		const combinedManifest = JSON.stringify({
+			name: 'Combined Nav Pages',
+			navigation: { groups: [{ group: 'Guides', pages: ['newpage'] }] }
+		});
+		const combinedMock = makeMockFetch({
+			contents: {
+				[`${REPO}:docs/docs.json`]: combinedManifest,
+				[`${REPO}:docs/newpage.md`]: '---\ntitle: New Page\n---\n# New Page\n'
+			}
+		});
+		const combined = await processGitHubEvent(
+			'push',
+			pushPayload(
+				REPO,
+				'refs/heads/main',
+				'manifest-combined-sha',
+				{ added: ['docs/docs.json', 'docs/newpage.md'] },
+				{ before: 'manifest-only-sha' }
+			),
+			{ fetchImpl: combinedMock.fetchImpl, deliveryId: 'manifest-combined-push' }
+		);
+		expect(combined.status).toBe('processed');
+		expect(combined.ok).toBe(true);
+		expect((await findPageByPath('newpage', 'default'))?.title).toBe('New Page');
+		expect((await findWorkspaceDocsManifestBySlug('default'))?.docsManifest).toMatchObject({
+			name: 'Combined Nav Pages'
+		});
 
 		const prMock = makeMockFetch({
 			contents: { [`${FORK_REPO}:docs/docs.json`]: missingManifest },
@@ -2155,10 +2215,31 @@ FRESH_RETRY_BODY
 			headers: { 'x-github-delivery': 'route-failed-delivery' }
 		});
 		expect(response.status).toBe(503);
-		const report = (await response.json()) as Record<string, unknown>;
+		expect(response.headers.get('cache-control')).toBe('no-store');
+		const text = await response.text();
+		expect(text).not.toContain(SECRET);
+		expect(text).not.toContain('ghp_test_token');
+		expect(text).not.toContain('compare?access_token');
+		const report = JSON.parse(text) as Record<string, unknown>;
 		expect(report.status).toBe('failed');
 		expect(report.ok).toBe(false);
+		expect(report.deliveryId).toBe('route-failed-delivery');
+		expect(String((report.errors as string[]).join(' '))).toContain('GitHub compare API returned HTTP 500');
 		expect((await getGitHubSyncState(REPO, 'main'))?.resyncRequired).toBe(true);
+		// 503 is retryable by GitHub; the failed delivery ID can be reclaimed.
+		const retried = await processGitHubEvent(
+			'push',
+			payload,
+			{
+				deliveryId: 'route-failed-delivery',
+				fetchImpl: makeMockFetch({
+					contents: { ...FRESHNESS_BASE_CONTENTS, [`${REPO}:docs/guide.md`]: UPDATED_GUIDE_MD },
+					compare: { status: 'ahead' }
+				}).fetchImpl
+			}
+		);
+		expect(retried.status).toBe('processed');
+		expect(retried.ok).toBe(true);
 	});
 
 	it('rejects >500-file push fan-out, records resync marker, blocks later small pushes until manual reset', async () => {

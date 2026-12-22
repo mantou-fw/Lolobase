@@ -439,7 +439,7 @@ export function sanitizeRenderedHtml(
 		},
 		allowedTags: ALLOWED_TAGS,
 		allowedAttributes: ALLOWED_ATTRIBUTES,
-		allowedSchemes: ['http', 'https', 'mailto'],
+		allowedSchemes: ['http', 'https', 'mailto', 'tel'],
 		allowedSchemesAppliedToAttributes: ['href', 'src'],
 		allowProtocolRelative: false,
 		allowedStyles: {

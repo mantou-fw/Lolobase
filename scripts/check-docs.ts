@@ -5,9 +5,43 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const TS_IMPORT_HOOK = typeof registerHooks === 'function';
+const PRIVATE_ENV_EXPORTS: Record<string, unknown> = {
+	WIKI_ASSETS_DIR: 'data/assets',
+	WIKI_SESSION_SECRET: '',
+	WIKI_ADMIN_PASSPHRASE: '',
+	WIKI_KROKI_URL: 'https://kroki.io',
+	DATABASE_URL: '',
+	PG_POOL_MAX: 10,
+	PG_SSL_MODE: 'disable',
+	PGVECTOR_ENABLED: true,
+	PUBLIC_SITE_URL: '',
+	OPENAPI_ALLOWED_BASE_URLS: '',
+	GITHUB_WEBHOOK_SECRET: '',
+	GITHUB_SYNC_TOKEN: '',
+	GITHUB_API_URL: 'https://api.github.com',
+	GITHUB_SYNC_REPOS_JSON: '',
+	GITHUB_SYNC_WORKSPACE_SLUG: 'default',
+	EMBEDDING_API_URL: '',
+	EMBEDDING_API_KEY: '',
+	EMBEDDING_MODEL: '',
+	EMBEDDING_DIMENSIONS: 1536,
+	READER_CHAT_API_URL: '',
+	READER_CHAT_API_KEY: '',
+	READER_CHAT_MODEL: '',
+	READER_MAX_QUESTION_CHARS: 1000,
+	READER_RAG_ENABLED: false
+};
+const PRIVATE_ENV_URL = `data:text/javascript,${encodeURIComponent(
+	Object.entries(PRIVATE_ENV_EXPORTS)
+		.map(([name, value]) => `export const ${name} = ${JSON.stringify(value)};`)
+		.join('\n')
+)}`;
 if (TS_IMPORT_HOOK) {
 	registerHooks({
 		resolve(specifier, context, nextResolve) {
+			if (specifier === '$app/env/private') {
+				return { url: PRIVATE_ENV_URL, shortCircuit: true };
+			}
 			if (
 				specifier.endsWith('.js') &&
 				context.parentURL?.endsWith('.ts')

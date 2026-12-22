@@ -969,8 +969,17 @@ async function handlePush(
 	for (const filePath of changes.removed) removedFiles.push(filePath);
 
 	let manifestFile: { path: string; content: string } | null = null;
+	let pendingManifest: {
+		path: string;
+		parsedJson: unknown;
+		unchanged: boolean;
+	} | null = null;
+	const removedOps: Array<{ filePath: string; pagePath: string }> = [];
+	const markdownUpserts: Array<{ filePath: string; pagePath: string; content: string }> = [];
+	const openApiSynced: string[] = [];
 
-	// Process manifest first so invalid manifests are never persisted.
+	// Fetch and schema-validate the manifest first, but do not persist it until
+	// all candidate pages and page-reference checks have passed.
 	for (const [filePath] of upsertFiles) {
 		if (!manifestCandidates.includes(filePath)) continue;
 		try {
@@ -1020,28 +1029,11 @@ async function handlePush(
 			const currentRow = await findWorkspaceDocsManifestBySlug(workspace.slug);
 			const current = normalizeStoredDocsManifest(currentRow?.docsManifest);
 			const unchanged = current !== null && stableJson(current) === stableJson(validManifest);
-			if (!unchanged) {
-				try {
-					await importWorkspaceDocsManifest(workspace.slug, parsedJson);
-				} catch (error) {
-					const message = error instanceof Error ? error.message : 'manifest import failed';
-					operationFailures.push(`${manifestFile.path}: ${message}`);
-					report.manifest = {
-						path: manifestFile.path,
-						updated: false,
-						errors: [message]
-					};
-					manifestFile = null;
-				}
-			}
-			if (manifestFile) {
-				report.files.synced.push(manifestFile.path);
-				report.manifest = {
-					path: manifestFile.path,
-					updated: !unchanged,
-					errors: []
-				};
-			}
+			pendingManifest = {
+				path: manifestFile.path,
+				parsedJson,
+				unchanged
+			};
 		}
 	}
 
@@ -1066,13 +1058,7 @@ async function handlePush(
 			continue;
 		}
 		removedPagePaths.add(pagePath);
-		try {
-			await unpublishRemovedPage(filePath, pagePath, workspace.slug, repoFullName, sha, report);
-		} catch (error) {
-			const message = error instanceof Error ? error.message : 'removal failed';
-			operationFailures.push(`${filePath}: ${message}`);
-			report.errors.push(`Failed to unpublish ${filePath}: ${message}`);
-		}
+		removedOps.push({ filePath, pagePath });
 	}
 
 	for (const [filePath] of upsertFiles) {
@@ -1097,20 +1083,7 @@ async function handlePush(
 				continue;
 			}
 			validationFiles.push({ path: filePath, content });
-			try {
-				await syncPageFromDocsFile(
-					{ path: filePath, content },
-					pagePath,
-					workspace.slug,
-					repoFullName,
-					sha,
-					report
-				);
-			} catch (error) {
-				const message = error instanceof Error ? error.message : 'page write failed';
-				operationFailures.push(`${filePath}: ${message}`);
-				report.errors.push(`Failed to write ${filePath}: ${message}`);
-			}
+			markdownUpserts.push({ filePath, pagePath, content });
 			continue;
 		}
 		if (isOpenApiCandidatePath(filePath)) {
@@ -1124,7 +1097,7 @@ async function handlePush(
 				);
 				if (isOpenApiSpecPath(filePath, content)) {
 					validationFiles.push({ path: filePath, content });
-					report.files.synced.push(filePath);
+					openApiSynced.push(filePath);
 				} else {
 					report.files.ignored.push(filePath);
 				}
@@ -1144,9 +1117,102 @@ async function handlePush(
 		validationFiles,
 		removedPagePaths
 	);
+	const manifestRefIssues = pendingManifest
+		? (report.validation?.issues ?? []).filter(
+				(item) => item.path === pendingManifest!.path && item.code === 'invalid_manifest'
+			)
+		: [];
+	if (pendingManifest && manifestRefIssues.length > 0) {
+		report.manifest = {
+			path: pendingManifest.path,
+			updated: false,
+			errors: manifestRefIssues.map((item) => item.message)
+		};
+	}
 	if (report.manifest?.errors.length) report.errors.push(...report.manifest.errors);
 	reportValidationErrors(report);
-	const finalized = finalizeReport(report);
+	let finalized = finalizeReport(report);
+
+	if (operationFailures.length > 0) {
+		const reason = `GitHub sync file operation failed: ${operationFailures[0]}`;
+		await markGitHubSyncResyncRequired({
+			repo: repoFullName,
+			branch,
+			resyncSha: sha,
+			reason
+		});
+		finalized.status = 'failed';
+		finalized.ok = false;
+		return finalized;
+	}
+	if (pendingManifest && manifestRefIssues.length > 0) {
+		// Manifest page-reference validation failed: do not persist the manifest,
+		// do not mutate pages, and do not advance sync state. Delivery fails and
+		// can be retried with the same failed delivery ID.
+		finalized.status = 'failed';
+		finalized.ok = false;
+		return finalized;
+	}
+
+	report.files.synced.push(...openApiSynced);
+	if (pendingManifest) {
+		if (!pendingManifest.unchanged) {
+			try {
+				await importWorkspaceDocsManifest(workspace.slug, pendingManifest.parsedJson);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : 'manifest import failed';
+				operationFailures.push(`${pendingManifest.path}: ${message}`);
+				report.manifest = {
+					path: pendingManifest.path,
+					updated: false,
+					errors: [message]
+				};
+				pendingManifest = null;
+			}
+		}
+		if (pendingManifest) {
+			report.files.synced.push(pendingManifest.path);
+			report.manifest = {
+				path: pendingManifest.path,
+				updated: !pendingManifest.unchanged,
+				errors: []
+			};
+		}
+	}
+
+	for (const operation of removedOps) {
+		try {
+			await unpublishRemovedPage(
+				operation.filePath,
+				operation.pagePath,
+				workspace.slug,
+				repoFullName,
+				sha,
+				report
+			);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : 'removal failed';
+			operationFailures.push(`${operation.filePath}: ${message}`);
+			report.errors.push(`Failed to unpublish ${operation.filePath}: ${message}`);
+		}
+	}
+	for (const upsert of markdownUpserts) {
+		try {
+			await syncPageFromDocsFile(
+				{ path: upsert.filePath, content: upsert.content },
+				upsert.pagePath,
+				workspace.slug,
+				repoFullName,
+				sha,
+				report
+			);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : 'page write failed';
+			operationFailures.push(`${upsert.filePath}: ${message}`);
+			report.errors.push(`Failed to write ${upsert.filePath}: ${message}`);
+		}
+	}
+	finalized = finalizeReport(report);
 	if (operationFailures.length > 0) {
 		const reason = `GitHub sync file operation failed: ${operationFailures[0]}`;
 		await markGitHubSyncResyncRequired({
