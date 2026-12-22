@@ -214,7 +214,7 @@ export async function deletePage(
 
 	// PG cascades outbound links, versions, tags; inbound links become broken
 	// via page_links.target_page_id ON DELETE SET NULL.
-	await deleteCommentsByPageId(existing.id);
+	await deleteCommentsByPageId(existing.id, workspaceId);
 	await deletePageById(existing.id, workspaceId);
 	return { deletedPath: pagePath };
 }

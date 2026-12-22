@@ -6,6 +6,7 @@ import {
 	index,
 	integer,
 	jsonb,
+	numeric,
 	pgTable,
 	primaryKey,
 	text,
@@ -539,6 +540,8 @@ export const kanbanColumns = pgTable(
 		boardId: uuid('board_id')
 			.notNull()
 			.references(() => kanbanBoards.id, { onDelete: 'cascade' }),
+		/** Stable external column key used by the UI, e.g. 'todo', 'doing', 'done'. */
+		key: text('key').notNull(),
 		title: text('title').notNull(),
 		color: text('color').notNull().default('sky'),
 		wipLimit: integer('wip_limit').notNull().default(0),
@@ -547,6 +550,7 @@ export const kanbanColumns = pgTable(
 		updatedAt: timestampWithTimezone('updated_at').notNull().defaultNow()
 	},
 	(t) => [
+		uniqueIndex('kanban_columns_board_key_unique').on(t.boardId, t.key),
 		index('kanban_columns_workspace_idx').on(t.workspaceId),
 		index('kanban_columns_board_position_idx').on(t.boardId, t.position)
 	]
@@ -565,7 +569,10 @@ export const kanbanTasks = pgTable(
 		columnId: uuid('column_id')
 			.notNull()
 			.references(() => kanbanColumns.id, { onDelete: 'cascade' }),
-		position: integer('position').notNull().default(0),
+		/** Fractional rank (numeric) so a single task move updates one row; rebalanced before precision exhaustion. */
+		position: numeric('position', { precision: 24, scale: 12, mode: 'number' })
+			.notNull()
+			.default(0),
 		title: text('title').notNull(),
 		description: text('description').notNull().default(''),
 		priority: text('priority').notNull().default('medium'),

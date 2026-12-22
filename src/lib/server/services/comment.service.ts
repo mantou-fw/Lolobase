@@ -39,7 +39,7 @@ export async function getPageCommentThreads(
 ): Promise<CommentThread[]> {
 	const page = await findPageByPath(pagePath, workspaceId);
 	if (!page) return [];
-	const comments = await listCommentsByPageId(page.id);
+	const comments = await listCommentsByPageId(page.id, workspaceId);
 	return groupIntoThreads(comments);
 }
 
@@ -61,7 +61,7 @@ export async function addPageComment(
 	}
 
 	if (input.parentId) {
-		const parent = await findCommentById(input.parentId);
+		const parent = await findCommentById(input.parentId, workspaceId);
 		if (!parent || parent.pageId !== page.id) {
 			throw new Error('Parent comment not found');
 		}
@@ -82,16 +82,18 @@ export async function addPageComment(
 
 export async function toggleCommentResolved(
 	commentId: string,
-	resolved: boolean
+	resolved: boolean,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<PageComment> {
-	return setCommentResolvedFlag(commentId, resolved);
+	return setCommentResolvedFlag(commentId, resolved, workspaceId);
 }
 
 export async function removeComment(
 	commentId: string,
-	actor: CommentActor
+	actor: CommentActor,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<{ deletedId: string }> {
-	const existing = await findCommentById(commentId);
+	const existing = await findCommentById(commentId, workspaceId);
 	if (!existing) throw new Error('Comment not found');
 
 	const canModerate =
@@ -100,6 +102,6 @@ export async function removeComment(
 		throw new Error('Only the author or a moderator can delete this comment');
 	}
 
-	await deleteCommentAndReplies(existing.id);
+	await deleteCommentAndReplies(existing.id, workspaceId);
 	return { deletedId: existing.id };
 }

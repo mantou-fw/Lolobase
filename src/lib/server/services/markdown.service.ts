@@ -3,6 +3,7 @@ import { rewriteWikiLinksToMarkdown } from '../../domain/page/page-links.js';
 import { slugifyTitle } from '../../domain/page/page-path.js';
 import type { PageTocItem } from '../../domain/page/page.types.js';
 import { sanitizeRenderedHtml } from '../security/sanitizer.js';
+import { isValidUuid } from '../db/record-id.js';
 import {
 	encodeKrokiPayload,
 	normalizeKrokiType,
@@ -78,16 +79,30 @@ function renderSpecialCodeBlock(langRaw: string | undefined, text: string): stri
 
 	if (lang === 'kanban') {
 		const trimmed = text.trim();
-		if (trimmed.startsWith('kanban_board:')) {
-			return `<div class="wiki-embed wiki-kanban" data-embed-type="kanban" data-kanban-board-id="${escapeHtml(trimmed)}"></div>\n`;
+		const candidate = trimmed.startsWith('kanban_board:')
+			? trimmed.slice('kanban_board:'.length)
+			: trimmed;
+		const boardId = isValidUuid(candidate)
+			? candidate
+			: trimmed.startsWith('kanban_board:')
+				? trimmed
+				: '';
+		if (boardId) {
+			return `<div class="wiki-embed wiki-kanban" data-embed-type="kanban" data-kanban-board-id="${escapeHtml(boardId)}"></div>\n`;
 		}
 		return null;
 	}
 
 	if (lang === 'note') {
 		const trimmed = text.trim();
-		if (trimmed.startsWith('note:')) {
-			return `<div class="wiki-embed wiki-note" data-embed-type="note" data-note-id="${escapeHtml(trimmed)}"></div>\n`;
+		const candidate = trimmed.startsWith('note:') ? trimmed.slice('note:'.length) : trimmed;
+		const noteId = isValidUuid(candidate)
+			? candidate
+			: trimmed.startsWith('note:')
+				? trimmed
+				: '';
+		if (noteId) {
+			return `<div class="wiki-embed wiki-note" data-embed-type="note" data-note-id="${escapeHtml(noteId)}"></div>\n`;
 		}
 		return null;
 	}

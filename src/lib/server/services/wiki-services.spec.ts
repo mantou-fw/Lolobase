@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { renderExcalidrawSceneToSvg } from '../../domain/drawing/excalidraw-svg.js';
-import { closeDb } from '../db/surreal/client.js';
 import { closeTestDatabase, resetTestDatabase } from '../db/test-helpers.js';
 import {
 	getPendingProposalCount,
@@ -85,16 +84,12 @@ import {
 	updateWorkspace
 } from './workspace.service.js';
 
-describe('embedded SurrealDB wiki services integration', () => {
+describe('PostgreSQL wiki services integration', () => {
 	beforeAll(async () => {
-		process.env.WIKI_DB_URL = 'mem://';
-		await closeDb();
 		await resetTestDatabase();
 	});
 
 	afterAll(async () => {
-		await closeDb();
-		delete process.env.WIKI_DB_URL;
 		await closeTestDatabase();
 	});
 
@@ -850,7 +845,7 @@ describe('embedded SurrealDB wiki services integration', () => {
 		// Move t2 to Doing column at index 0
 		const moved = await moveTask({ id: t2.id, targetColumnId: 'doing', targetIndex: 0 }, 'default');
 		expect(moved.tasks.find((t) => t.id === t2.id)?.columnId).toBe('doing');
-		expect(moved.tasks.find((t) => t.id === t1.id)?.position).toBe(0);
+		expect(moved.tasks.find((t) => t.id === t1.id)?.position).toBe(1000);
 
 		// Update task details
 		const updatedTask = await updateTask(

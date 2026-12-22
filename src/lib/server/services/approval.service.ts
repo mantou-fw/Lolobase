@@ -89,7 +89,7 @@ export async function reviewEditProposal(
 	reviewer: ApprovalActor,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<EditProposal> {
-	const proposal = await findProposalById(input.proposalId);
+	const proposal = await findProposalById(input.proposalId, workspaceId);
 	if (!proposal || proposal.workspaceId !== workspaceId) {
 		throw new Error('Edit proposal not found');
 	}
@@ -116,14 +116,17 @@ export async function reviewEditProposal(
 		);
 	}
 
-	const updated = await updateProposalReviewStatus({
-		proposalId: proposal.id,
-		status: input.decision === 'approve' ? 'approved' : 'rejected',
-		reviewerId: reviewer.id,
-		reviewerName: reviewer.name,
-		reviewNote: input.reviewNote,
-		reviewedAt: now
-	});
+	const updated = await updateProposalReviewStatus(
+		{
+			proposalId: proposal.id,
+			status: input.decision === 'approve' ? 'approved' : 'rejected',
+			reviewerId: reviewer.id,
+			reviewerName: reviewer.name,
+			reviewNote: input.reviewNote,
+			reviewedAt: now
+		},
+		workspaceId
+	);
 
 	return hydrateProposal(updated);
 }

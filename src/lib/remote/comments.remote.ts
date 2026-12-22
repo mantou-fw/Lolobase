@@ -30,10 +30,12 @@ export const createCommentCommand = command(createCommentSchema, async (input) =
 
 export const resolveCommentCommand = command(resolveCommentSchema, async ({ commentId, resolved }) => {
 	await assertPermission('comments:write');
-	return toggleCommentResolved(commentId, resolved);
+	const workspace = await resolveActiveWorkspaceSlug();
+	return toggleCommentResolved(commentId, resolved, workspace);
 });
 
 export const deleteCommentCommand = command(deleteCommentSchema, async ({ commentId }) => {
 	const actor = await assertPermission('comments:write');
-	return removeComment(commentId, actor);
+	const workspace = await resolveActiveWorkspaceSlug();
+	return removeComment(commentId, actor, workspace);
 });

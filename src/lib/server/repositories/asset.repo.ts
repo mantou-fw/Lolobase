@@ -1,23 +1,14 @@
+import { desc, eq, sql } from 'drizzle-orm';
 import type { AssetItem, AssetKind } from '../../domain/asset/asset.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
-import { getDb } from '../db/surreal/bootstrap.js';
-import { runQuery } from '../db/surreal/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/surreal/record-id.js';
+import { getDb } from '../db/bootstrap.js';
+import { isValidUuid } from '../db/record-id.js';
+import { assets, workspaces, type AssetRow as AssetTableRow } from '../db/schema.js';
+import { findWorkspaceScope, openWorkspaceScope } from './workspace-scope.js';
 
 export interface AssetRow extends AssetItem {
 	workspaceId: string;
 	storedName: string;
-}
-
-interface RawAssetRecord {
-	id: unknown;
-	workspace_id?: string;
-	file_name: string;
-	stored_name: string;
-	mime_type: string;
-	kind: string;
-	size_bytes: number;
-	created_at?: unknown;
 }
 
 export interface InsertAssetInput {
@@ -28,6 +19,7 @@ export interface InsertAssetInput {
 	kind: AssetKind;
 	sizeBytes: number;
 	createdAt: string;
+	uploadedBy?: string;
 }
 
 function toAssetKind(raw: string): AssetKind {
@@ -35,18 +27,17 @@ function toAssetKind(raw: string): AssetKind {
 	return 'other';
 }
 
-function mapRawToAssetRow(raw: RawAssetRecord): AssetRow {
-	const id = toIdString(raw.id);
+function mapRowToAssetRow(row: AssetTableRow, workspaceSlug: string): AssetRow {
 	return {
-		id,
-		workspaceId: raw.workspace_id || DEFAULT_WORKSPACE_SLUG,
-		fileName: raw.file_name,
-		storedName: raw.stored_name,
-		mimeType: raw.mime_type,
-		kind: toAssetKind(raw.kind),
-		sizeBytes: Number(raw.size_bytes ?? 0),
-		url: `/_api/assets/${encodeURIComponent(id)}`,
-		createdAt: toIsoString(raw.created_at)
+		id: row.id,
+		workspaceId: workspaceSlug,
+		fileName: row.fileName,
+		storedName: row.storedName,
+		mimeType: row.mimeType,
+		kind: toAssetKind(row.kind),
+		sizeBytes: Number(row.sizeBytes ?? 0),
+		url: `/_api/assets/${encodeURIComponent(row.id)}`,
+		createdAt: row.createdAt.toISOString()
 	};
 }
 
@@ -65,64 +56,76 @@ export function toPublicAsset(row: AssetRow): AssetItem {
 export async function listAssets(
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<AssetRow[]> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawAssetRecord[]]>(
-		db,
-		'SELECT * FROM asset WHERE workspace_id = $ws ORDER BY created_at DESC;',
-		{ ws: workspaceId }
-	);
-	return (rows ?? []).map(mapRawToAssetRow);
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return [];
+	const rows = await db
+		.select()
+		.from(assets)
+		.where(eq(assets.workspaceId, wsUuid))
+		.orderBy(desc(assets.createdAt));
+	return rows.map((row) => mapRowToAssetRow(row, workspaceId));
 }
 
 export async function countAssetsByWorkspace(): Promise<Map<string, number>> {
 	const db = await getDb();
-	const [rows] = await runQuery<[Array<{ workspace_id?: string }>]>(
-		db,
-		'SELECT workspace_id FROM asset;'
-	);
+	const rows = await db
+		.select({ slug: workspaces.slug, count: sql<number>`count(${assets.id})::int` })
+		.from(assets)
+		.innerJoin(workspaces, eq(assets.workspaceId, workspaces.id))
+		.groupBy(workspaces.slug);
 	const counts = new Map<string, number>();
-	for (const row of rows ?? []) {
-		const ws = row.workspace_id || DEFAULT_WORKSPACE_SLUG;
-		counts.set(ws, (counts.get(ws) ?? 0) + 1);
-	}
+	for (const row of rows) counts.set(row.slug, Number(row.count));
 	return counts;
 }
 
-export async function findAssetById(assetId: string): Promise<AssetRow | null> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawAssetRecord[]]>(db, 'SELECT * FROM $id LIMIT 1;', {
-		id: toRecordId(assetId)
-	});
-	const first = rows?.[0];
-	return first ? mapRawToAssetRow(first) : null;
+export async function findAssetById(
+	assetId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<AssetRow | null> {
+	if (!isValidUuid(assetId)) return null;
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return null;
+	const [row] = await db
+		.select()
+		.from(assets)
+		.where(sql`${assets.workspaceId} = ${wsUuid} AND ${assets.id} = ${assetId}`)
+		.limit(1);
+	return row ? mapRowToAssetRow(row, workspaceId) : null;
 }
 
 export async function insertAsset(input: InsertAssetInput): Promise<AssetRow> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawAssetRecord[]]>(
-		db,
-		`CREATE asset SET
-			workspace_id = $workspaceId,
-			file_name = $fileName,
-			stored_name = $storedName,
-			mime_type = $mimeType,
-			kind = $kind,
-			size_bytes = $sizeBytes,
-			created_at = $createdAt
-		RETURN AFTER;`,
-		{ ...input }
-	);
-	const created = rows?.[0];
+	const { db, workspaceId: wsUuid } = await openWorkspaceScope(input.workspaceId);
+	const [created] = await db
+		.insert(assets)
+		.values({
+			workspaceId: wsUuid,
+			fileName: input.fileName,
+			storedName: input.storedName,
+			mimeType: input.mimeType,
+			kind: toAssetKind(input.kind),
+			sizeBytes: input.sizeBytes,
+			uploadedBy: input.uploadedBy && isValidUuid(input.uploadedBy) ? input.uploadedBy : null,
+			createdAt: new Date(input.createdAt)
+		})
+		.returning();
 	if (!created) throw new Error('Failed to create asset record');
-	return mapRawToAssetRow(created);
+	return mapRowToAssetRow(created, input.workspaceId);
 }
 
-export async function deleteAssetById(assetId: string): Promise<void> {
-	const db = await getDb();
-	await runQuery(db, 'DELETE $id;', { id: toRecordId(assetId) });
+export async function deleteAssetById(
+	assetId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<void> {
+	if (!isValidUuid(assetId)) return;
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return;
+	await db
+		.delete(assets)
+		.where(sql`${assets.workspaceId} = ${wsUuid} AND ${assets.id} = ${assetId}`);
 }
 
 export async function deleteAssetsByWorkspace(workspaceId: string): Promise<void> {
-	const db = await getDb();
-	await runQuery(db, 'DELETE asset WHERE workspace_id = $ws;', { ws: workspaceId });
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return;
+	await db.delete(assets).where(eq(assets.workspaceId, wsUuid));
 }

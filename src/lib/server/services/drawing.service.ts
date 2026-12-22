@@ -20,8 +20,11 @@ export async function listWorkspaceDrawings(
 	return listDrawings(workspaceId);
 }
 
-export async function getDrawingDetail(drawingId: string): Promise<DrawingDetail | null> {
-	return findDrawingById(drawingId);
+export async function getDrawingDetail(
+	drawingId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<DrawingDetail | null> {
+	return findDrawingById(drawingId, workspaceId);
 }
 
 export async function createDrawing(
@@ -48,30 +51,33 @@ export async function updateDrawing(
 	input: UpdateDrawingInput,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<DrawingDetail> {
-	const existing = await findDrawingById(input.id);
+	const existing = await findDrawingById(input.id, workspaceId);
 	if (!existing || existing.workspaceId !== workspaceId) {
 		throw new Error('Drawing not found in active workspace');
 	}
 
 	const scene = parseExcalidrawScene(input.sceneJson);
-	return updateDrawingRecord({
-		id: existing.id,
-		title: input.title,
-		description: input.description,
-		sceneJson: JSON.stringify(scene),
-		elementCount: scene.elements.length,
-		now: new Date().toISOString()
-	});
+	return updateDrawingRecord(
+		{
+			id: existing.id,
+			title: input.title,
+			description: input.description,
+			sceneJson: JSON.stringify(scene),
+			elementCount: scene.elements.length,
+			now: new Date().toISOString()
+		},
+		workspaceId
+	);
 }
 
 export async function deleteDrawing(
 	drawingId: string,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<{ deletedId: string }> {
-	const existing = await findDrawingById(drawingId);
+	const existing = await findDrawingById(drawingId, workspaceId);
 	if (!existing || existing.workspaceId !== workspaceId) {
 		throw new Error('Drawing not found in active workspace');
 	}
-	await deleteDrawingById(existing.id);
+	await deleteDrawingById(existing.id, workspaceId);
 	return { deletedId: existing.id };
 }

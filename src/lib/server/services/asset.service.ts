@@ -72,8 +72,11 @@ export async function saveUploadedAsset(
 	return toPublicAsset(created);
 }
 
-export async function readAssetBinary(assetId: string): Promise<AssetBinaryResult | null> {
-	const row = await findAssetById(assetId);
+export async function readAssetBinary(
+	assetId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<AssetBinaryResult | null> {
+	const row = await findAssetById(assetId, workspaceId);
 	if (!row) return null;
 
 	const { assetsDir } = getServerConfig();
@@ -92,18 +95,18 @@ export async function readAssetBinary(assetId: string): Promise<AssetBinaryResul
 
 export async function removeAsset(
 	assetId: string,
-	workspaceId?: string
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<{ deletedId: string }> {
-	const row = await findAssetById(assetId);
+	const row = await findAssetById(assetId, workspaceId);
 	if (!row) throw new Error('Asset not found');
-	if (workspaceId && row.workspaceId !== workspaceId) {
+	if (row.workspaceId !== workspaceId) {
 		throw new Error('Asset does not belong to the active workspace');
 	}
 
 	const { assetsDir } = getServerConfig();
 	const targetPath = resolveSafeAssetPath(assetsDir, row.storedName);
 	await fs.rm(targetPath, { force: true });
-	await deleteAssetById(row.id);
+	await deleteAssetById(row.id, workspaceId);
 
 	return { deletedId: row.id };
 }

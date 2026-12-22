@@ -15,6 +15,13 @@
       "when": 1797906503387,
       "tag": "0001_p0b_page_links_and_search_vector",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797907477940,
+      "tag": "0002_p1_kanban_columns_key_fractional_rank",
+      "breakpoints": true
     }
   ]
 }
