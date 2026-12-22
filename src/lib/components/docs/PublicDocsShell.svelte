@@ -3,16 +3,26 @@
 	import type { Snippet } from 'svelte';
 	import { BookOpen, ExternalLink, Menu } from '@lucide/svelte';
 	import ThemeToggle from '#lib/components/shared/ThemeToggle.svelte';
+	import ReaderAssistant from '#lib/components/docs/ReaderAssistant.svelte';
 	import type { PublicDocsShell } from '#lib/domain/docs/public-docs.types.js';
 
 	interface Props {
 		shell: PublicDocsShell;
 		workspaceSlug: string;
 		isAuthenticated?: boolean;
+		readerEnabled?: boolean;
+		readerMaxQuestionChars?: number;
 		children: Snippet;
 	}
 
-	let { shell, workspaceSlug, isAuthenticated = false, children }: Props = $props();
+	let {
+		shell,
+		workspaceSlug,
+		isAuthenticated = false,
+		readerEnabled = false,
+		readerMaxQuestionChars = 1000,
+		children
+	}: Props = $props();
 
 	let currentPath = $derived(page.url.pathname);
 	let versionQuery = $derived(page.url.searchParams.get('version') ?? '');
@@ -206,4 +216,6 @@
 			</div>
 		</div>
 	</footer>
+
+	<ReaderAssistant {workspaceSlug} enabled={readerEnabled} maxQuestionChars={readerMaxQuestionChars} />
 </div>

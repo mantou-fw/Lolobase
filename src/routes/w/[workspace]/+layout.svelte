@@ -10,6 +10,8 @@
 		shell={data.docsShell}
 		workspaceSlug={data.docsShell.workspaceSlug}
 		isAuthenticated={data.isAuthenticated}
+		readerEnabled={data.reader?.enabled ?? false}
+		readerMaxQuestionChars={data.reader?.maxQuestionChars ?? 1000}
 	>
 		{@render children()}
 	</PublicDocsShell>

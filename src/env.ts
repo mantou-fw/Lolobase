@@ -101,5 +101,50 @@ export const variables = defineEnvVars({
 		public: false,
 		schema: optionalString('default'),
 		description: 'Default workspace slug for GitHub sync when a repository mapping omits workspaceSlug'
+	},
+	EMBEDDING_API_URL: {
+		public: false,
+		schema: optionalString(''),
+		description: 'OpenAI-compatible embeddings endpoint URL (empty disables Reader indexing/ask)'
+	},
+	EMBEDDING_API_KEY: {
+		public: false,
+		schema: optionalString(''),
+		description: 'Optional bearer key for the embeddings endpoint (local servers may omit)'
+	},
+	EMBEDDING_MODEL: {
+		public: false,
+		schema: optionalString(''),
+		description: 'Embedding model name used by the OpenAI-compatible embeddings endpoint'
+	},
+	EMBEDDING_DIMENSIONS: {
+		public: false,
+		schema: optionalPositiveInt(1536),
+		description: 'Embedding vector dimensions (must match doc_chunks.embedding: 1536)'
+	},
+	READER_CHAT_API_URL: {
+		public: false,
+		schema: optionalString(''),
+		description: 'OpenAI-compatible chat completions endpoint URL for the Reader Assistant'
+	},
+	READER_CHAT_API_KEY: {
+		public: false,
+		schema: optionalString(''),
+		description: 'Optional bearer key for the Reader Assistant chat endpoint'
+	},
+	READER_CHAT_MODEL: {
+		public: false,
+		schema: optionalString(''),
+		description: 'Chat model name used by the Reader Assistant'
+	},
+	READER_MAX_QUESTION_CHARS: {
+		public: false,
+		schema: optionalPositiveInt(1000),
+		description: 'Maximum Reader Assistant / handoff question length in characters'
+	},
+	READER_RAG_ENABLED: {
+		public: false,
+		schema: optionalBoolean(false),
+		description: 'Enable the public Reader Assistant (requires both embedding and chat providers)'
 	}
 });

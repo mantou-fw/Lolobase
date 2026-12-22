@@ -43,6 +43,13 @@
       "when": 1797928439497,
       "tag": "0005_phase6a_approval_source_metadata",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797929776800,
+      "tag": "0006_phase6b_reader_analytics",
+      "breakpoints": true
     }
   ]
 }

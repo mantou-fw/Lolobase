@@ -38,10 +38,70 @@ if (!/test/i.test(dbName)) {
 const checks = [];
 let authCookie = '';
 let lastAuthCookieHeader = '';
+let ragHandoffReferenceId = '';
 let serverProcess = null;
 let serverLogs = '';
 let assetsDir = '';
 let krokiServer = null;
+let providerServer = null;
+
+function smokeEmbedding(text) {
+  const vector = new Array(1536).fill(0);
+  const lower = String(text || '').toLowerCase();
+  let index = 2;
+  if (
+    lower.includes('edited by smoke-test') ||
+    lower.includes('what did smoke-test edit') ||
+    lower.includes('smoke-test edit')
+  ) {
+    index = 0;
+  } else if (lower.includes('api')) {
+    index = 1;
+  }
+  vector[index] = 1;
+  return vector;
+}
+
+function startFakeProviderServer() {
+  const server = http.createServer((request, response) => {
+    let raw = '';
+    request.on('data', (chunk) => {
+      raw += chunk;
+      if (raw.length > 1_000_000) request.destroy();
+    });
+    request.on('end', () => {
+      let body = {};
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        body = {};
+      }
+      if ((request.url || '').startsWith('/v1/embeddings')) {
+        const inputs = Array.isArray(body.input) ? body.input : [body.input];
+        const data = inputs.map((item, index) => ({
+          index,
+          embedding: smokeEmbedding(item)
+        }));
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ data }));
+        return;
+      }
+      if ((request.url || '').startsWith('/v1/chat/completions')) {
+        const messages = Array.isArray(body.messages) ? body.messages : [];
+        const userText = messages.map((item) => String(item?.content || '')).join('\n').toLowerCase();
+        const content = userText.includes('unanswered-smoke')
+          ? 'INSUFFICIENT_CONTEXT'
+          : 'The smoke page was edited by smoke-test [1].';
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ choices: [{ message: { content } }] }));
+        return;
+      }
+      response.writeHead(404, { 'content-type': 'application/json' });
+      response.end('{}');
+    });
+  });
+  return server;
+}
 
 function log(message) {
   console.log(`[smoke] ${message}`);
@@ -127,6 +187,22 @@ function stopServer() {
   serverProcess = null;
 }
 
+function runCommandAsync(command, args, options) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.on('data', (chunk) => {
+      stdout += chunk.toString();
+    });
+    child.stderr?.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
+    child.on('error', reject);
+    child.on('close', (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
 function updateCookieFromResponse(response) {
   const cookies =
     typeof response.headers.getSetCookie === 'function'
@@ -171,6 +247,24 @@ async function main() {
   });
   const krokiPort = krokiServer.address().port;
   const fakeKrokiUrl = `http://127.0.0.1:${krokiPort}`;
+  providerServer = startFakeProviderServer();
+  await new Promise((resolve, reject) => {
+    providerServer.once('error', reject);
+    providerServer.listen(0, '127.0.0.1', resolve);
+  });
+  const providerPort = providerServer.address().port;
+  const fakeProviderUrl = `http://127.0.0.1:${providerPort}`;
+  const providerEnv = {
+    EMBEDDING_API_URL: `${fakeProviderUrl}/v1/embeddings`,
+    EMBEDDING_API_KEY: '',
+    EMBEDDING_MODEL: 'smoke-embed',
+    EMBEDDING_DIMENSIONS: '1536',
+    READER_CHAT_API_URL: `${fakeProviderUrl}/v1/chat/completions`,
+    READER_CHAT_API_KEY: 'smoke-chat-key',
+    READER_CHAT_MODEL: 'smoke-chat',
+    READER_MAX_QUESTION_CHARS: '500',
+    READER_RAG_ENABLED: 'true'
+  };
   const port = await getFreePort();
   const base = `http://127.0.0.1:${port}`;
   const testWebhookSecret = 'smoke-test-webhook-secret';
@@ -179,6 +273,7 @@ async function main() {
     DATABASE_URL: databaseUrl,
     WIKI_ASSETS_DIR: assetsDir,
     WIKI_KROKI_URL: fakeKrokiUrl,
+    ...providerEnv,
     GITHUB_WEBHOOK_SECRET: testWebhookSecret,
     GITHUB_SYNC_REPOS_JSON: JSON.stringify({
       'smoke/docs': { workspaceSlug: 'default', branches: ['main'], docsRoot: 'docs' }
@@ -881,6 +976,112 @@ async function main() {
     assert(!searchExcludedText.includes('Smoke Excluded Page'), 'public docs search leaked excluded page');
   });
 
+  // 6d. Phase 6B Reader Assistant reindex + RAG ask/citations/unanswered/handoff.
+  await check('Phase 6B Reader Assistant RAG, citations, unanswered, handoff', async () => {
+    const reindex = await runCommandAsync(
+      pnpmCommand,
+      ['run', 'docs:reindex', '--workspace', 'default', '--format', 'json'],
+      {
+        cwd: ROOT,
+        env: { ...process.env, DATABASE_URL: databaseUrl, ...providerEnv },
+        shell: isWindows
+      }
+    );
+    assert(
+      reindex.status === 0,
+      `docs:reindex exited ${reindex.status}: ${(reindex.stderr || reindex.stdout || '').trim().slice(0, 400)}`
+    );
+    const reindexReport = JSON.parse(reindex.stdout || '{}');
+    assert(
+      reindexReport.mode === 'full' && reindexReport.pagesTotal > 0,
+      `docs:reindex report unexpected: ${JSON.stringify(reindexReport)}`
+    );
+    assert(
+      reindexReport.chunksInserted > 0,
+      `docs:reindex inserted no chunks: ${JSON.stringify(reindexReport)}`
+    );
+
+    const publicPage = await fetch(`${base}/w/default/smoke/postgresql`);
+    assert(publicPage.status === 200, `public docs page for reader expected 200, got ${publicPage.status}`);
+    const publicHtml = await publicPage.text();
+    assert(
+      publicHtml.includes('Ask Docs') || publicHtml.includes('Reader Assistant'),
+      'public docs page missing Reader Assistant widget'
+    );
+    assert(!publicHtml.includes('smoke-chat-key'), 'public docs page leaked provider key');
+
+    const askResponse = await fetch(`${base}/w/default/_api/reader/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: 'What did smoke-test edit?' })
+    });
+    assert(askResponse.status === 200, `reader ask expected 200, got ${askResponse.status}`);
+    const askJson = await askResponse.json();
+    assert(
+      askJson.status === 'answered' && askJson.answered === true,
+      `reader ask did not answer: ${JSON.stringify(askJson)}`
+    );
+    assert(
+      Array.isArray(askJson.citations) && askJson.citations.length > 0,
+      'reader ask missing citations'
+    );
+    assert(
+      askJson.citations.some((citation) => String(citation.url).startsWith('/w/default/smoke/postgresql')),
+      `reader citation missing public smoke page URL: ${JSON.stringify(askJson.citations)}`
+    );
+    assert(
+      askJson.citations.every((citation) => String(citation.url).startsWith('/w/default/')),
+      'reader citations exposed non-public URL'
+    );
+
+    const unansweredResponse = await fetch(`${base}/w/default/_api/reader/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: 'Please answer this unanswered-smoke question' })
+    });
+    assert(
+      unansweredResponse.status === 200,
+      `reader unanswered ask expected 200, got ${unansweredResponse.status}`
+    );
+    const unansweredJson = await unansweredResponse.json();
+    assert(
+      unansweredJson.status === 'unanswered' &&
+        unansweredJson.unanswered === true &&
+        unansweredJson.handoffAvailable === true &&
+        Array.isArray(unansweredJson.citations) &&
+        unansweredJson.citations.length === 0,
+      `reader unanswered response unexpected: ${JSON.stringify(unansweredJson)}`
+    );
+
+    const handoffResponse = await fetch(`${base}/w/default/_api/reader/handoff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        question: 'Please answer this unanswered-smoke question',
+        pagePath: 'smoke/postgresql',
+        pageUrl: '/w/default/smoke/postgresql',
+        contact: 'smoke@example.com'
+      })
+    });
+    assert(handoffResponse.status === 201, `reader handoff expected 201, got ${handoffResponse.status}`);
+    const handoffJson = await handoffResponse.json();
+    assert(
+      typeof handoffJson.referenceId === 'string' && handoffJson.status === 'open',
+      `reader handoff response unexpected: ${JSON.stringify(handoffJson)}`
+    );
+    ragHandoffReferenceId = handoffJson.referenceId;
+
+    const missingWorkspace = await fetch(`${base}/w/no-such-workspace/_api/reader/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: 'What did smoke-test edit?' })
+    });
+    assert(
+      missingWorkspace.status === 404,
+      `reader ask invalid workspace expected 404, got ${missingWorkspace.status}`
+    );
+  });
+
   // 7. MCP token issue + tools/list + tools/call.
   await check('MCP token + tools/list + tools/call', async () => {
     const issued = await callRemote('mcp', 'createMcpTokenCommand', {
@@ -960,6 +1161,60 @@ async function main() {
     for (const endpointPath of ['/llms.txt', '/llms-full.txt', '/skill.md', '/_mcp', '/sitemap.xml', '/smoke-pets']) {
       assert(apiEndpointsText.includes(endpointPath), `MCP list_api_endpoints missing ${endpointPath}`);
     }
+  });
+
+  // 7b. Phase 6B Docs Analytics events + protected admin page.
+  await check('Phase 6B Docs Analytics + reader handoff admin view', async () => {
+    const copyResult = await callRemote('analytics', 'recordPageCopyCommand', {
+      pagePath: 'smoke/postgresql'
+    });
+    assert(
+      copyResult?.recorded === true,
+      `recordPageCopyCommand failed: ${JSON.stringify(copyResult)}`
+    );
+    const summary = await callRemote('analytics', 'fetchAnalyticsSummary', undefined);
+    assert(summary?.workspaceSlug === 'default', 'analytics summary workspace mismatch');
+    assert(summary.copyMarkdown.total >= 1, 'analytics missing copy event total');
+    assert(
+      summary.copyMarkdown.topPages.some(
+        (item) => item.pagePath === 'smoke/postgresql' && item.count >= 1
+      ),
+      'analytics missing top copied page'
+    );
+    assert(
+      summary.mcpTools.total > 0 && summary.mcpTools.tools.length > 0,
+      `analytics missing MCP tool stats: ${JSON.stringify(summary.mcpTools)}`
+    );
+    assert(
+      summary.mcpTools.tools.some((tool) => tool.toolName === 'get_page' && tool.count >= 1),
+      'analytics missing MCP get_page count'
+    );
+    assert(Array.isArray(summary.zeroResultQueries), 'analytics missing zero-result query list');
+    const escalations = await callRemote('analytics', 'fetchReaderEscalations', undefined);
+    assert(
+      Array.isArray(escalations) &&
+        escalations.some((item) => item.id === ragHandoffReferenceId),
+      'analytics missing reader handoff record'
+    );
+    const reindexResult = await callRemote('analytics', 'reindexDocsCommand', {});
+    assert(
+      reindexResult?.mode === 'full' &&
+        reindexResult.pagesSkipped === reindexResult.pagesTotal &&
+        reindexResult.chunksInserted === 0,
+      `analytics reindex expected unchanged docs: ${JSON.stringify(reindexResult)}`
+    );
+    const analyticsPage = await get('/_analytics');
+    assert(
+      analyticsPage.status === 200,
+      `authenticated /_analytics expected 200, got ${analyticsPage.status}`
+    );
+    const analyticsHtml = await analyticsPage.text();
+    assert(analyticsHtml.includes('Docs Analytics'), 'analytics page missing heading');
+    const anonAnalytics = await fetch(`${base}/_analytics`, { redirect: 'manual' });
+    assert(
+      anonAnalytics.status === 303,
+      `anonymous /_analytics expected 303, got ${anonAnalytics.status}`
+    );
   });
 
   // 8. UI route reachability + clear manual items (no Playwright installed).
@@ -1076,6 +1331,11 @@ try {
     krokiServer.closeAllConnections?.();
     await new Promise((resolve) => krokiServer.close(() => resolve())).catch(() => undefined);
     krokiServer = null;
+  }
+  if (providerServer) {
+    providerServer.closeAllConnections?.();
+    await new Promise((resolve) => providerServer.close(() => resolve())).catch(() => undefined);
+    providerServer = null;
   }
   if (assetsDir) {
     await rm(assetsDir, { recursive: true, force: true }).catch(() => undefined);

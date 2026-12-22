@@ -50,6 +50,13 @@
 - **PR Autopilot suggestions** - Pull requests use the head repo/SHA for contents reads, validate changed docs/OpenAPI files, and never mutate pages directly. Pull requests changing OpenAPI specs (`openapi*.json|yaml|yml`, `docs/api/**`, `*.openapi.*`) or core code (`src/**`) create a deterministic pending approval proposal (`source: github_pr_autopilot`, source key `github_pr:<repo>#<number>:<headSha>`, metadata with repo/PR/SHA/title/suggested diff/endpoints); docs-only PRs create none. Repeated deliveries are idempotent. Approving through the existing approvals flow (`approvals:review`) updates an existing page or creates the target page with a new version; rejecting changes nothing.
 - **CI docs validation** - `pnpm docs:check` (`scripts/check-docs.ts`, alongside the same `docs-validation.service.ts` used by the webhook) validates dead internal/wiki links (external URLs are format-checked only, never fetched), frontmatter, strict `docs.json`, and OpenAPI 3.x documents, with deterministic text/JSON output and non-zero exit on errors. Supports `--dir`, `--format text|json`, `--docs-root`, `--manifest`, and `--pages-file`.
 
+### Reader Assistant (RAG) & Docs Analytics (Phase 6B)
+- **Local-first / BYOK providers** - Optional server-only OpenAI-compatible endpoints (`EMBEDDING_*`, `READER_CHAT_*`, `READER_RAG_ENABLED`) work with local Ollama/llama.cpp or cloud BYOK; no secrets are ever exposed to client bundles or logs. Provider calls enforce timeouts, response byte caps, finite-vector validation, and fixed `doc_chunks.embedding` dimension checks (1536); missing configuration or upstream failures degrade gracefully to `status: "unavailable"` with handoff still available.
+- **Heading-aware indexing** - Public indexing only reads exposed `public` + published + non-excluded pages (same policy as public docs), splits Markdown by headings with renderer-compatible anchors, heading paths, bounded overlapping chunks, and content hashes. `doc_chunks` stores workspace/visibility/page/anchor/heading/hash/embedding; full reindex (`pnpm docs:reindex`, CLI `scripts/reindex-docs.ts`) and `--page` incremental reindex are idempotent, replace each changed page atomically, prune stale chunks, and never mutate/delete the previous index when embedding fails. Protected remote `reindexDocsCommand` requires `workspaces:manage`.
+- **Reader Assistant ask + citations** - Public `POST /w/<workspace>/_api/reader/ask` (rate-limited, body size capped, question length capped, uniform `404` for invalid workspace) embeds the question, retrieves HNSW cosine matches with hard SQL predicates on `workspace_id`, `visibility='public'`, and public+published pages, then revalidates results against the current manifest exposure policy. Only retrieved public chunks are sent to the chat model; context is wrapped as untrusted data with explicit prompt-injection defenses, and citations are generated server-side as `{title, url, anchor}` deep links. Low relevance, missing context, or model-declared uncertainty (`INSUFFICIENT_CONTEXT`) returns `unanswered: true` and `handoffAvailable: true` instead of fabricating an answer.
+- **Handoff/escalation** - Public `POST /w/<workspace>/_api/reader/handoff` validates and records workspace-scoped escalations (`reader_escalations`: question, optional page path/url/contact, status, created time) without storing IP addresses or secrets; rate-limited and validated, visible to admins in Docs Analytics. The public docs UI includes a theme-aware, accessible `ReaderAssistant.svelte` widget with loading/error/answered/unanswered/unavailable states, clickable citations, and the handoff/ticket action.
+- **Docs analytics admin** - New `docs_events` table records successful Copy as Markdown actions (from `PageActions.svelte`, protected remote, rate-limited) and MCP tool calls (tool name, success, duration only — never arguments/secrets/tokens). Zero-result searches reuse normalized `search_analytics` queries. `/_analytics` (page load + remotes guarded by `workspaces:manage`, linked from Admin Settings and Command Palette) shows Top Zero-Result Queries, Copy Markdown totals/top pages, MCP tool call/error counts, and Reader handoffs, strictly isolated by `workspace_id`.
+
 ### Native MCP Server for AI Agents (`/_mcp` & `/_tokens`)
 - **Streamable HTTP JSON-RPC 2.0 MCP Server** (`2025-03-26`) - Supports `initialize`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`, and `prompts/get`.
 - **Agent navigation tools** - `search_docs`, `get_page_by_slug`, `list_nav_tree`, `list_api_endpoints` in addition to page/comment/approval/note/Kanban tools; every tool enforces the token workspace, visibility, and live RBAC page rules.
@@ -136,6 +143,7 @@ Open **http://127.0.0.1:5173** and create your first account (automatically gran
 pnpm dev             # Start local dev server
 pnpm test            # Run full Vitest suite (requires lolobase_test in .env/DATABASE_URL)
 pnpm docs:check      # Validate docs/ links, frontmatter, docs.json manifest and OpenAPI specs
+pnpm docs:reindex    # Reindex public docs into doc_chunks with the configured embedding provider
 pnpm smoke           # Repeatable smoke test (temp dev server + lolobase_test, resets DB after)
 pnpm check           # svelte-kit sync + svelte-check type checking
 pnpm exec drizzle-kit check  # Validate migration snapshots
@@ -181,6 +189,15 @@ All secrets are strictly **server-only** (`src/env.ts` → `$app/env/private`) a
 | `GITHUB_API_URL` | `https://api.github.com` | GitHub API base URL (GitHub Enterprise or tests) |
 | `GITHUB_SYNC_REPOS_JSON` | *(empty; all repos use default workspace)* | JSON map of `full_name` to `{ workspaceSlug?, branches?, docsRoot? }`; when set acts as an allowlist |
 | `GITHUB_SYNC_WORKSPACE_SLUG` | `default` | Default workspace slug for synced repositories when a mapping omits `workspaceSlug` |
+| `EMBEDDING_API_URL` | *(empty)* | OpenAI-compatible embeddings endpoint for Reader indexing/ask (empty disables embeddings) |
+| `EMBEDDING_API_KEY` | *(empty)* | Optional bearer key for the embeddings endpoint (local servers may omit) |
+| `EMBEDDING_MODEL` | *(empty)* | Embedding model name sent to the embeddings endpoint |
+| `EMBEDDING_DIMENSIONS` | `1536` | Expected embedding dimensions; must match `doc_chunks.embedding vector(1536)` |
+| `READER_CHAT_API_URL` | *(empty)* | OpenAI-compatible chat completions endpoint for Reader Assistant |
+| `READER_CHAT_API_KEY` | *(empty)* | Optional bearer key for the chat completions endpoint |
+| `READER_CHAT_MODEL` | *(empty)* | Chat model name used by Reader Assistant |
+| `READER_MAX_QUESTION_CHARS` | `1000` | Maximum question length for Reader ask and handoff endpoints |
+| `READER_RAG_ENABLED` | `false` | Enable the public Reader Assistant (requires both provider URL/model pairs) |
 
 ---
 

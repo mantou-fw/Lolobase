@@ -6,6 +6,7 @@ import {
 } from '../../domain/mcp/mcp-guide.js';
 import { canAccessPage } from '../../domain/rbac/rbac.policy.js';
 import { getPageDetailByPath, listPageSummaries } from '../services/page.service.js';
+import { recordMcpToolCall } from '../services/analytics.service.js';
 import type { AuthenticatedMcpContext } from '../services/mcp-token.service.js';
 import { hasAllTokenScopes, mayCallMcpTool, McpToolError } from './context.js';
 import { MCP_TOOLS } from './tools.js';
@@ -51,36 +52,54 @@ async function handleToolCall(
 	ctx: AuthenticatedMcpContext,
 	params: Record<string, unknown> | undefined
 ) {
-	const name = typeof params?.name === 'string' ? params.name : '';
+	const name = typeof params?.name === 'string' ? params.name.trim() : '';
 	const args =
 		params?.arguments && typeof params.arguments === 'object'
 			? (params.arguments as Record<string, unknown>)
 			: {};
-
-	const tool = MCP_TOOLS.find((item) => item.name === name);
-	if (!tool || !mayCallMcpTool(ctx, tool)) {
-		return {
-			isError: true,
-			content: [{ type: 'text', text: `Tool "${name}" is not available for this token or role.` }]
-		};
-	}
+	const startedAt = Date.now();
+	let success = false;
 
 	try {
-		const data = await tool.execute(ctx, args);
-		return {
-			content: [{ type: 'text', text: JSON.stringify(data, null, 2) }]
-		};
-	} catch (err) {
-		const message =
-			err instanceof McpToolError
-				? err.message
-				: err instanceof Error
+		const tool = MCP_TOOLS.find((item) => item.name === name);
+		if (!tool || !mayCallMcpTool(ctx, tool)) {
+			return {
+				isError: true,
+				content: [{ type: 'text', text: `Tool "${name}" is not available for this token or role.` }]
+			};
+		}
+
+		try {
+			const data = await tool.execute(ctx, args);
+			success = true;
+			return {
+				content: [{ type: 'text', text: JSON.stringify(data, null, 2) }]
+			};
+		} catch (err) {
+			const message =
+				err instanceof McpToolError
 					? err.message
-					: 'Tool execution failed';
-		return {
-			isError: true,
-			content: [{ type: 'text', text: message }]
-		};
+					: err instanceof Error
+						? err.message
+						: 'Tool execution failed';
+			return {
+				isError: true,
+				content: [{ type: 'text', text: message }]
+			};
+		}
+	} finally {
+		if (name) {
+			try {
+				await recordMcpToolCall({
+					workspaceSlug: ctx.workspaceId,
+					toolName: name.slice(0, 100),
+					success,
+					durationMs: Date.now() - startedAt
+				});
+			} catch {
+				// Analytics must never affect the MCP tool response.
+			}
+		}
 	}
 }
 

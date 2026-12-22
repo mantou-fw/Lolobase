@@ -22,8 +22,9 @@ pnpm smoke
 - Regression coverage in `pnpm test` includes Buffer-undefined client parsing plus built client chunk scan (clean-checkout safe), strict Excalidraw validation and XML-escaped SVG output, DOM-level SVG allowlist hardening with scoped CSS (`body`/`html`/`*`/`:root`/host selectors rejected), safe `!important`/`>`/attribute/type-qualified pseudo selectors and root scoping, safe CSS `transform`/`rx`/`ry`, real production-strict Mermaid renders (gantt/flowchart/sequence/class/state/pie) with committed strict fixture plus headless Chrome computed-style checks after hardening, server-side Kroki camelCase gradient/clip/filter/marker allowlist + CSP/rate/cache tests, rendered-output public asset reference detection (snippets, encoded URLs, inert attribute text ignored, query/hash/relative URLs, manifest branding assets), cached/invalidated asset refs + route rate-limit/render-failure fallback tests, LRU rate-limit bucket and byte-budget response cache tests, malformed HTTP(S) scheme/path traversal/non-canonical IPv4 SSRF checks (public domains such as 8.8.8.8.nip.io allowed), non-object JSONB manifest fail-closed, strict version slug validation, redirect destination validation, uniform Try-it-out 404 oracle/shared-bucket rate limiting, and translated IPv6 blocking.
 - Exercises Phase 5 public Docs mode: strict `docs.json` manifest import/export, manifest navigation/versions/redirects/exclude/theming, anonymous public vs authenticated private/no-store cache headers, safe MDX components + reusable snippets, OpenAPI rendering/escaping, SEO/OG meta, `sitemap.xml`, dynamic absolute `robots.txt`, and uniform 404s.
 - Exercises Phase 6A GitHub webhook HMAC rejection/acceptance (unsigned/wrong signature `401`, signed `ping` `200`, signed push for unmapped repo `202 ignored`, using a test-only secret in the temporary server env) and runs `pnpm docs:check` expecting exit `0` and `docs validation: PASS`.
+- Exercises Phase 6B Reader Assistant using a fake local OpenAI-compatible provider server (no external network/real key): runs `pnpm docs:reindex --workspace default --format json` (asserts inserted chunks), verifies the public docs widget renders without leaking the provider key, asks `POST /w/default/_api/reader/ask` for an answered response with public-only citation URLs, verifies unanswered/`handoffAvailable` behavior, records `POST /w/default/_api/reader/handoff` (`201` reference id), and checks invalid workspace `404`. After MCP calls, the same run verifies Docs Analytics via protected remotes (`recordPageCopyCommand`, `fetchAnalyticsSummary`, `fetchReaderEscalations`, idempotent `reindexDocsCommand`), then checks authenticated `/_analytics` renders and anonymous access redirects `303`. Provider config uses test-only values in the temporary dev/CLI env only.
 
-Last local run result: **12/12 checks passed** (automated evidence below).
+Last local run result: **14/14 checks passed** (automated evidence below).
 
 ### Automated result matrix (actual `pnpm smoke` output)
 
@@ -42,6 +43,8 @@ Last local run result: **12/12 checks passed** (automated evidence below).
 | 9. Final sign-out | PASS — cookie cleared and `/home` → `303` |
 
 | 10. GitHub webhook signature + `docs:check` | PASS - unsigned/wrong-signature `POST /_api/webhooks/github` -> `401` (anonymous route not redirected), signed `ping` -> `200` `{event:"ping",status:"pong"}`, signed push for unmapped repo -> `202` `status=ignored`; `pnpm docs:check` -> exit `0` with `docs validation: PASS (1 files checked, 0 errors)` |
+| 11. Phase 6B Reader Assistant RAG + handoff | PASS - fake local OpenAI-compatible provider; `pnpm docs:reindex` CLI exit `0` with chunks inserted; public page renders `Ask Docs` widget without leaking provider key; `POST /w/default/_api/reader/ask` -> `200` `answered` with `/w/default/smoke/postgresql` citation(s); unanswered question -> `200` `unanswered` + `handoffAvailable: true` + empty citations; `POST /w/default/_api/reader/handoff` -> `201` reference id; invalid workspace -> `404` |
+| 12. Phase 6B Docs Analytics + admin view | PASS - protected `recordPageCopyCommand` recorded; `fetchAnalyticsSummary` shows copy total/top page, MCP tool call counts including `get_page`, zero-result list; `fetchReaderEscalations` includes handoff reference id; admin `reindexDocsCommand` is idempotent with 0 new chunks; authenticated `/_analytics` -> `200` containing `Docs Analytics`, anonymous -> `303` |
 
 After smoke, `lolobase_test` was reset to the seeded baseline (phase1-live spec: 3 tests passed). `lolobase_dev` was not touched.
 
@@ -54,6 +57,7 @@ Playwright is **not** installed in `package.json`, so these are explicitly manua
 3. **Browser asset drop UX**: drag-and-drop upload in `/_assets`, verify previews/list refresh and download button UX (multipart upload/download headers are covered by smoke).
 4. **External MCP client**: copy the one-time token snippet from `/_tokens` (never commit it) and connect from a real external MCP client (MCP JSON-RPC auth/tools are covered by smoke + Vitest).
 5. **RBAC visual UI**: sign in as a second user in a browser, change role in `/_rbac`, and observe sidebar/page-rule filtering (service/guard/MCP policy is covered by Vitest).
+6. **Reader Assistant & Analytics visual UX**: open a public docs page in a browser to verify the floating Reader Assistant panel theme/responsive layout, loading/error/unanswered/handoff states and anchor citation navigation; open `/_analytics` to verify table/card visuals and non-admin `403` behavior (API/permission/aggregation logic and SSR page access are covered by Vitest + smoke).
 
 ## Copy-Paste Acceptance Checklist
 
@@ -64,6 +68,8 @@ pnpm run check
 pnpm exec drizzle-kit check
 pnpm test
 pnpm run docs:check
+# Optional with an OpenAI-compatible embedding provider configured in .env:
+# pnpm run docs:reindex --workspace default --format json
 pnpm run build
 pnpm smoke
 

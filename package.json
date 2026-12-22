@@ -21,6 +21,7 @@
 		"test:unit": "vitest",
 		"test": "npm run test:unit -- --run",
 		"docs:check": "node --experimental-strip-types scripts/check-docs.ts",
+		"docs:reindex": "node --experimental-strip-types scripts/reindex-docs.ts",
 		"smoke": "node scripts/smoke-test.mjs",
 		"deploy:proxmox": "powershell -ExecutionPolicy Bypass -File scripts/deploy-proxmox.ps1",
 		"infra:plan": "terraform -chdir=infra/terraform plan",

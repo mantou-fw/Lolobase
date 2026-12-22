@@ -16,7 +16,21 @@ export const publicAssetRateLimiter = new SlidingWindowRateLimiter({
 	maxBuckets: ROUTE_MAX_BUCKETS
 });
 
+export const readerAskRateLimiter = new SlidingWindowRateLimiter({
+	windowMs: ROUTE_RATE_WINDOW_MS,
+	maxRequests: 20,
+	maxBuckets: 1000
+});
+
+export const readerHandoffRateLimiter = new SlidingWindowRateLimiter({
+	windowMs: ROUTE_RATE_WINDOW_MS,
+	maxRequests: 10,
+	maxBuckets: 1000
+});
+
 export function resetRouteRateLimitsForTests(): void {
 	krokiRateLimiter.clear();
 	publicAssetRateLimiter.clear();
+	readerAskRateLimiter.clear();
+	readerHandoffRateLimiter.clear();
 }

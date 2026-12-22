@@ -27,6 +27,7 @@
 	import { buildMarkdownDownloadName, encodePagePathForUrl } from '#lib/domain/page/page-markdown.js';
 	import { canAccessPage, hasPermission } from '#lib/domain/rbac/rbac.policy.js';
 	import { fetchAuthSession } from '#lib/remote/auth.remote.js';
+	import { recordPageCopyCommand } from '#lib/remote/analytics.remote.js';
 	import {
 		deletePageCommand,
 		fetchPageByPath,
@@ -120,6 +121,7 @@
 			await navigator.clipboard.writeText(page.content);
 			copiedMarkdown = true;
 			toast.success('Copied page Markdown to clipboard');
+			void recordPageCopyCommand({ pagePath: page.path }).catch(() => undefined);
 			setTimeout(() => {
 				copiedMarkdown = false;
 			}, 1800);

@@ -13,10 +13,20 @@ import {
 	GITHUB_SYNC_TOKEN,
 	GITHUB_API_URL,
 	GITHUB_SYNC_REPOS_JSON,
-	GITHUB_SYNC_WORKSPACE_SLUG
+	GITHUB_SYNC_WORKSPACE_SLUG,
+	EMBEDDING_API_URL,
+	EMBEDDING_API_KEY,
+	EMBEDDING_MODEL,
+	EMBEDDING_DIMENSIONS,
+	READER_CHAT_API_URL,
+	READER_CHAT_API_KEY,
+	READER_CHAT_MODEL,
+	READER_MAX_QUESTION_CHARS,
+	READER_RAG_ENABLED
 } from '$app/env/private';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
+import { resolveReaderProviderConfig } from './reader-config.js';
 
 export type PgSslMode = 'disable' | 'prefer' | 'require' | 'verify-full';
 
@@ -40,6 +50,15 @@ export interface ServerConfig {
 	githubApiUrl: string;
 	githubSyncReposJson: string;
 	githubSyncWorkspaceSlug: string;
+	embeddingApiUrl: string;
+	embeddingApiKey: string;
+	embeddingModel: string;
+	embeddingDimensions: number;
+	readerChatApiUrl: string;
+	readerChatApiKey: string;
+	readerChatModel: string;
+	readerMaxQuestionChars: number;
+	readerRagEnabled: boolean;
 }
 
 const FALLBACK_SESSION_SECRET_KEY = '__wikiFallbackSessionSecret' as const;
@@ -140,6 +159,28 @@ export function getServerConfig(): ServerConfig {
 		process.env.GITHUB_SYNC_WORKSPACE_SLUG?.trim() ||
 		GITHUB_SYNC_WORKSPACE_SLUG?.trim() ||
 		'default';
+	const readerConfig = resolveReaderProviderConfig({
+		EMBEDDING_API_URL:
+			process.env.EMBEDDING_API_URL?.trim() || EMBEDDING_API_URL?.trim() || '',
+		EMBEDDING_API_KEY:
+			process.env.EMBEDDING_API_KEY?.trim() || EMBEDDING_API_KEY?.trim() || '',
+		EMBEDDING_MODEL: process.env.EMBEDDING_MODEL?.trim() || EMBEDDING_MODEL?.trim() || '',
+		EMBEDDING_DIMENSIONS:
+			process.env.EMBEDDING_DIMENSIONS?.trim() || String(EMBEDDING_DIMENSIONS ?? ''),
+		READER_CHAT_API_URL:
+			process.env.READER_CHAT_API_URL?.trim() || READER_CHAT_API_URL?.trim() || '',
+		READER_CHAT_API_KEY:
+			process.env.READER_CHAT_API_KEY?.trim() || READER_CHAT_API_KEY?.trim() || '',
+		READER_CHAT_MODEL:
+			process.env.READER_CHAT_MODEL?.trim() || READER_CHAT_MODEL?.trim() || '',
+		READER_MAX_QUESTION_CHARS:
+			process.env.READER_MAX_QUESTION_CHARS?.trim() ||
+			String(READER_MAX_QUESTION_CHARS ?? ''),
+		READER_RAG_ENABLED:
+			process.env.READER_RAG_ENABLED?.trim() ||
+			(typeof READER_RAG_ENABLED === 'boolean' ? String(READER_RAG_ENABLED) : READER_RAG_ENABLED) ||
+			''
+	});
 
 	const configuredPoolMax = resolvePositiveInt(
 		process.env.PG_POOL_MAX,
@@ -172,6 +213,15 @@ export function getServerConfig(): ServerConfig {
 		githubApiUrl,
 		githubSyncReposJson:
 			process.env.GITHUB_SYNC_REPOS_JSON?.trim() || GITHUB_SYNC_REPOS_JSON?.trim() || '',
-		githubSyncWorkspaceSlug
+		githubSyncWorkspaceSlug,
+		embeddingApiUrl: readerConfig.embeddingApiUrl,
+		embeddingApiKey: readerConfig.embeddingApiKey,
+		embeddingModel: readerConfig.embeddingModel,
+		embeddingDimensions: readerConfig.embeddingDimensions,
+		readerChatApiUrl: readerConfig.chatApiUrl,
+		readerChatApiKey: readerConfig.chatApiKey,
+		readerChatModel: readerConfig.chatModel,
+		readerMaxQuestionChars: readerConfig.maxQuestionChars,
+		readerRagEnabled: readerConfig.enabled
 	};
 }

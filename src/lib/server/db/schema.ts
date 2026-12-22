@@ -39,6 +39,8 @@ export const WORKSPACE_SETTINGS_KEY = 'workspace';
 export type PageStatus = 'published' | 'draft';
 export type PageVisibility = 'public' | 'workspace' | 'private';
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected';
+export type DocsEventType = 'copy_markdown' | 'mcp_tool_call';
+export type ReaderEscalationStatus = 'open' | 'triaged' | 'closed';
 
 export interface PageFrontmatter {
 	[key: string]: unknown;
@@ -672,8 +674,12 @@ export const docChunks = pgTable(
 		pageId: uuid('page_id')
 			.notNull()
 			.references(() => pages.id, { onDelete: 'cascade' }),
+		pagePath: text('page_path').notNull().default(''),
 		chunkIndex: integer('chunk_index').notNull().default(0),
+		heading: text('heading').notNull().default(''),
+		anchor: text('anchor').notNull().default(''),
 		content: text('content').notNull(),
+		contentHash: text('content_hash').notNull().default(''),
 		tokenCount: integer('token_count').notNull().default(0),
 		embedding: vector('embedding', { dimensions: DOC_CHUNK_EMBEDDING_DIMENSIONS }),
 		visibility: text('visibility')
@@ -687,8 +693,48 @@ export const docChunks = pgTable(
 	(t) => [
 		uniqueIndex('doc_chunks_page_chunk_unique').on(t.pageId, t.chunkIndex),
 		index('doc_chunks_workspace_visibility_idx').on(t.workspaceId, t.visibility),
+		index('doc_chunks_workspace_page_path_idx').on(t.workspaceId, t.pagePath),
 		index('doc_chunks_page_idx').on(t.pageId),
 		index('doc_chunks_embedding_hnsw_idx').using('hnsw', t.embedding.op('vector_cosine_ops'))
+	]
+);
+
+export const readerEscalations = pgTable(
+	'reader_escalations',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		workspaceId: uuid('workspace_id')
+			.notNull()
+			.references(() => workspaces.id, { onDelete: 'cascade' }),
+		question: text('question').notNull(),
+		pagePath: text('page_path').notNull().default(''),
+		pageUrl: text('page_url').notNull().default(''),
+		contact: text('contact').notNull().default(''),
+		status: text('status')
+			.$type<ReaderEscalationStatus>()
+			.notNull()
+			.default('open'),
+		createdAt: timestampWithTimezone('created_at').notNull().defaultNow()
+	},
+	(t) => [index('reader_escalations_workspace_created_idx').on(t.workspaceId, t.createdAt)]
+);
+
+export const docsEvents = pgTable(
+	'docs_events',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		workspaceId: uuid('workspace_id')
+			.notNull()
+			.references(() => workspaces.id, { onDelete: 'cascade' }),
+		eventType: text('event_type').$type<DocsEventType>().notNull(),
+		pageId: uuid('page_id').references(() => pages.id, { onDelete: 'set null' }),
+		pagePath: text('page_path').notNull().default(''),
+		metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
+		createdAt: timestampWithTimezone('created_at').notNull().defaultNow()
+	},
+	(t) => [
+		index('docs_events_workspace_type_created_idx').on(t.workspaceId, t.eventType, t.createdAt),
+		index('docs_events_workspace_page_idx').on(t.workspaceId, t.pageId)
 	]
 );
 
@@ -743,3 +789,5 @@ export type KanbanTaskRow = typeof kanbanTasks.$inferSelect;
 export type McpTokenRow = typeof mcpTokens.$inferSelect;
 export type DocChunkRow = typeof docChunks.$inferSelect;
 export type SearchAnalyticsRow = typeof searchAnalytics.$inferSelect;
+export type ReaderEscalationRow = typeof readerEscalations.$inferSelect;
+export type DocsEventRow = typeof docsEvents.$inferSelect;
