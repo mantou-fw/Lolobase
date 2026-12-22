@@ -68,11 +68,11 @@ preflight() {
   if ! getent group "$SERVICE_GROUP" >/dev/null 2>&1; then
     die "OS group '${SERVICE_GROUP}' is missing. Run scripts/provision-app-host.sh (Terraform app_bootstrap) first."
   fi
-  command -v node >/dev/null 2>&1 || die "Node.js is missing. Run scripts/provision-app-host.sh (requires Node.js >=22)."
-  local node_major
-  node_major="$(node -p "process.versions.node.split('.')[0]" 2>/dev/null || true)"
-  if [ -z "$node_major" ] || [ "$node_major" -lt 22 ]; then
-    die "Node.js >=22 is required (found ${node_major:-unknown}); run scripts/provision-app-host.sh."
+  command -v node >/dev/null 2>&1 || die "Node.js is missing. Run scripts/provision-app-host.sh (requires Node.js >=22.15)."
+  local node_version
+  node_version="$(node --version 2>/dev/null || true)"
+  if ! node -e "const [major,minor]=process.versions.node.split('.').map(Number); process.exit(major > 22 || (major === 22 && minor >= 15) ? 0 : 1)" >/dev/null 2>&1; then
+    die "Node.js >=22.15 is required (found ${node_version:-unknown}); run scripts/provision-app-host.sh."
   fi
   command -v pnpm >/dev/null 2>&1 || die "pnpm is missing. Run scripts/provision-app-host.sh."
   command -v curl >/dev/null 2>&1 || die "curl is missing; install curl before deploying."

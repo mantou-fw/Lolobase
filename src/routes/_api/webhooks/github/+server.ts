@@ -107,7 +107,14 @@ export const POST: RequestHandler = async ({ request, getClientAddress }) => {
 			if (report.status === 'ignored') return jsonResponse(report, 202);
 			return jsonResponse({ event: 'ping', status: 'pong', ...(deliveryId ? { deliveryId } : {}) }, 200);
 		}
-		const status = report.status === 'ignored' ? 202 : report.status === 'rejected' ? 400 : 200;
+		const status =
+			report.status === 'ignored'
+				? 202
+				: report.status === 'rejected'
+					? 400
+					: report.status === 'failed'
+						? 503
+						: 200;
 		return jsonResponse(report, status);
 	} catch (error) {
 		console.error(

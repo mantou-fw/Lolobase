@@ -41,7 +41,7 @@ terraform -chdir=infra/terraform apply
 A fresh Debian LXC needs host prerequisites before the app deploy can run. `app.tf` provisions `terraform_data.app_bootstrap` on container creation, which uploads and runs `scripts/provision-app-host.sh` as root. It:
 
 - Creates the system `wiki` user/group (no interactive login shell).
-- Installs Node.js 22.x from NodeSource (matching `package.json` `engines.node >=22`) and `pnpm@10`.
+- Installs Node.js 22.x latest from NodeSource (satisfying `package.json` `engines.node >=22.15`) and `pnpm@10`.
 - Creates root-owned `/opt/wiki-kb`, `/opt/wiki-kb-staging`, `/usr/local/lib/wiki-kb`, `/etc/wiki-kb`, and wiki-owned `/var/lib/wiki-kb/assets` + `node_modules`.
 - Installs base packages (`curl`, `ca-certificates`, `gnupg`).
 
@@ -151,7 +151,7 @@ pnpm deploy:proxmox
 
 The pipeline runs local tests/checks, builds locally, uploads the release artifact, and runs `remote-install.sh`, which:
 
-- Refuses to run as root unless Node >=22, pnpm, `curl`, and the `wiki` user exist.
+- Refuses to run as root unless Node >=22.15, pnpm, `curl`, and the `wiki` user exist.
 - Verifies the provisioning script is root-owned/non-writable in staging, copies it to root-only `/usr/local/lib/wiki-kb/provision-postgres.sh`, checks its SHA-256 and owner/0700 permissions, and runs that copy (never a wiki-writable path).
 - Keeps app build/scripts root-owned and non-writable by `wiki`; only `node_modules` and runtime data are wiki-writable.
 - Reads existing DB password from `DATABASE_URL` via stdin (never `node` argv) or takes `POSTGRES_PASSWORD`/`POSTGRES_PASSWORD_FILE`, writes it to a root-only temp file, and removes it via trap.

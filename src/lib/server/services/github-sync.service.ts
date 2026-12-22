@@ -65,7 +65,7 @@ const ALLOWED_PR_ACTIONS = new Set(['opened', 'synchronize', 'reopened', 'ready_
 export interface GitHubWebhookReport {
 	event: string;
 	action: string;
-	status: 'processed' | 'ignored' | 'rejected';
+	status: 'processed' | 'ignored' | 'rejected' | 'failed';
 	ok: boolean;
 	deliveryId?: string;
 	stale?: boolean;
@@ -223,6 +223,21 @@ function rejectedReport(
 		...emptyReport(event, action),
 		...partial,
 		status: 'rejected',
+		ok: false,
+		errors
+	};
+}
+
+function failedReport(
+	event: string,
+	action: string,
+	errors: string[],
+	partial: Partial<GitHubWebhookReport> = {}
+): GitHubWebhookReport {
+	return {
+		...emptyReport(event, action),
+		...partial,
+		status: 'failed',
 		ok: false,
 		errors
 	};
@@ -654,6 +669,7 @@ function finalizeReport(report: GitHubWebhookReport): GitHubWebhookReport {
 	report.errors = [...new Set(report.errors)];
 	report.ok =
 		report.status !== 'rejected' &&
+		report.status !== 'failed' &&
 		report.errors.length === 0 &&
 		(report.validation ? report.validation.ok : true) &&
 		(!report.manifest || report.manifest.errors.length === 0);
@@ -674,13 +690,22 @@ function extractPushCommitAt(payload: Record<string, unknown>): string | null {
 	return maxTime > 0 ? new Date(maxTime).toISOString() : null;
 }
 
+type GitHubCompareResult =
+	| {
+			ok: true;
+			status: string;
+			aheadBy: number;
+			behindBy: number;
+	  }
+	| { ok: false; reason: string };
+
 async function fetchGitHubCompare(
 	config: ResolvedSyncConfig,
 	repoFullName: string,
 	baseSha: string,
 	headSha: string,
 	fetchImpl: SyncFetch
-): Promise<{ status: string; aheadBy: number; behindBy: number } | null> {
+): Promise<GitHubCompareResult> {
 	try {
 		const url = `${config.apiUrl}/repos/${repoFullName}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(headSha)}`;
 		const response = await fetchImpl(url, {
@@ -689,27 +714,43 @@ async function fetchGitHubCompare(
 		});
 		if (!response.ok) {
 			await response.body?.cancel().catch(() => undefined);
-			return null;
+			return { ok: false, reason: `GitHub compare API returned HTTP ${response.status}` };
 		}
-		const data = asRecord(
-			await readGitHubJsonLimited(
+		let rawJson: unknown;
+		try {
+			rawJson = await readGitHubJsonLimited(
 				response,
 				MAX_GITHUB_COMPARE_RESPONSE_BYTES,
 				'GitHub compare API'
-			)
-		);
-		if (!data) return null;
+			);
+		} catch (error) {
+			return {
+				ok: false,
+				reason: error instanceof Error ? error.message : 'GitHub compare API response invalid'
+			};
+		}
+		const data = asRecord(rawJson);
+		if (!data) return { ok: false, reason: 'GitHub compare API returned a non-object response' };
 		const status = asString(data.status).toLowerCase();
-		if (!status) return null;
+		if (!status) return { ok: false, reason: 'GitHub compare API returned an ambiguous status' };
 		return {
+			ok: true,
 			status,
 			aheadBy: Number(data.ahead_by) || 0,
 			behindBy: Number(data.behind_by) || 0
 		};
-	} catch {
-		return null;
+	} catch (error) {
+		return {
+			ok: false,
+			reason: error instanceof Error ? error.message : 'GitHub compare API request failed'
+		};
 	}
 }
+
+type PushFreshnessResult =
+	| { kind: 'fresh' }
+	| { kind: 'ignored'; noop?: boolean; reason: string }
+	| { kind: 'failed'; reason: string; markResync: boolean };
 
 async function evaluatePushFreshness(input: {
 	config: ResolvedSyncConfig;
@@ -720,32 +761,39 @@ async function evaluatePushFreshness(input: {
 	forced: boolean;
 	state: GitHubSyncStateEntry | null;
 	fetchImpl: SyncFetch;
-}): Promise<{ stale: boolean; noop?: boolean; reason?: string }> {
+}): Promise<PushFreshnessResult> {
 	const { state } = input;
-	if (state?.resyncRequired) {
-		return {
-			stale: true,
-			reason: `Manual resync required before further pushes: ${state.resyncReason || 'fan-out limit or failed sync'}`
-		};
-	}
+	// Any already-synced SHA is immutable, including while a resync marker is set.
 	if (
 		(state?.lastSha && input.sha === state.lastSha) ||
 		(await hasGitHubSyncedCommit(input.repoFullName, input.branch, input.sha))
 	) {
 		return {
-			stale: true,
+			kind: 'ignored',
 			noop: true,
 			reason: `Push SHA ${input.sha.slice(0, 12)} was already synced; idempotent no-op`
 		};
 	}
-	if (!state) return { stale: false };
+	if (state?.resyncRequired) {
+		// Only a retry of the exact pending failed SHA may proceed (and only
+		// when it can pass normal freshness checks). Other pushes are blocked
+		// until the pending push succeeds or an operator resets state.
+		if (!state.resyncSha || state.resyncSha !== input.sha) {
+			return {
+				kind: 'failed',
+				markResync: false,
+				reason: `Pending resync blocked this push: ${state.resyncReason || 'previous push failed'}`
+			};
+		}
+	}
+	if (!state || !state.lastSha) return { kind: 'fresh' };
 	if (
 		!input.forced &&
 		input.beforeSha &&
 		state.lastSha &&
 		input.beforeSha === state.lastSha
 	) {
-		return { stale: false };
+		return { kind: 'fresh' };
 	}
 	// Fail-closed: any other push must be explicitly confirmed as ahead by GitHub compare.
 	const compare = await fetchGitHubCompare(
@@ -755,28 +803,30 @@ async function evaluatePushFreshness(input: {
 		input.sha,
 		input.fetchImpl
 	);
-	if (!compare) {
+	if (!compare.ok) {
 		return {
-			stale: true,
-			reason: 'GitHub compare API unavailable or returned malformed data; refusing to sync'
+			kind: 'failed',
+			markResync: true,
+			reason: `GitHub compare API unavailable or returned invalid data (${compare.reason}); refusing to sync`
 		};
 	}
-	if (compare.status === 'ahead') return { stale: false };
+	if (compare.status === 'ahead') return { kind: 'fresh' };
 	if (compare.status === 'identical') {
 		return {
-			stale: true,
+			kind: 'ignored',
 			noop: true,
 			reason: `Push SHA ${input.sha.slice(0, 12)} is identical to the last synced state`
 		};
 	}
 	if (compare.status === 'behind' || compare.status === 'diverged') {
 		return {
-			stale: true,
+			kind: 'ignored',
 			reason: `Push is ${compare.status} relative to last synced state ${state.lastSha.slice(0, 12)}`
 		};
 	}
 	return {
-		stale: true,
+		kind: 'failed',
+		markResync: true,
 		reason: `Unexpected GitHub compare status "${compare.status}"; refusing to sync`
 	};
 }
@@ -851,15 +901,34 @@ async function handlePush(
 		state,
 		fetchImpl
 	});
-	if (freshness.stale) {
+	if (freshness.kind === 'ignored') {
 		return finalizeReport(
-			ignoredReport('push', 'synchronize', freshness.reason ?? 'Stale or out-of-order push', {
+			ignoredReport('push', 'synchronize', freshness.reason, {
 				repo: repoFullName,
 				branch,
 				sha,
 				workspace: workspace.slug,
 				stale: true,
 				...(freshness.noop ? { duplicate: true } : {})
+			})
+		);
+	}
+	if (freshness.kind === 'failed') {
+		if (freshness.markResync) {
+			await markGitHubSyncResyncRequired({
+				repo: repoFullName,
+				branch,
+				resyncSha: sha,
+				reason: freshness.reason
+			});
+		}
+		return finalizeReport(
+			failedReport('push', 'synchronize', [freshness.reason], {
+				repo: repoFullName,
+				branch,
+				sha,
+				workspace: workspace.slug,
+				stale: true
 			})
 		);
 	}
@@ -893,6 +962,7 @@ async function handlePush(
 	const removedPagePaths = new Set<string>();
 	const upsertFiles = new Map<string, string>();
 	const removedFiles: string[] = [];
+	const operationFailures: string[] = [];
 	for (const filePath of [...changes.modified, ...changes.added]) upsertFiles.set(filePath, filePath);
 	for (const filePath of changes.removed) removedFiles.push(filePath);
 
@@ -913,6 +983,7 @@ async function handlePush(
 			validationFiles.push({ path: filePath, content });
 		} catch (error) {
 			const message = error instanceof Error ? error.message : 'fetch failed';
+			operationFailures.push(`${filePath}: ${message}`);
 			report.manifest = { path: filePath, updated: false, errors: [message] };
 		}
 	}
@@ -948,14 +1019,27 @@ async function handlePush(
 			const current = normalizeStoredDocsManifest(currentRow?.docsManifest);
 			const unchanged = current !== null && stableJson(current) === stableJson(validManifest);
 			if (!unchanged) {
-				await importWorkspaceDocsManifest(workspace.slug, parsedJson);
+				try {
+					await importWorkspaceDocsManifest(workspace.slug, parsedJson);
+				} catch (error) {
+					const message = error instanceof Error ? error.message : 'manifest import failed';
+					operationFailures.push(`${manifestFile.path}: ${message}`);
+					report.manifest = {
+						path: manifestFile.path,
+						updated: false,
+						errors: [message]
+					};
+					manifestFile = null;
+				}
 			}
-			report.files.synced.push(manifestFile.path);
-			report.manifest = {
-				path: manifestFile.path,
-				updated: !unchanged,
-				errors: []
-			};
+			if (manifestFile) {
+				report.files.synced.push(manifestFile.path);
+				report.manifest = {
+					path: manifestFile.path,
+					updated: !unchanged,
+					errors: []
+				};
+			}
 		}
 	}
 
@@ -980,7 +1064,13 @@ async function handlePush(
 			continue;
 		}
 		removedPagePaths.add(pagePath);
-		await unpublishRemovedPage(filePath, pagePath, workspace.slug, repoFullName, sha, report);
+		try {
+			await unpublishRemovedPage(filePath, pagePath, workspace.slug, repoFullName, sha, report);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : 'removal failed';
+			operationFailures.push(`${filePath}: ${message}`);
+			report.errors.push(`Failed to unpublish ${filePath}: ${message}`);
+		}
 	}
 
 	for (const [filePath] of upsertFiles) {
@@ -999,18 +1089,26 @@ async function handlePush(
 			try {
 				content = await fetchGitHubContents(config, repoFullName, filePath, sha, fetchImpl);
 			} catch (error) {
-				report.errors.push(error instanceof Error ? error.message : `Failed to fetch ${filePath}`);
+				const message = error instanceof Error ? error.message : `Failed to fetch ${filePath}`;
+				operationFailures.push(`${filePath}: ${message}`);
+				report.errors.push(message);
 				continue;
 			}
 			validationFiles.push({ path: filePath, content });
-			await syncPageFromDocsFile(
-				{ path: filePath, content },
-				pagePath,
-				workspace.slug,
-				repoFullName,
-				sha,
-				report
-			);
+			try {
+				await syncPageFromDocsFile(
+					{ path: filePath, content },
+					pagePath,
+					workspace.slug,
+					repoFullName,
+					sha,
+					report
+				);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : 'page write failed';
+				operationFailures.push(`${filePath}: ${message}`);
+				report.errors.push(`Failed to write ${filePath}: ${message}`);
+			}
 			continue;
 		}
 		if (isOpenApiCandidatePath(filePath)) {
@@ -1029,7 +1127,9 @@ async function handlePush(
 					report.files.ignored.push(filePath);
 				}
 			} catch (error) {
-				report.errors.push(error instanceof Error ? error.message : `Failed to fetch ${filePath}`);
+				const message = error instanceof Error ? error.message : `Failed to fetch ${filePath}`;
+				operationFailures.push(`${filePath}: ${message}`);
+				report.errors.push(message);
 			}
 			continue;
 		}
@@ -1045,6 +1145,18 @@ async function handlePush(
 	if (report.manifest?.errors.length) report.errors.push(...report.manifest.errors);
 	reportValidationErrors(report);
 	const finalized = finalizeReport(report);
+	if (operationFailures.length > 0) {
+		const reason = `GitHub sync file operation failed: ${operationFailures[0]}`;
+		await markGitHubSyncResyncRequired({
+			repo: repoFullName,
+			branch,
+			resyncSha: sha,
+			reason
+		});
+		finalized.status = 'failed';
+		finalized.ok = false;
+		return finalized;
+	}
 	if (finalized.status === 'processed') {
 		await recordGitHubSyncState({
 			repo: repoFullName,
@@ -1056,7 +1168,6 @@ async function handlePush(
 	}
 	return finalized;
 }
-
 function buildAutopilotSuggestion(input: {
 	repo: string;
 	pullNumber: number;
@@ -1211,6 +1322,19 @@ async function handlePullRequest(
 	report.sha = headSha;
 	report.workspace = workspace.slug;
 
+	const branchSyncState = baseRef ? await getGitHubSyncState(baseRepo, baseRef) : null;
+	if (branchSyncState?.resyncRequired) {
+		const reason = `Manual resync required before PR processing: ${branchSyncState.resyncReason || 'pending sync failure'}`;
+		return finalizeReport(
+			failedReport('pull_request', action, [reason], {
+				repo: baseRepo,
+				branch: baseRef,
+				sha: headSha,
+				workspace: workspace.slug
+			})
+		);
+	}
+
 	const sourceKey = `github_pr:${baseRepo}#${pullNumber}:${headSha}`;
 	const existingProposal = await findProposalBySourceKey(sourceKey, workspace.slug);
 	if (existingProposal) {
@@ -1231,6 +1355,7 @@ async function handlePullRequest(
 		report.truncated = fetched.truncated;
 	} catch (error) {
 		report.errors.push(error instanceof Error ? error.message : 'Failed to fetch PR files');
+		report.status = 'failed';
 		return finalizeReport({ ...report, ok: false });
 	}
 	const docsRoot = resolved.docsRoot;
@@ -1253,6 +1378,7 @@ async function handlePullRequest(
 	report.files.removed = filesByStatus.removed.sort();
 	const validationFiles: DocsValidationFile[] = [];
 	const fetchedSpecs = new Map<string, string>();
+	const prOperationFailures: string[] = [];
 	for (const filePath of normalizedChanged) {
 		const isRelevant =
 			isMarkdownDocPath(filePath) ||
@@ -1280,8 +1406,14 @@ async function handlePullRequest(
 				report.files.ignored.push(filePath);
 			}
 		} catch (error) {
-			report.errors.push(error instanceof Error ? error.message : `Failed to fetch ${filePath}`);
+			const message = error instanceof Error ? error.message : `Failed to fetch ${filePath}`;
+			prOperationFailures.push(`${filePath}: ${message}`);
+			report.errors.push(message);
 		}
+	}
+	if (prOperationFailures.length > 0) {
+		report.status = 'failed';
+		return finalizeReport({ ...report, ok: false });
 	}
 	const removedPagePaths = new Set<string>();
 	for (const filePath of filesByStatus.removed) {
@@ -1452,9 +1584,20 @@ export async function processGitHubEvent(
 				? 'synchronize'
 				: 'ping';
 	let claimedDeliveryId = '';
+	let claimToken = '';
 	if (deliveryId) {
 		const repo = body ? repoFullNameFromPayload(body) : '';
-		const claim = await claimGitHubDelivery({ deliveryId, event, repo });
+		const ref = asString(body?.ref);
+		const prBase = asRecord(asRecord(body?.pull_request)?.base);
+		const branch =
+			event === 'push'
+				? ref.startsWith('refs/heads/')
+					? ref.slice('refs/heads/'.length)
+					: ''
+				: event === 'pull_request'
+					? asString(prBase?.ref)
+					: '';
+		const claim = await claimGitHubDelivery({ deliveryId, event, repo, branch });
 		if (!claim.claimed) {
 			return finalizeReport(
 				ignoredReport(
@@ -1472,6 +1615,7 @@ export async function processGitHubEvent(
 			);
 		}
 		claimedDeliveryId = deliveryId;
+		claimToken = claim.claimToken ?? '';
 	}
 	try {
 		if (event === 'ping') {
@@ -1479,7 +1623,7 @@ export async function processGitHubEvent(
 			report.ok = true;
 			report.deliveryId = deliveryId || undefined;
 			const finalized = finalizeReport(report);
-			if (claimedDeliveryId) await completeGitHubDelivery(claimedDeliveryId);
+			if (claimedDeliveryId) await completeGitHubDelivery(claimedDeliveryId, claimToken);
 			return finalized;
 		}
 		const config = parseSyncConfig();
@@ -1490,20 +1634,16 @@ export async function processGitHubEvent(
 				: await handlePullRequest(body!, config, fetchImpl);
 		if (deliveryId) report.deliveryId = deliveryId;
 		if (claimedDeliveryId) {
-			const compareFailure =
-				report.status === 'ignored' &&
-				report.stale === true &&
-				Boolean(
-					report.ignoredReason &&
-						/(?:compare API|Unexpected GitHub compare status)/i.test(report.ignoredReason)
-				);
-			if (compareFailure) await failGitHubDelivery(claimedDeliveryId);
-			else await completeGitHubDelivery(claimedDeliveryId);
+			if (report.status === 'failed') {
+				await failGitHubDelivery(claimedDeliveryId, claimToken);
+			} else {
+				await completeGitHubDelivery(claimedDeliveryId, claimToken);
+			}
 		}
 		return report;
 	} catch (error) {
 		if (claimedDeliveryId) {
-			await failGitHubDelivery(claimedDeliveryId).catch(() => undefined);
+			await failGitHubDelivery(claimedDeliveryId, claimToken).catch(() => undefined);
 		}
 		throw error;
 	}

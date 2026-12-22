@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Provision host prerequisites for Lolobase inside a Debian/Ubuntu LXC:
-# OS service user/group, Node.js (major matching package.json engines >=22),
+# OS service user/group, Node.js (NodeSource 22.x latest satisfying package.json engines >=22.15),
 # pnpm, and root-owned app directories. Safe to rerun.
 set -Eeuo pipefail
 umask 022
 
 NODE_MAJOR="${WIKI_NODE_MAJOR:-22}"
+MIN_NODE_MINOR=15
 SERVICE_USER="wiki"
 SERVICE_GROUP="wiki"
 APP_DIR="/opt/wiki-kb"
@@ -16,13 +17,18 @@ PROVISION_DIR="/usr/local/lib/wiki-kb"
 die() { echo "[provision-app-host] ERROR: $*" >&2; exit 1; }
 log() { echo "[provision-app-host] $*"; }
 
+node_satisfies_engine() {
+  local required_major="$1"
+  node -e "const [major,minor]=process.versions.node.split('.').map(Number); const reqMajor=Number(process.argv[1]); const minMinor=Number(process.argv[2]); const ok = major > reqMajor || (major === reqMajor && (reqMajor > 22 || minor >= minMinor)); process.exit(ok ? 0 : 1)" "$required_major" "$MIN_NODE_MINOR" >/dev/null 2>&1
+}
+
 [ "$(id -u)" -eq 0 ] || die "provision-app-host.sh must run as root"
 script_mode="$(stat -c '%a' "$0" 2>/dev/null || echo 700)"
 if (( (8#$script_mode & 8#022) != 0 )); then
   die "Refusing world/group-writable host bootstrap script (mode ${script_mode})"
 fi
 if ! [[ "$NODE_MAJOR" =~ ^[0-9]+$ ]] || [ "$NODE_MAJOR" -lt 22 ]; then
-  die "WIKI_NODE_MAJOR must be >= 22 (package.json engines requires Node >=22)."
+  die "WIKI_NODE_MAJOR must be >= 22 (package.json engines requires Node >=22.15; NodeSource 22.x installs the latest 22.x)."
 fi
 
 export DEBIAN_FRONTEND=noninteractive
@@ -30,12 +36,12 @@ log "Installing base packages..."
 apt-get update -y
 apt-get install -y ca-certificates curl gnupg
 
-CURRENT_NODE_MAJOR=""
-if command -v node >/dev/null 2>&1; then
-  CURRENT_NODE_MAJOR="$(node -p "process.versions.node.split('.')[0]" 2>/dev/null || true)"
+CURRENT_NODE_OK=""
+if command -v node >/dev/null 2>&1 && node_satisfies_engine "$NODE_MAJOR"; then
+  CURRENT_NODE_OK="yes"
 fi
-if [ -z "$CURRENT_NODE_MAJOR" ] || [ "$CURRENT_NODE_MAJOR" -lt "$NODE_MAJOR" ]; then
-  log "Installing Node.js ${NODE_MAJOR}.x from NodeSource..."
+if [ -z "$CURRENT_NODE_OK" ]; then
+  log "Installing Node.js ${NODE_MAJOR}.x from NodeSource (package.json engines requires Node >=22.15)..."
   setup_script="$(mktemp)"
   trap 'rm -f "${setup_script:-}"' EXIT
   curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" -o "$setup_script"
@@ -44,12 +50,11 @@ if [ -z "$CURRENT_NODE_MAJOR" ] || [ "$CURRENT_NODE_MAJOR" -lt "$NODE_MAJOR" ]; 
   trap - EXIT
   apt-get install -y nodejs
 else
-  log "Node.js ${CURRENT_NODE_MAJOR}.x already installed (>= ${NODE_MAJOR})."
+  log "Node.js $(node --version) already installed (satisfies package.json engines >=22.15 / required major ${NODE_MAJOR})."
 fi
 
-ACTUAL_NODE_MAJOR="$(node -p "process.versions.node.split('.')[0]")"
-if [ "$ACTUAL_NODE_MAJOR" -lt "$NODE_MAJOR" ]; then
-  die "Node.js ${NODE_MAJOR}+ is required but $(node --version) is installed."
+if ! node_satisfies_engine "$NODE_MAJOR"; then
+  die "Node.js >=22.15 (major ${NODE_MAJOR}) is required but $(node --version 2>/dev/null || echo 'missing') is installed."
 fi
 
 if ! command -v pnpm >/dev/null 2>&1; then

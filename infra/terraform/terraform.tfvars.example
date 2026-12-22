@@ -28,7 +28,7 @@ ct_ipv4_address = "dhcp"
 ct_ipv4_gateway = "192.168.1.1"
 ct_mac_address  = ""
 
-# OS/app bootstrap (provision-app-host.sh creates wiki user, Node >=22, pnpm)
+# OS/app bootstrap (provision-app-host.sh creates wiki user, Node >=22.15, pnpm)
 provision_postgres     = true
 wiki_node_major        = 22
 wiki_port              = 3000

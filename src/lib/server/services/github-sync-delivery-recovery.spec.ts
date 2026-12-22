@@ -23,8 +23,13 @@ import {
 	resetTestDatabase
 } from '../db/test-helpers.js';
 import { findPageByPath } from '../repositories/page.repo.js';
-import { getGitHubSyncState } from '../repositories/github-sync.repo.js';
-import { claimGitHubDelivery, completeGitHubDelivery } from '../repositories/github-sync.repo.js';
+import {
+	claimGitHubDelivery,
+	completeGitHubDelivery,
+	failGitHubDelivery,
+	getGitHubSyncState,
+	resetGitHubSyncState
+} from '../repositories/github-sync.repo.js';
 import { processGitHubEvent } from './github-sync.service.js';
 
 loadTestEnv();
@@ -112,11 +117,18 @@ describe.skipIf(!hasTestDatabaseUrl())('GitHub delivery claim recovery (M1c)', (
 		const fetchImpl = makeContentsFetch({ [`${REPO}:docs/guide.md`]: GUIDE_CONTENT });
 
 		mockState.failNextInsert = true;
-		await expect(
-			processGitHubEvent('push', payload, { fetchImpl, deliveryId: 'recovery-delivery-1' })
-		).rejects.toThrow(/injected page write failure/i);
+		const failed = await processGitHubEvent('push', payload, {
+			fetchImpl,
+			deliveryId: 'recovery-delivery-1'
+		});
+		expect(failed.status).toBe('failed');
+		expect(failed.ok).toBe(false);
+		expect(failed.errors.join(' ')).toContain('injected page write failure');
 		expect(await findPageByPath('guide', 'default')).toBeNull();
-		expect(await getGitHubSyncState(REPO, 'main')).toBeNull();
+		const pendingState = await getGitHubSyncState(REPO, 'main');
+		expect(pendingState?.lastSha).toBe('');
+		expect(pendingState?.resyncRequired).toBe(true);
+		expect(pendingState?.resyncSha).toBe('recovery-sha-1');
 
 		const retry = await processGitHubEvent('push', payload, {
 			fetchImpl,
@@ -125,9 +137,12 @@ describe.skipIf(!hasTestDatabaseUrl())('GitHub delivery claim recovery (M1c)', (
 		expect(retry.status).toBe('processed');
 		expect(retry.ok).toBe(true);
 		expect(retry.pages.created).toEqual(['guide']);
-		const page = await findPageByPath('guide', 'default');
-		expect(page?.content).toContain('Recovered page content.');
-		expect((await getGitHubSyncState(REPO, 'main'))?.lastSha).toBe('recovery-sha-1');
+		const retryPage = await findPageByPath('guide', 'default');
+		expect(retryPage?.content).toContain('Recovered page content.');
+		const syncedState = await getGitHubSyncState(REPO, 'main');
+		expect(syncedState?.lastSha).toBe('recovery-sha-1');
+		expect(syncedState?.resyncRequired).toBe(false);
+		expect(syncedState?.resyncSha).toBe('');
 
 		let fetches = 0;
 		const failingFetch = (async () => {
@@ -149,15 +164,18 @@ describe.skipIf(!hasTestDatabaseUrl())('GitHub delivery claim recovery (M1c)', (
 			deliveryId: 'claim-timeout-delivery',
 			event: 'push',
 			repo: REPO,
+			branch: 'main',
 			now: base,
 			ttlMs: 60 * 60 * 1000,
 			processingTimeoutMs: 60_000
 		});
 		expect(first.claimed).toBe(true);
+		expect(first.claimToken).toBeTruthy();
 		const inFlight = await claimGitHubDelivery({
 			deliveryId: 'claim-timeout-delivery',
 			event: 'push',
 			repo: REPO,
+			branch: 'main',
 			now: new Date(base.getTime() + 30_000),
 			ttlMs: 60 * 60 * 1000,
 			processingTimeoutMs: 60_000
@@ -167,20 +185,98 @@ describe.skipIf(!hasTestDatabaseUrl())('GitHub delivery claim recovery (M1c)', (
 			deliveryId: 'claim-timeout-delivery',
 			event: 'push',
 			repo: REPO,
+			branch: 'main',
 			now: new Date(base.getTime() + 120_000),
 			ttlMs: 60 * 60 * 1000,
 			processingTimeoutMs: 60_000
 		});
 		expect(stale.claimed).toBe(true);
-		await completeGitHubDelivery('claim-timeout-delivery', new Date(base.getTime() + 125_000));
+		expect(stale.claimToken).toBeTruthy();
+		expect(stale.claimToken).not.toBe(first.claimToken);
+
+		// A stale claimant cannot complete or fail the newly claimed delivery.
+		await completeGitHubDelivery(
+			'claim-timeout-delivery',
+			first.claimToken!,
+			new Date(base.getTime() + 121_000)
+		);
+		await failGitHubDelivery(
+			'claim-timeout-delivery',
+			first.claimToken!,
+			new Date(base.getTime() + 122_000)
+		);
+		const fencedInFlight = await claimGitHubDelivery({
+			deliveryId: 'claim-timeout-delivery',
+			event: 'push',
+			repo: REPO,
+			branch: 'main',
+			now: new Date(base.getTime() + 130_000),
+			ttlMs: 60 * 60 * 1000,
+			processingTimeoutMs: 60_000
+		});
+		expect(fencedInFlight).toMatchObject({ claimed: false, reason: 'in_flight' });
+
+		await completeGitHubDelivery(
+			'claim-timeout-delivery',
+			stale.claimToken!,
+			new Date(base.getTime() + 131_000)
+		);
 		const completed = await claimGitHubDelivery({
 			deliveryId: 'claim-timeout-delivery',
 			event: 'push',
 			repo: REPO,
+			branch: 'main',
 			now: new Date(base.getTime() + 180_000),
 			ttlMs: 60 * 60 * 1000,
 			processingTimeoutMs: 60_000
 		});
 		expect(completed).toMatchObject({ claimed: false, reason: 'completed' });
+	});
+
+	it('scopes manual delivery reset to the requested repo+branch', async () => {
+		const base = new Date('2026-03-02T00:00:00Z');
+		const mainClaim = await claimGitHubDelivery({
+			deliveryId: 'reset-main-delivery',
+			event: 'push',
+			repo: REPO,
+			branch: 'main',
+			now: base,
+			ttlMs: 60 * 60 * 1000,
+			processingTimeoutMs: 60_000
+		});
+		const featureClaim = await claimGitHubDelivery({
+			deliveryId: 'reset-feature-delivery',
+			event: 'push',
+			repo: REPO,
+			branch: 'feature',
+			now: base,
+			ttlMs: 60 * 60 * 1000,
+			processingTimeoutMs: 60_000
+		});
+		expect(mainClaim.claimed).toBe(true);
+		expect(featureClaim.claimed).toBe(true);
+
+		const reset = await resetGitHubSyncState(REPO, 'main');
+		expect(reset.deliveriesDeleted).toBe(1);
+		const mainAfterReset = await claimGitHubDelivery({
+			deliveryId: 'reset-main-delivery',
+			event: 'push',
+			repo: REPO,
+			branch: 'main',
+			now: new Date(base.getTime() + 1_000),
+			ttlMs: 60 * 60 * 1000,
+			processingTimeoutMs: 60_000
+		});
+		expect(mainAfterReset.claimed).toBe(true);
+		const featureStillInFlight = await claimGitHubDelivery({
+			deliveryId: 'reset-feature-delivery',
+			event: 'push',
+			repo: REPO,
+			branch: 'feature',
+			now: new Date(base.getTime() + 1_000),
+			ttlMs: 60 * 60 * 1000,
+			processingTimeoutMs: 60_000
+		});
+		expect(featureStillInFlight).toMatchObject({ claimed: false, reason: 'in_flight' });
 	});
 });

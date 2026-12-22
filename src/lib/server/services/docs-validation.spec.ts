@@ -441,6 +441,225 @@ describe('docs validation service and CLI', () => {
 		).toBe(false);
 	});
 
+	it('matches renderer code/heading preprocessing, excludes frontmatter headings, and covers markdown low edge cases', () => {
+		const codeLinks = validateDocsSet(
+			[
+				{
+					path: 'docs/code.md',
+					content: [
+						'# Code',
+						'',
+						'- item',
+						'    [dead list](missing-list-indent.md)',
+						'',
+						'Paragraph',
+						'    [dead para](missing-para-indent.md)',
+						'',
+						'Text',
+						'',
+						'    [indented code](missing-indented-code.md)',
+						'',
+						'~~~',
+						'[tilde code](missing-tilde.md)',
+						'~~~',
+						'',
+						'````md',
+						'```',
+						'[nested code](missing-nested.md)',
+						'```',
+						'````',
+						'',
+						'> ```md',
+						'> [bq code](missing-bq.md)',
+						'> ```',
+						'',
+						'<pre><code>[html code](missing-html-pre.md)</code></pre>',
+						'',
+						'Inline `[inline code](missing-inline.md)` safe.'
+					].join('\n')
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		const deadMessages = codeLinks.issues
+			.filter((item) => item.code === 'dead_link')
+			.map((item) => item.message);
+		expect(deadMessages.some((message) => message.includes('missing-list-indent.md'))).toBe(true);
+		expect(deadMessages.some((message) => message.includes('missing-para-indent.md'))).toBe(true);
+		for (const masked of [
+			'missing-indented-code.md',
+			'missing-tilde.md',
+			'missing-nested.md',
+			'missing-bq.md',
+			'missing-html-pre.md',
+			'missing-inline.md'
+		]) {
+			expect(deadMessages.some((message) => message.includes(masked)), masked).toBe(false);
+		}
+
+		const headingFixtures = validateDocsSet(
+			[
+				{
+					path: 'docs/wiki.md',
+					content:
+						'# See [[docs/page|Guide]] and [[other]]\n\n[Good](#see-guide-and-other) [Raw](#see-docspageguide-and-other)'
+				},
+				{
+					path: 'docs/mdx.md',
+					content: '# Hi <Callout>World</Callout>\n\n[Good](#hi) [Bad](#hi-world)'
+				},
+				{
+					path: 'docs/math.md',
+					content: '# Energy $E=mc^2$ here\n\n[Good](#energy-emc2-here) [Bad](#energy-math)'
+				},
+				{
+					path: 'docs/inline.md',
+					content: '# Use `foo` here\n\n[Good](#use-foo-here)'
+				},
+				{
+					path: 'docs/dup.md',
+					content: '# Same\n\n# Same\n\n[Good](#same-1)'
+				},
+				{
+					path: 'docs/setext.md',
+					content: 'Guide\n=====\n\nSub\n---\n\n[Good](#sub)'
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		for (const good of [
+			'#see-guide-and-other',
+			'#hi',
+			'#energy-emc2-here',
+			'#use-foo-here',
+			'#same-1',
+			'#sub'
+		]) {
+			expect(
+				headingFixtures.issues.some((item) =>
+					item.message.includes(`"${good}"`)
+				),
+				good
+			).toBe(false);
+		}
+		for (const bad of [
+			'#see-docspageguide-and-other',
+			'#hi-world',
+			'#energy-math'
+		]) {
+			expect(
+				headingFixtures.issues.some((item) => item.message.includes(`"${bad}"`)),
+				bad
+			).toBe(true);
+		}
+
+		const frontmatterHeadings = validateDocsSet(
+			[
+				{
+					path: 'docs/guide.md',
+					content: [
+						'# Guide',
+						'',
+						'[Real](other.md#real-heading) [Fake](other.md#fake) [Title](other.md#other-title)'
+					].join('\n')
+				},
+				{
+					path: 'docs/other.md',
+					content: ['---', 'title: Other Title', '# Fake', '---', '# Real Heading'].join('\n')
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(
+			frontmatterHeadings.issues.some((item) => item.message.includes('other.md#real-heading'))
+		).toBe(false);
+		expect(
+			frontmatterHeadings.issues.some((item) => item.message.includes('other.md#fake'))
+		).toBe(true);
+		expect(
+			frontmatterHeadings.issues.some((item) => item.message.includes('other.md#other-title'))
+		).toBe(true);
+
+		const explicitIds = validateDocsSet(
+			[
+				{
+					path: 'docs/explicit.md',
+					content:
+						'# Heading\n\n<h2 data-id="fake-id">Fake</h2>\n<h2 id="real-id">Real</h2>\n\n[Real](#real-id) [Fake](#fake-id)'
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(explicitIds.issues.some((item) => item.message.includes('#real-id'))).toBe(false);
+		expect(explicitIds.issues.some((item) => item.message.includes('#fake-id'))).toBe(true);
+
+		const linkEdgeCases = validateDocsSet(
+			[
+				{
+					path: 'docs/links.md',
+					content: [
+						'# Links',
+						'',
+						'\\[escaped](missing-escaped.md)',
+						'\\\\[double-escape](missing-double.md)',
+						"[single title](missing-single.md 'Title')",
+						'[![alt text](image.png)](missing-linked-image.md)',
+						'![standalone image](image.png)',
+						'[valid single title](links.md "Ok")'
+					].join('\n')
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		const linkMessages = linkEdgeCases.issues
+			.filter((item) => item.code === 'dead_link')
+			.map((item) => item.message);
+		expect(linkMessages.some((message) => message.includes('missing-escaped.md'))).toBe(false);
+		expect(linkMessages.some((message) => message.includes('missing-double.md'))).toBe(true);
+		expect(linkMessages.some((message) => message.includes('missing-single.md'))).toBe(true);
+		expect(linkMessages.some((message) => message.includes('missing-linked-image.md'))).toBe(true);
+		expect(linkMessages.some((message) => message.includes('image.png'))).toBe(false);
+
+		const yamlSniffing = validateDocsSet(
+			[
+				{
+					path: 'docs/api/nested.yaml',
+					content: 'spec:\n  openapi: 3.0.3\n  info:\n    title: Nested\n    version: 1\n'
+				},
+				{
+					path: 'docs/api/block.yaml',
+					content: 'description: |\n  openapi: 3.0.3\n  info: blocked\n'
+				},
+				{
+					path: 'docs/api/top-level.yaml',
+					content: 'openapi: 2.0\ninfo:\n  title: Old\n  version: 1\npaths: {}\n'
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(
+			yamlSniffing.issues.some(
+				(item) => item.path === 'docs/api/nested.yaml' && item.code === 'invalid_openapi'
+			)
+		).toBe(false);
+		expect(
+			yamlSniffing.issues.some(
+				(item) => item.path === 'docs/api/block.yaml' && item.code === 'invalid_openapi'
+			)
+		).toBe(false);
+		expect(
+			yamlSniffing.issues.some(
+				(item) => item.path === 'docs/api/top-level.yaml' && item.code === 'invalid_openapi'
+			)
+		).toBe(true);
+
+		const h2Only = parseDocFile('docs/h2.md', '## Only Subheading\n\nBody');
+		expect(h2Only.metadata).toBeNull();
+		expect(h2Only.issues.some((item) => item.message.includes('top-level H1'))).toBe(true);
+		const h1AfterH2 = parseDocFile('docs/h1.md', '## Subheading\n\n# Real Title\n\nBody');
+		expect(h1AfterH2.metadata?.title).toBe('Real Title');
+	});
+
 	it('runs as a standalone CLI with zero/non-zero exit codes and JSON output', async () => {
 		const dir = await mkdtemp(path.join(os.tmpdir(), 'lolobase-check-docs-'));
 		try {

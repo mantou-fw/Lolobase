@@ -316,6 +316,37 @@ async function pageVersionCount(pageId: string): Promise<number> {
 	return Math.max(0, (await getNextVersionNumber(pageId, 'default')) - 1);
 }
 
+const FRESHNESS_BASE_CONTENTS: Record<string, string> = {
+	[`${REPO}:docs/docs.json`]: VALID_MANIFEST,
+	[`${REPO}:docs/guide.md`]: GUIDE_MD,
+	[`${REPO}:docs/api/reference.md`]: API_REFERENCE_MD,
+	[`${REPO}:docs/guides/start.mdx`]: START_MDX
+};
+
+async function primeFreshnessBase(): Promise<void> {
+	const mock = makeMockFetch({ contents: FRESHNESS_BASE_CONTENTS });
+	const result = await processGitHubEvent(
+		'push',
+		pushPayload(
+			REPO,
+			'refs/heads/main',
+			'fb-sha-1',
+			{
+				added: [
+					'docs/docs.json',
+					'docs/guide.md',
+					'docs/api/reference.md',
+					'docs/guides/start.mdx'
+				]
+			},
+			{ before: 'fb-base', timestamp: '2026-02-01T00:00:00Z' }
+		),
+		{ fetchImpl: mock.fetchImpl, deliveryId: 'fb-prime-delivery' }
+	);
+	expect(result.status).toBe('processed');
+	expect(result.ok).toBe(true);
+}
+
 describe.skipIf(!hasTestDatabaseUrl())('GitHub webhook docs sync and Autopilot PR flow', () => {
 	beforeAll(() => {
 		for (const key of ENV_KEYS) savedEnv[key] = process.env[key];
@@ -717,7 +748,7 @@ THIRD_GUIDE_BODY
 		expect((await findPageByPath('api/reference', 'default'))?.publishState).toBe('draft');
 
 		// Out-of-order older timestamp must be ignored without fetching.
-		const olderMock = makeMockFetch({ contents: contentsA });
+		const olderMock = makeMockFetch({ contents: contentsA, compare: { status: 'behind' } });
 		const older = await processGitHubEvent(
 			'push',
 			pushPayload(
@@ -1534,34 +1565,11 @@ API_ONE
 		}
 	});
 
-	it('fails closed unless fast-forward or GitHub compare explicitly reports ahead', async () => {
-		const baseContents: Record<string, string> = {
-			[`${REPO}:docs/docs.json`]: VALID_MANIFEST,
-			[`${REPO}:docs/guide.md`]: GUIDE_MD,
-			[`${REPO}:docs/api/reference.md`]: API_REFERENCE_MD,
-			[`${REPO}:docs/guides/start.mdx`]: START_MDX
-		};
-		const prime = async () => {
-			await resetTestDatabase();
-			const mock = makeMockFetch({ contents: baseContents });
-			const result = await processGitHubEvent(
-				'push',
-				pushPayload(
-					REPO,
-					'refs/heads/main',
-					'fb-sha-1',
-					{ added: ['docs/docs.json', 'docs/guide.md', 'docs/api/reference.md', 'docs/guides/start.mdx'] },
-					{ before: 'fb-base', timestamp: '2026-02-01T00:00:00Z' }
-				),
-				{ fetchImpl: mock.fetchImpl, deliveryId: 'fb-prime-delivery' }
-			);
-			expect(result.ok).toBe(true);
-		};
-
-		await prime();
+	it('accepts fast-forward pushes without compare and rejects stale/out-of-order pushes', async () => {
+		await primeFreshnessBase();
 		{
 			const mock = makeMockFetch({
-				contents: { ...baseContents, [`${REPO}:docs/guide.md`]: UPDATED_GUIDE_MD }
+				contents: { ...FRESHNESS_BASE_CONTENTS, [`${REPO}:docs/guide.md`]: UPDATED_GUIDE_MD }
 			});
 			const fastForward = await processGitHubEvent(
 				'push',
@@ -1584,33 +1592,68 @@ API_ONE
 			expect((await getGitHubSyncState(REPO, 'main'))?.lastSha).toBe('fb-fast-forward');
 		}
 
-		const failureScenarios: Array<{
+		const guideBefore = await findPageByPath('guide', 'default');
+		const versionsBefore = await pageVersionCount(guideBefore!.id);
+		const staleScenarios: Array<{
 			name: string;
-			compare?: MockConfig['compare'];
-			timestamp?: string;
+			compare: MockConfig['compare'];
+			forced?: boolean;
 		}> = [
-			{ name: 'compare500', compare: { httpStatus: 500 } },
-			{ name: 'malformed', compare: { raw: '{broken' } },
-			{
-				name: 'oversized-compare',
-				compare: {
-					raw: `{"status":"ahead","pad":"${'x'.repeat(2_100_000)}"}`
-				}
-			},
 			{ name: 'diverged', compare: { status: 'diverged' } },
 			{ name: 'behind', compare: { status: 'behind' } },
-			{
-				name: 'equal-timestamp-no-compare',
-				compare: undefined,
-				timestamp: '2026-02-01T00:00:00Z'
-			},
-			{ name: 'missing-timestamp-no-compare', compare: undefined, timestamp: undefined }
+			{ name: 'identical', compare: { status: 'identical' } },
+			{ name: 'forced-behind', compare: { status: 'behind' }, forced: true }
 		];
-		for (let index = 0; index < failureScenarios.length; index += 1) {
-			await prime();
-			const scenario = failureScenarios[index]!;
+		for (const scenario of staleScenarios) {
 			const mock = makeMockFetch({
-				contents: { ...baseContents, [`${REPO}:docs/guide.md`]: UPDATED_GUIDE_MD },
+				contents: { ...FRESHNESS_BASE_CONTENTS, [`${REPO}:docs/guide.md`]: UPDATED_GUIDE_MD },
+				compare: scenario.compare
+			});
+			const result = await processGitHubEvent(
+				'push',
+				pushPayload(
+					REPO,
+					'refs/heads/main',
+					`fb-stale-${scenario.name}`,
+					{ modified: ['docs/guide.md'] },
+					{ before: 'different-before', forced: scenario.forced }
+				),
+				{ fetchImpl: mock.fetchImpl, deliveryId: `fb-stale-delivery-${scenario.name}` }
+			);
+			expect(result.status, scenario.name).toBe('ignored');
+			expect(result.stale, scenario.name).toBe(true);
+			expect(result.pages.updated, scenario.name).toEqual([]);
+			if (scenario.compare?.status === 'identical') {
+				expect(result.duplicate, scenario.name).toBe(true);
+			}
+			expect(mock.requests.some((item) => item.url.includes('/compare/')), scenario.name).toBe(true);
+			const guide = await findPageByPath('guide', 'default');
+			expect(guide?.content, scenario.name).toContain('Updated body from GitHub push.');
+			expect(await pageVersionCount(guide!.id), scenario.name).toBe(versionsBefore);
+			expect((await getGitHubSyncState(REPO, 'main'))?.lastSha, scenario.name).toBe('fb-fast-forward');
+		}
+	});
+
+	const compareFailureScenarios: Array<{
+		name: string;
+		compare?: MockConfig['compare'];
+		errorText: string;
+	}> = [
+		{ name: 'http-500', compare: { httpStatus: 500 }, errorText: 'HTTP 500' },
+		{ name: 'malformed-json', compare: { raw: '{broken' }, errorText: 'invalid JSON' },
+		{
+			name: 'oversized',
+			compare: { raw: `{"status":"ahead","pad":"${'x'.repeat(2_100_000)}"}` },
+			errorText: 'size limit'
+		},
+		{ name: 'ambiguous-status', compare: { raw: '{"ahead_by":1}' }, errorText: 'ambiguous' },
+		{ name: 'unexpected-compare-url', compare: undefined, errorText: 'HTTP 500' }
+	];
+	for (const scenario of compareFailureScenarios) {
+		it(`fails closed with a pending resync marker when compare is unavailable (${scenario.name})`, async () => {
+			await primeFreshnessBase();
+			const mock = makeMockFetch({
+				contents: { ...FRESHNESS_BASE_CONTENTS, [`${REPO}:docs/guide.md`]: UPDATED_GUIDE_MD },
 				...(scenario.compare ? { compare: scenario.compare } : {})
 			});
 			const result = await processGitHubEvent(
@@ -1618,137 +1661,303 @@ API_ONE
 				pushPayload(
 					REPO,
 					'refs/heads/main',
-					`fb-reject-${index}`,
+					`fb-compare-fail-${scenario.name}`,
 					{ modified: ['docs/guide.md'] },
-					{
-						before: 'different-before',
-						...(scenario.timestamp ? { timestamp: scenario.timestamp } : {})
-					}
+					{ before: 'different-before', timestamp: '2026-02-01T00:00:00Z' }
 				),
-				{ fetchImpl: mock.fetchImpl, deliveryId: `fb-reject-delivery-${index}` }
+				{ fetchImpl: mock.fetchImpl, deliveryId: `fb-compare-fail-delivery-${scenario.name}` }
 			);
-			expect(result.status, scenario.name).toBe('ignored');
-			expect(result.stale, scenario.name).toBe(true);
-			expect(result.pages.updated, scenario.name).toEqual([]);
-			const guide = await findPageByPath('guide', 'default');
-			expect(guide?.content, scenario.name).not.toContain('Updated body from GitHub push.');
-			expect(await pageVersionCount(guide!.id), scenario.name).toBe(1);
-			expect((await getGitHubSyncState(REPO, 'main'))?.lastSha, scenario.name).toBe('fb-sha-1');
-		}
-
-		await prime();
-		{
-			const retryPayload = pushPayload(
-				REPO,
-				'refs/heads/main',
-				'fb-retry-1',
-				{ modified: ['docs/guide.md'] },
-				{ before: 'different-before' }
-			);
-			const failedMock = makeMockFetch({
-				contents: { ...baseContents, [`${REPO}:docs/guide.md`]: UPDATED_GUIDE_MD },
-				compare: { httpStatus: 500 }
-			});
-			const failed = await processGitHubEvent('push', retryPayload, {
-				fetchImpl: failedMock.fetchImpl,
-				deliveryId: 'fb-retry-delivery'
-			});
-			expect(failed.status).toBe('ignored');
-			expect(failed.stale).toBe(true);
-			expect((await findPageByPath('guide', 'default'))?.content).not.toContain(
-				'Updated body from GitHub push.'
-			);
-			const retryMock = makeMockFetch({
-				contents: { ...baseContents, [`${REPO}:docs/guide.md`]: UPDATED_GUIDE_MD },
-				compare: { status: 'ahead' }
-			});
-			const retried = await processGitHubEvent('push', retryPayload, {
-				fetchImpl: retryMock.fetchImpl,
-				deliveryId: 'fb-retry-delivery'
-			});
-			expect(retried.status).toBe('processed');
-			expect(retried.ok).toBe(true);
-			expect((await findPageByPath('guide', 'default'))?.content).toContain(
-				'Updated body from GitHub push.'
-			);
-			expect((await getGitHubSyncState(REPO, 'main'))?.lastSha).toBe('fb-retry-1');
-		}
-
-		await prime();
-		{
-			const mock = makeMockFetch({
-				contents: { ...baseContents, [`${REPO}:docs/guide.md`]: UPDATED_GUIDE_MD },
-				compare: { status: 'identical' }
-			});
-			const identical = await processGitHubEvent(
-				'push',
-				pushPayload(
-					REPO,
-					'refs/heads/main',
-					'fb-identical',
-					{ modified: ['docs/guide.md'] },
-					{ before: 'different-before' }
-				),
-				{ fetchImpl: mock.fetchImpl, deliveryId: 'fb-identical-delivery' }
-			);
-			expect(identical.status).toBe('ignored');
-			expect(identical.duplicate).toBe(true);
-			expect(identical.stale).toBe(true);
-			expect((await findPageByPath('guide', 'default'))?.content).not.toContain(
-				'Updated body from GitHub push.'
-			);
-		}
-
-		await prime();
-		{
-			const mock = makeMockFetch({
-				contents: { ...baseContents, [`${REPO}:docs/guide.md`]: UPDATED_GUIDE_MD },
-				compare: { status: 'ahead' }
-			});
-			const ahead = await processGitHubEvent(
-				'push',
-				pushPayload(
-					REPO,
-					'refs/heads/main',
-					'fb-ahead',
-					{ modified: ['docs/guide.md'] },
-					{ before: 'different-before', forced: true, timestamp: '2026-02-01T00:00:00Z' }
-				),
-				{ fetchImpl: mock.fetchImpl, deliveryId: 'fb-ahead-delivery' }
-			);
-			expect(ahead.status).toBe('processed');
-			expect(ahead.ok).toBe(true);
-			expect(ahead.pages.updated).toEqual(['guide']);
-			expect((await findPageByPath('guide', 'default'))?.content).toContain(
-				'Updated body from GitHub push.'
-			);
-			expect((await getGitHubSyncState(REPO, 'main'))?.lastSha).toBe('fb-ahead');
-		}
-
-		await prime();
-		{
-			const mock = makeMockFetch({
-				contents: { ...baseContents, [`${REPO}:docs/guide.md`]: UPDATED_GUIDE_MD },
-				compare: { status: 'behind' }
-			});
-			const forcedFastForward = await processGitHubEvent(
-				'push',
-				pushPayload(
-					REPO,
-					'refs/heads/main',
-					'fb-forced-behind',
-					{ modified: ['docs/guide.md'] },
-					{ before: 'fb-sha-1', forced: true }
-				),
-				{ fetchImpl: mock.fetchImpl, deliveryId: 'fb-forced-behind-delivery' }
-			);
-			expect(forcedFastForward.status).toBe('ignored');
-			expect(forcedFastForward.stale).toBe(true);
+			expect(result.status).toBe('failed');
+			expect(result.ok).toBe(false);
+			expect(result.stale).toBe(true);
+			expect(result.errors.join(' ')).toContain(scenario.errorText);
 			expect(mock.requests.some((item) => item.url.includes('/compare/'))).toBe(true);
-			expect((await findPageByPath('guide', 'default'))?.content).not.toContain(
-				'Updated body from GitHub push.'
-			);
-		}
+			const guide = await findPageByPath('guide', 'default');
+			expect(guide?.content).not.toContain('Updated body from GitHub push.');
+			expect(await pageVersionCount(guide!.id)).toBe(1);
+			const state = await getGitHubSyncState(REPO, 'main');
+			expect(state?.lastSha).toBe('fb-sha-1');
+			expect(state?.resyncRequired).toBe(true);
+			expect(state?.resyncSha).toBe(`fb-compare-fail-${scenario.name}`);
+		});
+	}
+
+	it('keeps a compare-failed push pending and blocks newer pushes until its retry succeeds (F1 leapfrog)', async () => {
+		await primeFreshnessBase();
+		const pushB = pushPayload(
+			REPO,
+			'refs/heads/main',
+			'fb-leap-b',
+			{ modified: ['docs/guide.md'] },
+			{ before: 'different-before', forced: true }
+		);
+		const failedMock = makeMockFetch({
+			contents: { ...FRESHNESS_BASE_CONTENTS, [`${REPO}:docs/guide.md`]: UPDATED_GUIDE_MD },
+			compare: { httpStatus: 500 }
+		});
+		const failed = await processGitHubEvent('push', pushB, {
+			fetchImpl: failedMock.fetchImpl,
+			deliveryId: 'fb-leap-b-delivery'
+		});
+		expect(failed.status).toBe('failed');
+		expect(failed.ok).toBe(false);
+		expect((await findPageByPath('guide', 'default'))?.content).not.toContain(
+			'Updated body from GitHub push.'
+		);
+		let state = await getGitHubSyncState(REPO, 'main');
+		expect(state).toMatchObject({
+			lastSha: 'fb-sha-1',
+			resyncRequired: true,
+			resyncSha: 'fb-leap-b'
+		});
+
+		const otherContent = `---
+title: Other Page
+description: Created after B
+---
+# Other Page
+
+OTHER_BODY
+`;
+		const pushC = pushPayload(
+			REPO,
+			'refs/heads/main',
+			'fb-leap-c',
+			{ added: ['docs/other.md'] },
+			{ before: 'fb-leap-b', timestamp: '2026-02-02T00:00:00Z' }
+		);
+		const blockedMock = makeMockFetch({
+			contents: {
+				...FRESHNESS_BASE_CONTENTS,
+				[`${REPO}:docs/other.md`]: otherContent
+			}
+		});
+		const blocked = await processGitHubEvent('push', pushC, {
+			fetchImpl: blockedMock.fetchImpl,
+			deliveryId: 'fb-leap-c-blocked-delivery'
+		});
+		expect(blocked.status).toBe('failed');
+		expect(blocked.ok).toBe(false);
+		expect(blocked.errors.join(' ')).toContain('Pending resync blocked');
+		expect(blockedMock.requests).toEqual([]);
+		expect(await findPageByPath('other', 'default')).toBeNull();
+		state = await getGitHubSyncState(REPO, 'main');
+		expect(state).toMatchObject({
+			lastSha: 'fb-sha-1',
+			resyncRequired: true,
+			resyncSha: 'fb-leap-b'
+		});
+
+		// PR validation on the same repo+branch is blocked by the pending marker too.
+		const blockedPr = await processGitHubEvent(
+			'pull_request',
+			pullRequestPayload({ number: 91, title: 'Blocked PR', headSha: 'fb-pr-blocked' }),
+			{
+				fetchImpl: (async () => {
+					throw new Error('blocked PR must not fetch');
+				}) as unknown as typeof fetch,
+				deliveryId: 'fb-leap-pr-blocked-delivery'
+			}
+		);
+		expect(blockedPr.status).toBe('failed');
+		expect(blockedPr.errors.join(' ')).toContain('Manual resync required');
+
+		const retryMock = makeMockFetch({
+			contents: { ...FRESHNESS_BASE_CONTENTS, [`${REPO}:docs/guide.md`]: UPDATED_GUIDE_MD },
+			compare: { status: 'ahead' }
+		});
+		const retried = await processGitHubEvent('push', pushB, {
+			fetchImpl: retryMock.fetchImpl,
+			deliveryId: 'fb-leap-b-delivery'
+		});
+		expect(retried.status).toBe('processed');
+		expect(retried.ok).toBe(true);
+		expect((await findPageByPath('guide', 'default'))?.content).toContain(
+			'Updated body from GitHub push.'
+		);
+		state = await getGitHubSyncState(REPO, 'main');
+		expect(state).toMatchObject({
+			lastSha: 'fb-leap-b',
+			resyncRequired: false,
+			resyncSha: ''
+		});
+
+		const cMock = makeMockFetch({
+			contents: {
+				...FRESHNESS_BASE_CONTENTS,
+				[`${REPO}:docs/other.md`]: otherContent
+			}
+		});
+		const cResult = await processGitHubEvent('push', pushC, {
+			fetchImpl: cMock.fetchImpl,
+			deliveryId: 'fb-leap-c-delivery'
+		});
+		expect(cResult.status).toBe('processed');
+		expect(cResult.ok).toBe(true);
+		expect(cResult.pages.created).toEqual(['other']);
+		expect((await findPageByPath('other', 'default'))?.content).toContain('OTHER_BODY');
+		expect((await getGitHubSyncState(REPO, 'main'))?.lastSha).toBe('fb-leap-c');
+	});
+
+	it('does not advance state when a per-file contents fetch fails and retries the failed delivery successfully (F2)', async () => {
+		await primeFreshnessBase();
+		const newContent = `---
+title: New Page
+description: Added after base
+---
+# New Page
+
+NEW_PAGE_BODY
+`;
+		const pushD1 = pushPayload(
+			REPO,
+			'refs/heads/main',
+			'fb-file-fail-1',
+			{ added: ['docs/new.md'] },
+			{ before: 'fb-sha-1', timestamp: '2026-02-03T00:00:00Z' }
+		);
+		const inner = makeMockFetch({
+			contents: {
+				...FRESHNESS_BASE_CONTENTS,
+				[`${REPO}:docs/new.md`]: newContent
+			}
+		});
+		let failNewFetch = true;
+		let newFetches = 0;
+		const flakyFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url =
+				typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes('/contents/docs/new.md')) {
+				newFetches += 1;
+				if (failNewFetch) {
+					return new Response(JSON.stringify({ message: 'upstream failure' }), {
+						status: 500,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+			}
+			return inner.fetchImpl(input, init);
+		}) as unknown as typeof fetch;
+
+		const failed = await processGitHubEvent('push', pushD1, {
+			fetchImpl: flakyFetch,
+			deliveryId: 'fb-file-fail-delivery'
+		});
+		expect(failed.status).toBe('failed');
+		expect(failed.ok).toBe(false);
+		expect(failed.errors.join(' ')).toContain('HTTP 500');
+		expect(await findPageByPath('new', 'default')).toBeNull();
+		let state = await getGitHubSyncState(REPO, 'main');
+		expect(state).toMatchObject({
+			lastSha: 'fb-sha-1',
+			resyncRequired: true,
+			resyncSha: 'fb-file-fail-1'
+		});
+
+		failNewFetch = false;
+		const retried = await processGitHubEvent('push', pushD1, {
+			fetchImpl: flakyFetch,
+			deliveryId: 'fb-file-fail-delivery'
+		});
+		expect(retried.status).toBe('processed');
+		expect(retried.ok).toBe(true);
+		expect(retried.pages.created).toEqual(['new']);
+		expect(newFetches).toBe(2);
+		expect((await findPageByPath('new', 'default'))?.content).toContain('NEW_PAGE_BODY');
+		state = await getGitHubSyncState(REPO, 'main');
+		expect(state).toMatchObject({
+			lastSha: 'fb-file-fail-1',
+			resyncRequired: false,
+			resyncSha: ''
+		});
+
+		const duplicate = await processGitHubEvent('push', pushD1, {
+			fetchImpl: (async () => {
+				throw new Error('completed duplicate must not fetch');
+			}) as unknown as typeof fetch,
+			deliveryId: 'fb-file-fail-delivery'
+		});
+		expect(duplicate.status).toBe('ignored');
+		expect(duplicate.ignoredReason).toContain('Duplicate webhook delivery');
+	});
+
+	it('retries a per-file fetch failure with a fresh delivery ID after the failed delivery', async () => {
+		await primeFreshnessBase();
+		const newContent = `---
+title: Fresh Retry Page
+---
+# Fresh Retry Page
+
+FRESH_RETRY_BODY
+`;
+		const pushD1 = pushPayload(
+			REPO,
+			'refs/heads/main',
+			'fb-file-new-delivery',
+			{ added: ['docs/fresh.md'] },
+			{ before: 'fb-sha-1' }
+		);
+		const inner = makeMockFetch({
+			contents: {
+				...FRESHNESS_BASE_CONTENTS,
+				[`${REPO}:docs/fresh.md`]: newContent
+			}
+		});
+		const failed = await processGitHubEvent('push', pushD1, {
+			fetchImpl: (async () => {
+				return new Response(JSON.stringify({ message: 'temporary' }), {
+					status: 503,
+					headers: { 'content-type': 'application/json' }
+				});
+			}) as unknown as typeof fetch,
+			deliveryId: 'fb-file-retry-old-delivery'
+		});
+		expect(failed.status).toBe('failed');
+		expect((await getGitHubSyncState(REPO, 'main'))?.resyncSha).toBe('fb-file-new-delivery');
+
+		const retried = await processGitHubEvent('push', pushD1, {
+			fetchImpl: inner.fetchImpl,
+			deliveryId: 'fb-file-retry-new-delivery'
+		});
+		expect(retried.status).toBe('processed');
+		expect(retried.ok).toBe(true);
+		expect(retried.pages.created).toEqual(['fresh']);
+		expect((await findPageByPath('fresh', 'default'))?.content).toContain('FRESH_RETRY_BODY');
+		expect((await getGitHubSyncState(REPO, 'main'))?.lastSha).toBe('fb-file-new-delivery');
+	});
+
+	it('fails PR validation when a changed file fetch fails and retries the failed delivery', async () => {
+		const prPayload = pullRequestPayload({
+			number: 92,
+			title: 'PR fetch failure',
+			headSha: 'pr-fetch-fail-sha',
+			headRepo: FORK_REPO
+		});
+		const prFiles = {
+			[`${REPO}#92`]: [{ filename: 'docs/guide.md', status: 'modified' }]
+		};
+		const failedMock = makeMockFetch({ contents: {}, prFiles });
+		const failed = await processGitHubEvent('pull_request', prPayload, {
+			fetchImpl: failedMock.fetchImpl,
+			deliveryId: 'pr-fetch-fail-delivery'
+		});
+		expect(failed.status).toBe('failed');
+		expect(failed.ok).toBe(false);
+		expect(failed.errors.join(' ')).toContain('HTTP 404');
+		expect(await getPendingProposalCount('default')).toBe(0);
+
+		const retryMock = makeMockFetch({
+			contents: { [`${FORK_REPO}:docs/guide.md`]: PR_DOC_MD },
+			prFiles
+		});
+		const retried = await processGitHubEvent('pull_request', prPayload, {
+			fetchImpl: retryMock.fetchImpl,
+			deliveryId: 'pr-fetch-fail-delivery'
+		});
+		expect(retried.status).toBe('processed');
+		expect(retried.ok).toBe(true);
+		expect(retried.autopilot).toMatchObject({ triggered: false });
+		expect(retried.validation?.ok).toBe(true);
 	});
 
 	it('rejects >500-file push fan-out, records resync marker, blocks later small pushes until manual reset', async () => {
@@ -1788,9 +1997,9 @@ API_ONE
 			fetchImpl: blockedMock.fetchImpl,
 			deliveryId: 'fanout-small-delivery'
 		});
-		expect(blocked.status).toBe('ignored');
-		expect(blocked.stale).toBe(true);
-		expect(blocked.ignoredReason).toContain('Manual resync required');
+		expect(blocked.status).toBe('failed');
+		expect(blocked.ok).toBe(false);
+		expect(blocked.errors.join(' ')).toContain('Pending resync blocked');
 		expect(blockedMock.requests).toEqual([]);
 		expect(await findPageByPath('guide', 'default')).toBeNull();
 

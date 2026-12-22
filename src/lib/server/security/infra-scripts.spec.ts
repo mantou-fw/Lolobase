@@ -18,14 +18,20 @@ describe('QA batch B infrastructure and deploy hardening invariants', () => {
 		expect(remote).not.toContain('bash "$APP_DIR/scripts/provision-postgres.sh"');
 		expect(remote).not.toMatch(/chown -R wiki:wiki "\$APP_DIR"/);
 		expect(remote).toContain('chown -R root:root "$APP_DIR/build.next" "$APP_DIR/scripts.next"');
-		expect(remote).toContain('Node.js >=22 is required');
+		expect(remote).toContain('Node.js >=22.15 is required');
 		expect(remote).toContain('OS user \'${SERVICE_USER}\' is missing');
 
 		expect(host).toContain('useradd --system --gid "$SERVICE_GROUP"');
 		expect(host).toContain('deb.nodesource.com/setup_${NODE_MAJOR}.x');
 		expect(host).toContain('npm install -g pnpm@10');
+		expect(host).toContain('MIN_NODE_MINOR=15');
+		expect(host).toContain('node_satisfies_engine');
+		expect(host).toContain('Node.js >=22.15');
 		const packageJson = JSON.parse(read('package.json'));
 		expect(packageJson.engines.node).toBe('>=22.15');
+		expect(read('infra/terraform/variables.tf')).toContain('>=22.15');
+		expect(read('infra/terraform/terraform.tfvars.example')).toContain('Node >=22.15');
+		expect(read('infra/terraform/README.md')).toContain('>=22.15');
 	});
 
 	it('H-07: backup runs as postgres-compatible owner, uses custom pg_dump, logs, traps, off-host copy, and docs restore', () => {

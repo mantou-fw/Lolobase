@@ -142,19 +142,13 @@ function contentLooksLikeOpenApi(content: string): boolean {
 	const trimmed = content.trim();
 	if (!trimmed) return false;
 	try {
-		const parsed: unknown = JSON.parse(trimmed);
-		return (
-			Boolean(parsed) &&
-			typeof parsed === 'object' &&
-			!Array.isArray(parsed) &&
-			typeof (parsed as Record<string, unknown>).openapi === 'string'
-		);
+		const parsed: unknown = parseYaml(trimmed);
+		if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+		const openapi = (parsed as Record<string, unknown>).openapi;
+		return typeof openapi === 'string' || typeof openapi === 'number';
 	} catch {
-		// Not JSON; fall through to YAML top-level key sniff.
+		return false;
 	}
-	return /(?:^|\n)[ \t]*(?:---[ \t]*\r?\n)?[ \t]*["']?openapi["']?[ \t]*:[ \t]*\S/.test(
-		content
-	);
 }
 
 export function isOpenApiCandidatePath(rawPath: string): boolean {
@@ -305,21 +299,53 @@ function extractHeadingIdSet(content: string): Set<string> {
 	return ids;
 }
 
+/** Blank out escaped `[` (odd backslash run) while preserving line positions. */
+function neutralizeEscapedBrackets(source: string): string {
+	const chars = source.split('');
+	for (let index = 0; index < source.length; index += 1) {
+		if (source[index] !== '[') continue;
+		let backslashes = 0;
+		for (let cursor = index - 1; cursor >= 0 && source[cursor] === '\\'; cursor -= 1) {
+			backslashes += 1;
+		}
+		if (backslashes % 2 === 1) chars[index] = ' ';
+	}
+	return chars.join('');
+}
+
+/** Mask image syntax while preserving positions so linked images expose outer links. */
+function maskMarkdownImages(source: string): string {
+	const chars = source.split('');
+	const imageRe =
+		/!\[[^\]]*\]\(\s*<?[^)\s>]+>?(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g;
+	for (const match of source.matchAll(imageRe)) {
+		const start = match.index ?? 0;
+		const end = start + match[0].length;
+		for (let index = start; index < end; index += 1) {
+			if (chars[index] !== '\n') chars[index] = ' ';
+		}
+	}
+	return chars.join('');
+}
+
 function extractDocLinks(body: string, lineOffset: number): ExtractedDocLink[] {
 	const source = maskMarkdownCode(body);
+	const neutralized = neutralizeEscapedBrackets(source);
+	const linkSource = maskMarkdownImages(neutralized);
 	const links: ExtractedDocLink[] = [];
 	const wikiRe = /\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/g;
-	for (const match of source.matchAll(wikiRe)) {
+	for (const match of neutralized.matchAll(wikiRe)) {
 		links.push({
 			raw: match[1]!.trim(),
-			line: lineNumberAt(source, match.index ?? 0, lineOffset)
+			line: lineNumberAt(neutralized, match.index ?? 0, lineOffset)
 		});
 	}
-	const markdownRe = /(?<!!)\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/g;
-	for (const match of source.matchAll(markdownRe)) {
+	const markdownRe =
+		/(?<!!)\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g;
+	for (const match of linkSource.matchAll(markdownRe)) {
 		links.push({
 			raw: match[1]!.trim(),
-			line: lineNumberAt(source, match.index ?? 0, lineOffset)
+			line: lineNumberAt(linkSource, match.index ?? 0, lineOffset)
 		});
 	}
 	const htmlAnchorRe = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
@@ -334,12 +360,12 @@ function extractDocLinks(body: string, lineOffset: number): ExtractedDocLink[] {
 	}
 	const referenceDefinitionRe =
 		/^[ \t]*(?:>[ \t]?)*[ \t]*\[([^\]]+)\]:[ \t]*<?([^\s>]+)>?[^\r\n]*$/gm;
-	for (const match of source.matchAll(referenceDefinitionRe)) {
+	for (const match of linkSource.matchAll(referenceDefinitionRe)) {
 		const raw = match[2]!.trim();
 		if (raw) {
 			links.push({
 				raw,
-				line: lineNumberAt(source, match.index ?? 0, lineOffset)
+				line: lineNumberAt(linkSource, match.index ?? 0, lineOffset)
 			});
 		}
 	}
@@ -647,7 +673,10 @@ export function validateDocsSet(
 		if (!isMarkdownDocPath(file.path)) continue;
 		if (docsRoot && !file.path.startsWith(`${docsRoot}/`)) continue;
 		const pagePath = mapDocsFilePathToPagePath(file.path, docsRoot);
-		if (pagePath) headingsByPage.set(pagePath, extractHeadingIdSet(file.content));
+		if (pagePath) {
+			const parsedMarkdown = parseMarkdownFrontmatter(file.path, file.content);
+			headingsByPage.set(pagePath, extractHeadingIdSet(parsedMarkdown.body));
+		}
 	}
 
 	const openApiFiles: string[] = [];

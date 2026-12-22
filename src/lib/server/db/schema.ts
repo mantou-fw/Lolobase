@@ -751,6 +751,7 @@ export const githubSyncState = pgTable(
 		lastSyncedAt: timestampWithTimezone('last_synced_at').notNull().defaultNow(),
 		resyncRequired: boolean('resync_required').notNull().default(false),
 		resyncReason: text('resync_reason').notNull().default(''),
+		resyncSha: text('resync_sha').notNull().default(''),
 		createdAt: timestampWithTimezone('created_at').notNull().defaultNow(),
 		updatedAt: timestampWithTimezone('updated_at').notNull().defaultNow()
 	},
@@ -780,10 +781,12 @@ export const githubWebhookDeliveries = pgTable(
 		deliveryId: text('delivery_id').notNull(),
 		event: text('event').notNull().default(''),
 		repo: text('repo').notNull().default(''),
+		branch: text('branch').notNull().default(''),
 		status: text('status')
 			.$type<GitHubDeliveryStatus>()
 			.notNull()
 			.default('processing'),
+		claimToken: text('claim_token').notNull().default(''),
 		claimedAt: timestampWithTimezone('claimed_at').notNull().defaultNow(),
 		completedAt: timestampWithTimezone('completed_at'),
 		receivedAt: timestampWithTimezone('received_at').notNull().defaultNow(),

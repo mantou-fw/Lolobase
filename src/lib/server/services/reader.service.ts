@@ -347,7 +347,8 @@ export function normalizeHandoffPageUrl(raw: unknown, workspaceSlug = ''): strin
 	}
 	const pathPartRaw = trimmed.split(/[?#]/)[0] ?? '';
 	let decoded = pathPartRaw;
-	for (let step = 0; step < 5; step += 1) {
+	for (let step = 0; step < 10; step += 1) {
+		if (!decoded.includes('%')) break;
 		try {
 			const next = decodeURIComponent(decoded);
 			if (next === decoded) break;
@@ -355,6 +356,9 @@ export function normalizeHandoffPageUrl(raw: unknown, workspaceSlug = ''): strin
 		} catch {
 			throw new ReaderInputError('Invalid page URL');
 		}
+	}
+	if (decoded.includes('%')) {
+		throw new ReaderInputError('Invalid page URL');
 	}
 	if (!decoded.startsWith('/') || decoded.startsWith('//') || decoded.includes('\\')) {
 		throw new ReaderInputError('Invalid page URL');

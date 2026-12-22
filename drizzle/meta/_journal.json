@@ -64,6 +64,13 @@
       "when": 1797934828241,
       "tag": "0008_phase6_qa6_sync_delivery_state",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797937343211,
+      "tag": "0009_phase6_qa7_sync_fencing",
+      "breakpoints": true
     }
   ]
 }

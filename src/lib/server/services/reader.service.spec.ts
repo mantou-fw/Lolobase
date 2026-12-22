@@ -735,6 +735,9 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 6B: Reader Assistant RAG, indexing
 			'/w/default//double',
 			'/w/default/%2e%2e/secret',
 			'/w/default/%25252e%25252e/secret',
+			'/w/default/%25252525252e%25252525252e/secret',
+			'/w/default/%25252525252525252e%25252525252525252e/secret',
+			'/w/default/100%25',
 			'/w/default/section/_hidden',
 			'/w/default/section/_assets/pic.png'
 		]) {

@@ -126,11 +126,11 @@ variable "provision_postgres" {
 
 variable "wiki_node_major" {
   type        = number
-  description = "Node.js major version installed on the host (must satisfy package.json engines >=22)"
+  description = "Node.js major version installed on the host via latest NodeSource line (package.json engines requires Node >=22.15)"
   default     = 22
   validation {
     condition     = var.wiki_node_major >= 22
-    error_message = "wiki_node_major must be at least 22 to match package.json engines."
+    error_message = "wiki_node_major must be at least 22 to match package.json engines (>=22.15; NodeSource 22.x installs latest 22.x)."
   }
 }
 
