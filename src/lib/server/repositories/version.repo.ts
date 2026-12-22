@@ -1,23 +1,12 @@
+import { and, desc, eq, sql } from 'drizzle-orm';
 import type { PageVersion, VersionAction } from '../../domain/page/page.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
-import { getDb } from '../db/surreal/bootstrap.js';
-import { runQuery } from '../db/surreal/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/surreal/record-id.js';
-
-interface RawVersionRecord {
-	id: unknown;
-	workspace_id?: string;
-	page_id: string;
-	version_number: number;
-	action: string;
-	path: string;
-	title: string;
-	description?: string;
-	content?: string;
-	tags?: string[];
-	reason?: string;
-	created_at?: unknown;
-}
+import { isValidUuid } from '../db/record-id.js';
+import { pageVersions, type PageVersionRow } from '../db/schema.js';
+import {
+	findWorkspaceScope,
+	openWorkspaceScope
+} from './workspace-scope.js';
 
 export interface InsertVersionInput {
 	workspaceId: string;
@@ -33,111 +22,146 @@ export interface InsertVersionInput {
 	createdAt: string;
 }
 
+function toDate(value: string | Date): Date {
+	const parsed = value instanceof Date ? value : new Date(value);
+	return Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+}
+
 function toVersionAction(raw: string): VersionAction {
 	if (raw === 'created' || raw === 'moved' || raw === 'restored') return raw;
 	return 'updated';
 }
 
-function mapRawToVersion(raw: RawVersionRecord): PageVersion {
+function mapRowToVersion(row: PageVersionRow): PageVersion {
 	return {
-		id: toIdString(raw.id),
-		pageId: raw.page_id,
-		versionNumber: Number(raw.version_number ?? 1),
-		action: toVersionAction(raw.action),
-		path: raw.path,
-		title: raw.title,
-		description: raw.description ?? '',
-		content: raw.content ?? '',
-		tags: Array.isArray(raw.tags) ? raw.tags : [],
-		reason: raw.reason ?? '',
-		createdAt: toIsoString(raw.created_at)
+		id: row.id,
+		pageId: row.pageId,
+		versionNumber: Number(row.versionNumber ?? 1),
+		action: toVersionAction(row.action),
+		path: row.slug,
+		title: row.title,
+		description: row.description ?? '',
+		content: row.content ?? '',
+		tags: Array.isArray(row.tags) ? row.tags : [],
+		reason: row.reason ?? '',
+		createdAt: row.createdAt.toISOString()
 	};
 }
 
-export async function listVersionsByPageId(pageId: string): Promise<PageVersion[]> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawVersionRecord[]]>(
-		db,
-		'SELECT * FROM page_version WHERE page_id = $pageId ORDER BY version_number DESC;',
-		{ pageId }
-	);
-	return (rows ?? []).map(mapRawToVersion);
+export async function listVersionsByPageId(
+	pageId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<PageVersion[]> {
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid || !isValidUuid(pageId)) return [];
+	const rows = await db
+		.select()
+		.from(pageVersions)
+		.where(and(eq(pageVersions.workspaceId, wsUuid), eq(pageVersions.pageId, pageId)))
+		.orderBy(desc(pageVersions.versionNumber));
+	return rows.map(mapRowToVersion);
 }
 
-export async function findVersionById(versionId: string): Promise<PageVersion | null> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawVersionRecord[]]>(db, 'SELECT * FROM $id LIMIT 1;', {
-		id: toRecordId(versionId)
-	});
-	const first = rows?.[0];
-	return first ? mapRawToVersion(first) : null;
+export async function findVersionById(
+	versionId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<PageVersion | null> {
+	if (!isValidUuid(versionId)) return null;
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return null;
+	const [row] = await db
+		.select()
+		.from(pageVersions)
+		.where(and(eq(pageVersions.workspaceId, wsUuid), eq(pageVersions.id, versionId)))
+		.limit(1);
+	return row ? mapRowToVersion(row) : null;
 }
 
-export async function getNextVersionNumber(pageId: string): Promise<number> {
-	const db = await getDb();
-	const [rows] = await runQuery<[Array<{ version_number: number }>]>(
-		db,
-		'SELECT version_number FROM page_version WHERE page_id = $pageId ORDER BY version_number DESC LIMIT 1;',
-		{ pageId }
-	);
-	const latest = rows?.[0]?.version_number ?? 0;
-	return Number(latest) + 1;
+async function getNextVersionNumberForWorkspace(
+	workspaceId: string,
+	pageId: string
+): Promise<number> {
+	if (!isValidUuid(pageId)) return 1;
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return 1;
+	const [row] = await db
+		.select({ maxVersion: sql<number>`coalesce(max(${pageVersions.versionNumber}), 0)::int` })
+		.from(pageVersions)
+		.where(and(eq(pageVersions.workspaceId, wsUuid), eq(pageVersions.pageId, pageId)));
+	return Number(row?.maxVersion ?? 0) + 1;
+}
+
+export async function getNextVersionNumber(
+	pageId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<number> {
+	return getNextVersionNumberForWorkspace(workspaceId, pageId);
 }
 
 export async function countAllVersions(
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<number> {
-	const db = await getDb();
-	const [rows] = await runQuery<[Array<{ id: unknown }>]>(
-		db,
-		'SELECT id FROM page_version WHERE workspace_id = $ws;',
-		{ ws: workspaceId }
-	);
-	return rows?.length ?? 0;
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return 0;
+	const [row] = await db
+		.select({ count: sql<number>`count(*)::int` })
+		.from(pageVersions)
+		.where(eq(pageVersions.workspaceId, wsUuid));
+	return Number(row?.count ?? 0);
 }
 
 export async function listAllVersions(
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<PageVersion[]> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawVersionRecord[]]>(
-		db,
-		'SELECT * FROM page_version WHERE workspace_id = $ws ORDER BY created_at DESC;',
-		{ ws: workspaceId }
-	);
-	return (rows ?? []).map(mapRawToVersion);
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return [];
+	const rows = await db
+		.select()
+		.from(pageVersions)
+		.where(eq(pageVersions.workspaceId, wsUuid))
+		.orderBy(desc(pageVersions.createdAt));
+	return rows.map(mapRowToVersion);
 }
 
 export async function insertPageVersion(input: InsertVersionInput): Promise<PageVersion> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawVersionRecord[]]>(
-		db,
-		`CREATE page_version SET
-			workspace_id = $workspaceId,
-			page_id = $pageId,
-			version_number = $versionNumber,
-			action = $action,
-			path = $path,
-			title = $title,
-			description = $description,
-			content = $content,
-			tags = $tags,
-			reason = $reason,
-			created_at = $createdAt
-		RETURN AFTER;`,
-		{ ...input }
-	);
-	const created = rows?.[0];
+	const { db, workspaceId: wsUuid } = await openWorkspaceScope(input.workspaceId);
+	if (!isValidUuid(input.pageId)) {
+		throw new Error('Invalid page id for version record');
+	}
+	const [created] = await db
+		.insert(pageVersions)
+		.values({
+			workspaceId: wsUuid,
+			pageId: input.pageId,
+			versionNumber: input.versionNumber,
+			action: input.action,
+			slug: input.path,
+			title: input.title,
+			description: input.description,
+			content: input.content,
+			tags: input.tags,
+			reason: input.reason,
+			createdAt: toDate(input.createdAt)
+		})
+		.returning();
 	if (!created) throw new Error('Failed to create version record');
-	return mapRawToVersion(created);
+	return mapRowToVersion(created);
 }
 
-export async function deleteVersionsByPageId(pageId: string): Promise<void> {
-	const db = await getDb();
-	await runQuery(db, 'DELETE page_version WHERE page_id = $pageId;', { pageId });
+export async function deleteVersionsByPageId(
+	pageId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<void> {
+	if (!isValidUuid(pageId)) return;
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return;
+	await db
+		.delete(pageVersions)
+		.where(and(eq(pageVersions.workspaceId, wsUuid), eq(pageVersions.pageId, pageId)));
 }
 
 export async function deleteVersionsByWorkspace(workspaceId: string): Promise<void> {
-	const db = await getDb();
-	await runQuery(db, 'DELETE page_version WHERE workspace_id = $ws;', { ws: workspaceId });
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return;
+	await db.delete(pageVersions).where(eq(pageVersions.workspaceId, wsUuid));
 }

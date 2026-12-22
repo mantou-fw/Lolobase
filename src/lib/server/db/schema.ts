@@ -247,9 +247,9 @@ export const pages = pgTable(
 		isLocked: boolean('is_locked').notNull().default(false),
 		createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
 		updatedBy: uuid('updated_by').references(() => users.id, { onDelete: 'set null' }),
-		/** Generated stored tsvector over title (A), description (B), content (C). */
+		/** Generated stored tsvector over title (A), description (B), content (C), frontmatter (D). */
 		searchVector: tsvector('search_vector').generatedAlwaysAs(
-			sql`setweight(to_tsvector('simple', coalesce(title, '')), 'A') || setweight(to_tsvector('simple', coalesce(description, '')), 'B') || setweight(to_tsvector('simple', coalesce(content, '')), 'C')`
+			sql`setweight(to_tsvector('simple', coalesce(title, '')), 'A') || setweight(to_tsvector('simple', coalesce(description, '')), 'B') || setweight(to_tsvector('simple', coalesce(content, '')), 'C') || setweight(to_tsvector('simple', coalesce(frontmatter::text, '')), 'D')`
 		),
 		createdAt: timestampWithTimezone('created_at').notNull().defaultNow(),
 		updatedAt: timestampWithTimezone('updated_at').notNull().defaultNow()
@@ -295,9 +295,12 @@ export const pageVersions = pgTable(
 );
 
 /**
- * Directed links between existing pages. Unresolved/broken wiki links are
- * recomputed from page content by services; this table only stores resolved
- * graph edges, so both endpoints can use cascading FKs.
+ * Directed links between pages.
+ *
+ * Resolved links carry both source/target UUID FKs and target_slug. Broken
+ * links store target_page_id = NULL plus the normalized target_slug so
+ * BrokenLinksTable can query them; when a target page is deleted the FK action
+ * ON DELETE SET NULL turns inbound edges into broken links automatically.
  */
 export const pageLinks = pgTable(
 	'page_links',
@@ -309,15 +312,18 @@ export const pageLinks = pgTable(
 		sourcePageId: uuid('source_page_id')
 			.notNull()
 			.references(() => pages.id, { onDelete: 'cascade' }),
-		targetPageId: uuid('target_page_id')
-			.notNull()
-			.references(() => pages.id, { onDelete: 'cascade' }),
+		targetPageId: uuid('target_page_id').references(() => pages.id, {
+			onDelete: 'set null'
+		}),
+		targetSlug: text('target_slug').notNull(),
 		linkText: text('link_text').notNull().default(''),
 		createdAt: timestampWithTimezone('created_at').notNull().defaultNow()
 	},
 	(t) => [
 		uniqueIndex('page_links_source_target_idx').on(t.sourcePageId, t.targetPageId),
+		uniqueIndex('page_links_source_target_slug_idx').on(t.sourcePageId, t.targetSlug),
 		index('page_links_target_idx').on(t.targetPageId),
+		index('page_links_target_slug_idx').on(t.targetSlug),
 		index('page_links_workspace_idx').on(t.workspaceId)
 	]
 );

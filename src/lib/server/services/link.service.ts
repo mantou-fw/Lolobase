@@ -1,19 +1,24 @@
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import {
-	createSingleLink,
 	deleteLinksForPage,
-	replaceOutboundLinks
+	reconnectInboundLinksToPage,
+	replaceOutboundLinksForPage
 } from '../repositories/link.repo.js';
-import { findAllPages, findPagesByPaths } from '../repositories/page.repo.js';
+import { findPageById } from '../repositories/page.repo.js';
 
 export async function syncOutboundLinksForPage(
 	pageId: string,
 	outboundTargets: string[],
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<void> {
-	const matchedTargets = await findPagesByPaths(outboundTargets, workspaceId);
-	const targetIds = matchedTargets.map((page) => page.id);
-	await replaceOutboundLinks(pageId, targetIds);
+	const page = await findPageById(pageId, workspaceId);
+	if (!page) throw new Error('Page not found');
+	await replaceOutboundLinksForPage({
+		workspaceId,
+		sourcePageId: page.id,
+		sourceSlug: page.path,
+		targetPaths: outboundTargets
+	});
 }
 
 export async function reconnectInboundLinksToPath(
@@ -21,14 +26,12 @@ export async function reconnectInboundLinksToPath(
 	targetPath: string,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<void> {
-	const allPages = await findAllPages(workspaceId);
-	for (const candidate of allPages) {
-		if (candidate.id === targetPageId) continue;
-		if (!candidate.outboundTargets.includes(targetPath)) continue;
-		await createSingleLink(candidate.id, targetPageId);
-	}
+	await reconnectInboundLinksToPage(targetPageId, targetPath, workspaceId);
 }
 
-export async function removeAllLinksForPage(pageId: string): Promise<void> {
-	await deleteLinksForPage(pageId);
+export async function removeAllLinksForPage(
+	pageId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<void> {
+	await deleteLinksForPage(pageId, workspaceId);
 }

@@ -21,26 +21,16 @@ import {
 	type PageRow
 } from '../repositories/page.repo.js';
 import { readWorkspaceSettings } from '../repositories/settings.repo.js';
-import {
-	deleteVersionsByPageId,
-	getNextVersionNumber,
-	insertPageVersion,
-	listVersionsByPageId
-} from '../repositories/version.repo.js';
-import {
-	reconnectInboundLinksToPath,
-	removeAllLinksForPage,
-	syncOutboundLinksForPage
-} from './link.service.js';
+import { listVersionsByPageId } from '../repositories/version.repo.js';
 import { renderMarkdownDocument } from './markdown.service.js';
 
 async function hydratePageDetail(row: PageRow): Promise<PageDetail> {
 	const rendered = renderMarkdownDocument(row.content);
 	const reading = estimateReadingTime(row.content);
 	const [versions, outboundLinks, backlinks] = await Promise.all([
-		listVersionsByPageId(row.id),
-		findOutboundLinks(row.id),
-		findBacklinks(row.id)
+		listVersionsByPageId(row.id, row.workspaceId),
+		findOutboundLinks(row.id, row.workspaceId),
+		findBacklinks(row.id, row.workspaceId)
 	]);
 
 	return {
@@ -119,25 +109,10 @@ export async function createPage(
 		tags: input.tags,
 		publishState: input.publishState,
 		outboundTargets,
-		now
+		now,
+		reason: input.reason || 'Initial version'
 	});
 
-	await insertPageVersion({
-		workspaceId,
-		pageId: created.id,
-		versionNumber: 1,
-		action: 'created',
-		path: created.path,
-		title: created.title,
-		description: created.description,
-		content: created.content,
-		tags: created.tags,
-		reason: input.reason || 'Initial version',
-		createdAt: now
-	});
-
-	await syncOutboundLinksForPage(created.id, outboundTargets, workspaceId);
-	await reconnectInboundLinksToPath(created.id, created.path, workspaceId);
 	return hydratePageDetail(created);
 }
 
@@ -164,6 +139,7 @@ export async function updatePage(
 	const now = new Date().toISOString();
 	const outboundTargets = extractInternalLinks(input.content);
 	const updated = await updatePageRecord({
+		workspaceId,
 		id: existing.id,
 		path: input.path,
 		title: input.title,
@@ -173,28 +149,11 @@ export async function updatePage(
 		tags: input.tags,
 		publishState: input.publishState,
 		outboundTargets,
-		now
-	});
-
-	const nextVersion = await getNextVersionNumber(updated.id);
-	await insertPageVersion({
-		workspaceId,
-		pageId: updated.id,
-		versionNumber: nextVersion,
+		now,
 		action: isMoved ? 'moved' : 'updated',
-		path: updated.path,
-		title: updated.title,
-		description: updated.description,
-		content: updated.content,
-		tags: updated.tags,
-		reason: input.reason || (isMoved ? `Moved from ${input.currentPath}` : 'Updated content'),
-		createdAt: now
+		reason: input.reason || (isMoved ? `Moved from ${input.currentPath}` : 'Updated content')
 	});
 
-	await syncOutboundLinksForPage(updated.id, outboundTargets, workspaceId);
-	if (isMoved) {
-		await reconnectInboundLinksToPath(updated.id, updated.path, workspaceId);
-	}
 	return hydratePageDetail(updated);
 }
 
@@ -230,7 +189,7 @@ export async function togglePagePinned(
 ): Promise<PageSummary> {
 	const existing = await findPageByPath(pagePath, workspaceId);
 	if (!existing) throw new Error(`Page not found at "${pagePath}"`);
-	const updated = await setPagePinnedFlag(existing.id, isPinned);
+	const updated = await setPagePinnedFlag(existing.id, isPinned, workspaceId);
 	return toPageSummary(updated);
 }
 
@@ -241,7 +200,7 @@ export async function togglePageLocked(
 ): Promise<PageSummary> {
 	const existing = await findPageByPath(pagePath, workspaceId);
 	if (!existing) throw new Error(`Page not found at "${pagePath}"`);
-	const updated = await setPageLockedFlag(existing.id, isLocked);
+	const updated = await setPageLockedFlag(existing.id, isLocked, workspaceId);
 	return toPageSummary(updated);
 }
 
@@ -253,9 +212,9 @@ export async function deletePage(
 	if (!existing) throw new Error(`Page not found at "${pagePath}"`);
 	if (existing.isLocked) throw new Error('Unlock the page before deleting it');
 
-	await removeAllLinksForPage(existing.id);
+	// PG cascades outbound links, versions, tags; inbound links become broken
+	// via page_links.target_page_id ON DELETE SET NULL.
 	await deleteCommentsByPageId(existing.id);
-	await deleteVersionsByPageId(existing.id);
-	await deletePageById(existing.id);
+	await deletePageById(existing.id, workspaceId);
 	return { deletedPath: pagePath };
 }

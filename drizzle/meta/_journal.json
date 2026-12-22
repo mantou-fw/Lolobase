@@ -8,6 +8,13 @@
       "when": 1797905359181,
       "tag": "0000_init_lolobase_postgres",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797906503387,
+      "tag": "0001_p0b_page_links_and_search_vector",
+      "breakpoints": true
     }
   ]
 }

@@ -274,11 +274,12 @@ async function seedInTransaction(
 					workspaceId,
 					sourcePageId,
 					targetPageId,
+					targetSlug: targetPath,
 					linkText: targetPath,
 					createdAt: now
 				})
 				.onConflictDoNothing({
-					target: [pageLinks.sourcePageId, pageLinks.targetPageId]
+					target: [pageLinks.sourcePageId, pageLinks.targetSlug]
 				})
 				.returning({ id: pageLinks.id });
 

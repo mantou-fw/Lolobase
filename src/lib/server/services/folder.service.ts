@@ -62,12 +62,15 @@ export async function renameFolder(
 	}
 
 	if (existing) {
-		await updateFolderRecord({
-			id: existing.id,
-			path: input.toPath,
-			label: newLabel,
-			now
-		});
+		await updateFolderRecord(
+			{
+				id: existing.id,
+				path: input.toPath,
+				label: newLabel,
+				now
+			},
+			workspaceId
+		);
 	} else {
 		await insertFolder({
 			workspaceId,
@@ -89,12 +92,15 @@ export async function renameFolder(
 		for (const childFolder of allFolders) {
 			if (!childFolder.path.startsWith(prefix)) continue;
 			const nextChildPath = `${input.toPath}/${childFolder.path.slice(prefix.length)}`;
-			await updateFolderRecord({
-				id: childFolder.id,
-				path: nextChildPath,
-				label: childFolder.label,
-				now
-			});
+			await updateFolderRecord(
+				{
+					id: childFolder.id,
+					path: nextChildPath,
+					label: childFolder.label,
+					now
+				},
+				workspaceId
+			);
 		}
 
 		for (const page of allPages) {
@@ -131,7 +137,7 @@ export async function deleteFolder(
 	}
 
 	for (const folder of toDelete) {
-		await deleteFolderById(folder.id);
+		await deleteFolderById(folder.id, workspaceId);
 	}
 
 	return { deletedPath: folderPath };

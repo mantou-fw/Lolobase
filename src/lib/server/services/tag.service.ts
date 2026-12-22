@@ -48,7 +48,7 @@ export async function renameTagAcrossPages(
 	for (const page of pages) {
 		if (!page.tags.includes(fromTag)) continue;
 		const nextTags = [...new Set(page.tags.map((tag) => (tag === fromTag ? toTag : tag)))];
-		await replacePageTags(page.id, nextTags);
+		await replacePageTags(page.id, nextTags, workspaceId);
 		updatedPages += 1;
 	}
 
@@ -65,7 +65,7 @@ export async function deleteTagAcrossPages(
 	for (const page of pages) {
 		if (!page.tags.includes(tagToRemove)) continue;
 		const nextTags = page.tags.filter((tag) => tag !== tagToRemove);
-		await replacePageTags(page.id, nextTags);
+		await replacePageTags(page.id, nextTags, workspaceId);
 		updatedPages += 1;
 	}
 

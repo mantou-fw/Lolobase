@@ -1,30 +1,36 @@
-import type { PageSummary, PublishState } from '../../domain/page/page.types.js';
+import { and, asc, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
+import { normalizeSegment } from '../../domain/page/page-path.js';
+import type {
+	PageSummary,
+	PublishState,
+	VersionAction
+} from '../../domain/page/page.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
-import { getDb } from '../db/surreal/bootstrap.js';
-import { runQuery } from '../db/surreal/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/surreal/record-id.js';
+import { getDb } from '../db/bootstrap.js';
+import { withTx } from '../db/client.js';
+import { isValidUuid } from '../db/record-id.js';
+import {
+	pageLinks,
+	pages,
+	pageTags,
+	pageVersions,
+	tags,
+	workspaces,
+	type PageFrontmatter,
+	type PageRow as PageTableRow
+} from '../db/schema.js';
+import { replaceOutboundLinksTx } from './link.repo.js';
+import {
+	findWorkspaceScope,
+	openWorkspaceScope,
+	requireWorkspaceIdBySlug,
+	type WorkspaceExecutor
+} from './workspace-scope.js';
 
 export interface PageRow extends PageSummary {
 	workspaceId: string;
 	content: string;
 	outboundTargets: string[];
-}
-
-interface RawPageRecord {
-	id: unknown;
-	workspace_id?: string;
-	path: string;
-	title: string;
-	description?: string;
-	icon?: string;
-	content?: string;
-	tags?: string[];
-	publish_state?: string;
-	is_pinned?: boolean;
-	is_locked?: boolean;
-	outbound_targets?: string[];
-	created_at?: unknown;
-	updated_at?: unknown;
 }
 
 export interface CreatePageRecordInput {
@@ -38,9 +44,12 @@ export interface CreatePageRecordInput {
 	publishState: PublishState;
 	outboundTargets: string[];
 	now: string;
+	/** Optional reason stored with the automatically-created v1 version. */
+	reason?: string;
 }
 
 export interface UpdatePageRecordInput {
+	workspaceId: string;
 	id: string;
 	path: string;
 	title: string;
@@ -51,25 +60,145 @@ export interface UpdatePageRecordInput {
 	publishState: PublishState;
 	outboundTargets: string[];
 	now: string;
+	/** Version metadata; updatePageRecord writes the version atomically. */
+	action?: VersionAction;
+	reason?: string;
+	versionNumber?: number;
 }
 
-function mapRawToPageRow(raw: RawPageRecord): PageRow {
-	return {
-		id: toIdString(raw.id),
-		workspaceId: raw.workspace_id || DEFAULT_WORKSPACE_SLUG,
-		path: raw.path,
-		title: raw.title,
-		description: raw.description ?? '',
-		icon: raw.icon ?? '',
-		content: raw.content ?? '',
-		tags: Array.isArray(raw.tags) ? raw.tags : [],
-		publishState: raw.publish_state === 'draft' ? 'draft' : 'published',
-		isPinned: Boolean(raw.is_pinned),
-		isLocked: Boolean(raw.is_locked),
-		outboundTargets: Array.isArray(raw.outbound_targets) ? raw.outbound_targets : [],
-		createdAt: toIsoString(raw.created_at),
-		updatedAt: toIsoString(raw.updated_at)
-	};
+function toDate(value: string | Date): Date {
+	const parsed = value instanceof Date ? value : new Date(value);
+	return Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+}
+
+function normalizeTags(tags: string[]): string[] {
+	const unique = new Set<string>();
+	for (const tag of tags) {
+		const normalized = normalizeSegment(tag);
+		if (normalized) unique.add(normalized);
+	}
+	return [...unique].slice(0, 20);
+}
+
+async function syncPageTagsTx(
+	executor: WorkspaceExecutor,
+	workspaceId: string,
+	pageId: string,
+	normalizedTags: string[],
+	now: Date
+): Promise<void> {
+	await executor
+		.delete(pageTags)
+		.where(and(eq(pageTags.workspaceId, workspaceId), eq(pageTags.pageId, pageId)));
+
+	for (const tagName of normalizedTags) {
+		const tagSlug = normalizeSegment(tagName);
+		if (!tagSlug) continue;
+		const [tagRow] = await executor
+			.insert(tags)
+			.values({
+				workspaceId,
+				name: tagName,
+				slug: tagSlug,
+				createdAt: now
+			})
+			.onConflictDoUpdate({
+				target: [tags.workspaceId, tags.slug],
+				set: { name: tagName }
+			})
+			.returning({ id: tags.id });
+		if (!tagRow) continue;
+		await executor
+			.insert(pageTags)
+			.values({
+				workspaceId,
+				pageId,
+				tagId: tagRow.id,
+				createdAt: now
+			})
+			.onConflictDoNothing({ target: [pageTags.pageId, pageTags.tagId] });
+	}
+}
+
+async function nextVersionNumberTx(
+	executor: WorkspaceExecutor,
+	workspaceId: string,
+	pageId: string
+): Promise<number> {
+	const [row] = await executor
+		.select({ maxVersion: sql<number>`coalesce(max(${pageVersions.versionNumber}), 0)::int` })
+		.from(pageVersions)
+		.where(
+			and(eq(pageVersions.workspaceId, workspaceId), eq(pageVersions.pageId, pageId))
+		);
+	return Number(row?.maxVersion ?? 0) + 1;
+}
+
+async function hydratePageRows(
+	executor: WorkspaceExecutor,
+	rows: PageTableRow[],
+	workspaceId: string,
+	workspaceSlug: string
+): Promise<PageRow[]> {
+	if (rows.length === 0) return [];
+	const pageIds = rows.map((row) => row.id);
+
+	const [tagRows, linkRows] = await Promise.all([
+		executor
+			.select({ pageId: pageTags.pageId, name: tags.name })
+			.from(pageTags)
+			.innerJoin(
+				tags,
+				and(eq(pageTags.tagId, tags.id), eq(tags.workspaceId, workspaceId))
+			)
+			.where(
+				and(eq(pageTags.workspaceId, workspaceId), inArray(pageTags.pageId, pageIds))
+			)
+			.orderBy(asc(tags.name)),
+		executor
+			.select({
+				sourcePageId: pageLinks.sourcePageId,
+				targetSlug: pageLinks.targetSlug
+			})
+			.from(pageLinks)
+			.where(
+				and(
+					eq(pageLinks.workspaceId, workspaceId),
+					inArray(pageLinks.sourcePageId, pageIds)
+				)
+			)
+			.orderBy(asc(pageLinks.createdAt), asc(pageLinks.targetSlug))
+	]);
+
+	const tagsByPage = new Map<string, string[]>();
+	for (const row of tagRows) {
+		const list = tagsByPage.get(row.pageId) ?? [];
+		if (!list.includes(row.name)) list.push(row.name);
+		tagsByPage.set(row.pageId, list);
+	}
+	const outboundByPage = new Map<string, string[]>();
+	for (const row of linkRows) {
+		const list = outboundByPage.get(row.sourcePageId) ?? [];
+		if (!list.includes(row.targetSlug)) list.push(row.targetSlug);
+		outboundByPage.set(row.sourcePageId, list);
+	}
+
+	return rows.map((row) => ({
+		id: row.id,
+		workspaceId: workspaceSlug,
+		path: row.slug,
+		title: row.title,
+		description: row.description ?? '',
+		icon: row.icon ?? '',
+		content: row.content ?? '',
+		tags: tagsByPage.get(row.id) ?? [],
+		publishState: row.status === 'draft' ? 'draft' : 'published',
+		isPinned: row.isPinned,
+		isLocked: row.isLocked,
+		outboundTargets: outboundByPage.get(row.id) ?? [],
+		createdAt: row.createdAt.toISOString(),
+		updatedAt: row.updatedAt.toISOString()
+	}));
 }
 
 export function toPageSummary(row: PageRow): PageSummary {
@@ -92,47 +221,56 @@ export async function findPageByPath(
 	pagePath: string,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<PageRow | null> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawPageRecord[]]>(
-		db,
-		'SELECT * FROM page WHERE workspace_id = $ws AND path = $path LIMIT 1;',
-		{ ws: workspaceId, path: pagePath }
-	);
-	const first = rows?.[0];
-	return first ? mapRawToPageRow(first) : null;
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return null;
+	const rows = await db
+		.select()
+		.from(pages)
+		.where(and(eq(pages.workspaceId, wsUuid), eq(pages.slug, pagePath)))
+		.limit(1);
+	const hydrated = await hydratePageRows(db, rows, wsUuid, workspaceId);
+	return hydrated[0] ?? null;
 }
 
-export async function findPageById(pageId: string): Promise<PageRow | null> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawPageRecord[]]>(db, 'SELECT * FROM $id LIMIT 1;', {
-		id: toRecordId(pageId)
-	});
-	const first = rows?.[0];
-	return first ? mapRawToPageRow(first) : null;
+export async function findPageById(
+	pageId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<PageRow | null> {
+	if (!isValidUuid(pageId)) return null;
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return null;
+	const rows = await db
+		.select()
+		.from(pages)
+		.where(and(eq(pages.workspaceId, wsUuid), eq(pages.id, pageId)))
+		.limit(1);
+	const hydrated = await hydratePageRows(db, rows, wsUuid, workspaceId);
+	return hydrated[0] ?? null;
 }
 
 export async function findAllPages(
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<PageRow[]> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawPageRecord[]]>(
-		db,
-		'SELECT * FROM page WHERE workspace_id = $ws ORDER BY is_pinned DESC, updated_at DESC;',
-		{ ws: workspaceId }
-	);
-	return (rows ?? []).map(mapRawToPageRow);
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return [];
+	const rows = await db
+		.select()
+		.from(pages)
+		.where(eq(pages.workspaceId, wsUuid))
+		.orderBy(desc(pages.isPinned), desc(pages.updatedAt));
+	return hydratePageRows(db, rows, wsUuid, workspaceId);
 }
 
 export async function countPagesByWorkspace(): Promise<Map<string, number>> {
 	const db = await getDb();
-	const [rows] = await runQuery<[Array<{ workspace_id?: string }>]>(
-		db,
-		'SELECT workspace_id FROM page;'
-	);
+	const rows = await db
+		.select({ slug: workspaces.slug, count: sql<number>`count(${pages.id})::int` })
+		.from(pages)
+		.innerJoin(workspaces, eq(pages.workspaceId, workspaces.id))
+		.groupBy(workspaces.slug);
 	const counts = new Map<string, number>();
-	for (const row of rows ?? []) {
-		const ws = row.workspace_id || DEFAULT_WORKSPACE_SLUG;
-		counts.set(ws, (counts.get(ws) ?? 0) + 1);
+	for (const row of rows) {
+		counts.set(row.slug, Number(row.count));
 	}
 	return counts;
 }
@@ -142,125 +280,273 @@ export async function findPagesByPaths(
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<PageRow[]> {
 	if (paths.length === 0) return [];
-	const db = await getDb();
-	const [rows] = await runQuery<[RawPageRecord[]]>(
-		db,
-		'SELECT * FROM page WHERE workspace_id = $ws AND path INSIDE $paths;',
-		{ ws: workspaceId, paths }
-	);
-	return (rows ?? []).map(mapRawToPageRow);
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return [];
+	const rows = await db
+		.select()
+		.from(pages)
+		.where(and(eq(pages.workspaceId, wsUuid), inArray(pages.slug, paths)));
+	return hydratePageRows(db, rows, wsUuid, workspaceId);
 }
 
+/**
+ * Creates the page, normalized tags, initial version, all outbound links
+ * (resolved + broken), and resolves inbound links atomically in one transaction.
+ */
 export async function insertPage(input: CreatePageRecordInput): Promise<PageRow> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawPageRecord[]]>(
-		db,
-		`CREATE page SET
-			workspace_id = $workspaceId,
-			path = $path,
-			title = $title,
-			description = $description,
-			icon = $icon,
-			content = $content,
-			tags = $tags,
-			publish_state = $publishState,
-			is_pinned = false,
-			is_locked = false,
-			outbound_targets = $outboundTargets,
-			created_at = $now,
-			updated_at = $now
-		RETURN AFTER;`,
-		{ ...input }
-	);
-	const created = rows?.[0];
-	if (!created) throw new Error('Failed to create page record');
-	return mapRawToPageRow(created);
+	await getDb();
+	const now = toDate(input.now);
+	const normalizedTags = normalizeTags(input.tags);
+
+	const createdRow = await withTx(async (tx) => {
+		const wsUuid = await requireWorkspaceIdBySlug(tx, input.workspaceId);
+		const [created] = await tx
+			.insert(pages)
+			.values({
+				workspaceId: wsUuid,
+				slug: input.path,
+				title: input.title,
+				description: input.description,
+				icon: input.icon,
+				content: input.content,
+				status: input.publishState,
+				frontmatter: { tags: normalizedTags },
+				createdAt: now,
+				updatedAt: now
+			})
+			.returning();
+
+		if (!created) throw new Error('Failed to create page record');
+
+		await syncPageTagsTx(tx, wsUuid, created.id, normalizedTags, now);
+		await tx.insert(pageVersions).values({
+			workspaceId: wsUuid,
+			pageId: created.id,
+			versionNumber: 1,
+			action: 'created',
+			slug: created.slug,
+			title: created.title,
+			description: created.description,
+			content: created.content,
+			tags: normalizedTags,
+			frontmatter: { ...created.frontmatter, tags: normalizedTags },
+			reason: input.reason || 'Initial version',
+			createdAt: now
+		});
+		await replaceOutboundLinksTx(
+			tx,
+			wsUuid,
+			created.id,
+			created.slug,
+			input.outboundTargets,
+			now
+		);
+		await tx
+			.update(pageLinks)
+			.set({ targetPageId: created.id })
+			.where(
+				and(
+					eq(pageLinks.workspaceId, wsUuid),
+					eq(pageLinks.targetSlug, created.slug),
+					isNull(pageLinks.targetPageId)
+				)
+			);
+
+		const hydrated = await hydratePageRows(tx, [created], wsUuid, input.workspaceId);
+		return hydrated[0];
+	});
+
+	if (!createdRow) throw new Error('Failed to create page record');
+	return createdRow;
 }
 
+/**
+ * Updates page content/metadata, syncs tags/frontmatter, appends a version,
+ * rewrites outbound links, and follows moved paths atomically.
+ */
 export async function updatePageRecord(input: UpdatePageRecordInput): Promise<PageRow> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawPageRecord[]]>(
-		db,
-		`UPDATE $id SET
-			path = $path,
-			title = $title,
-			description = $description,
-			icon = $icon,
-			content = $content,
-			tags = $tags,
-			publish_state = $publishState,
-			outbound_targets = $outboundTargets,
-			updated_at = $now
-		RETURN AFTER;`,
-		{
-			id: toRecordId(input.id),
-			path: input.path,
-			title: input.title,
-			description: input.description,
-			icon: input.icon,
-			content: input.content,
-			tags: input.tags,
-			publishState: input.publishState,
-			outboundTargets: input.outboundTargets,
-			now: input.now
+	if (!isValidUuid(input.id)) throw new Error('Failed to update page record');
+	await getDb();
+	const now = toDate(input.now);
+	const normalizedTags = normalizeTags(input.tags);
+
+	const updatedRow = await withTx(async (tx) => {
+		const wsUuid = await requireWorkspaceIdBySlug(tx, input.workspaceId);
+		const [existing] = await tx
+			.select()
+			.from(pages)
+			.where(and(eq(pages.workspaceId, wsUuid), eq(pages.id, input.id)))
+			.limit(1);
+		if (!existing) throw new Error('Page not found');
+
+		const existingFrontmatter: PageFrontmatter =
+			existing.frontmatter && typeof existing.frontmatter === 'object'
+				? existing.frontmatter
+				: {};
+		const mergedFrontmatter: PageFrontmatter = {
+			...existingFrontmatter,
+			tags: normalizedTags
+		};
+
+		const [updated] = await tx
+			.update(pages)
+			.set({
+				slug: input.path,
+				title: input.title,
+				description: input.description,
+				icon: input.icon,
+				content: input.content,
+				status: input.publishState,
+				frontmatter: mergedFrontmatter,
+				updatedAt: now
+			})
+			.where(and(eq(pages.workspaceId, wsUuid), eq(pages.id, input.id)))
+			.returning();
+		if (!updated) throw new Error('Failed to update page record');
+
+		await syncPageTagsTx(tx, wsUuid, updated.id, normalizedTags, now);
+
+		const versionNumber =
+			input.versionNumber ?? (await nextVersionNumberTx(tx, wsUuid, updated.id));
+		await tx.insert(pageVersions).values({
+			workspaceId: wsUuid,
+			pageId: updated.id,
+			versionNumber,
+			action: input.action ?? 'updated',
+			slug: updated.slug,
+			title: updated.title,
+			description: updated.description,
+			content: updated.content,
+			tags: normalizedTags,
+			frontmatter: mergedFrontmatter,
+			reason: input.reason ?? '',
+			createdAt: now
+		});
+
+		if (existing.slug !== updated.slug) {
+			// Follow inbound references when a page path changes.
+			await tx
+				.update(pageLinks)
+				.set({ targetSlug: updated.slug, targetPageId: updated.id })
+				.where(
+					and(
+						eq(pageLinks.workspaceId, wsUuid),
+						or(
+							eq(pageLinks.targetPageId, updated.id),
+							eq(pageLinks.targetSlug, existing.slug)
+						)
+					)
+				);
 		}
-	);
-	const updated = rows?.[0];
-	if (!updated) throw new Error('Failed to update page record');
-	return mapRawToPageRow(updated);
+
+		await replaceOutboundLinksTx(
+			tx,
+			wsUuid,
+			updated.id,
+			updated.slug,
+			input.outboundTargets,
+			now
+		);
+
+		const hydrated = await hydratePageRows(tx, [updated], wsUuid, input.workspaceId);
+		return hydrated[0];
+	});
+
+	if (!updatedRow) throw new Error('Failed to update page record');
+	return updatedRow;
 }
 
-export async function setPagePinnedFlag(pageId: string, isPinned: boolean): Promise<PageRow> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawPageRecord[]]>(
-		db,
-		'UPDATE $id SET is_pinned = $isPinned, updated_at = $now RETURN AFTER;',
-		{ id: toRecordId(pageId), isPinned, now: new Date().toISOString() }
-	);
-	const updated = rows?.[0];
+export async function setPagePinnedFlag(
+	pageId: string,
+	isPinned: boolean,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<PageRow> {
+	if (!isValidUuid(pageId)) throw new Error('Page not found');
+	const { db, workspaceId: wsUuid } = await openWorkspaceScope(workspaceId);
+	const [updated] = await db
+		.update(pages)
+		.set({ isPinned, updatedAt: new Date() })
+		.where(and(eq(pages.workspaceId, wsUuid), eq(pages.id, pageId)))
+		.returning();
 	if (!updated) throw new Error('Page not found');
-	return mapRawToPageRow(updated);
+	const [row] = await hydratePageRows(db, [updated], wsUuid, workspaceId);
+	if (!row) throw new Error('Page not found');
+	return row;
 }
 
-export async function setPageLockedFlag(pageId: string, isLocked: boolean): Promise<PageRow> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawPageRecord[]]>(
-		db,
-		'UPDATE $id SET is_locked = $isLocked, updated_at = $now RETURN AFTER;',
-		{ id: toRecordId(pageId), isLocked, now: new Date().toISOString() }
-	);
-	const updated = rows?.[0];
+export async function setPageLockedFlag(
+	pageId: string,
+	isLocked: boolean,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<PageRow> {
+	if (!isValidUuid(pageId)) throw new Error('Page not found');
+	const { db, workspaceId: wsUuid } = await openWorkspaceScope(workspaceId);
+	const [updated] = await db
+		.update(pages)
+		.set({ isLocked, updatedAt: new Date() })
+		.where(and(eq(pages.workspaceId, wsUuid), eq(pages.id, pageId)))
+		.returning();
 	if (!updated) throw new Error('Page not found');
-	return mapRawToPageRow(updated);
+	const [row] = await hydratePageRows(db, [updated], wsUuid, workspaceId);
+	if (!row) throw new Error('Page not found');
+	return row;
 }
 
-export async function replacePageTags(pageId: string, tags: string[]): Promise<void> {
-	const db = await getDb();
-	await runQuery(db, 'UPDATE $id SET tags = $tags, updated_at = $now;', {
-		id: toRecordId(pageId),
-		tags,
-		now: new Date().toISOString()
+export async function replacePageTags(
+	pageId: string,
+	tagList: string[],
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<void> {
+	if (!isValidUuid(pageId)) return;
+	await getDb();
+	const normalizedTags = normalizeTags(tagList);
+	await withTx(async (tx) => {
+		const wsUuid = await requireWorkspaceIdBySlug(tx, workspaceId);
+		const [existing] = await tx
+			.select({ id: pages.id, frontmatter: pages.frontmatter })
+			.from(pages)
+			.where(and(eq(pages.workspaceId, wsUuid), eq(pages.id, pageId)))
+			.limit(1);
+		if (!existing) return;
+
+		const now = new Date();
+		await syncPageTagsTx(tx, wsUuid, existing.id, normalizedTags, now);
+		const existingFrontmatter: PageFrontmatter =
+			existing.frontmatter && typeof existing.frontmatter === 'object'
+				? existing.frontmatter
+				: {};
+		await tx
+			.update(pages)
+			.set({
+				frontmatter: { ...existingFrontmatter, tags: normalizedTags },
+				updatedAt: now
+			})
+			.where(and(eq(pages.workspaceId, wsUuid), eq(pages.id, pageId)));
 	});
 }
 
-export async function deletePageById(pageId: string): Promise<void> {
-	const db = await getDb();
-	await runQuery(db, 'DELETE $id;', { id: toRecordId(pageId) });
+export async function deletePageById(
+	pageId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<void> {
+	if (!isValidUuid(pageId)) return;
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return;
+	await db
+		.delete(pages)
+		.where(and(eq(pages.workspaceId, wsUuid), eq(pages.id, pageId)));
 }
 
 export async function deletePagesByWorkspace(workspaceId: string): Promise<void> {
-	const db = await getDb();
-	await runQuery(db, 'DELETE page WHERE workspace_id = $ws;', { ws: workspaceId });
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return;
+	await db.delete(pages).where(eq(pages.workspaceId, wsUuid));
 }
 
-interface RawBm25Hit {
-	id: unknown;
-	title_score?: number;
-	path_score?: number;
-	desc_score?: number;
-	content_score?: number;
-}
-
+/**
+ * PostgreSQL full-text + trigram score map used by search.service for hybrid
+ * scoring. Returns page UUID -> combined score for the requested workspace.
+ */
 export async function searchPagesFullTextBm25(
 	rawQuery: string,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
@@ -270,35 +556,37 @@ export async function searchPagesFullTextBm25(
 	if (cleaned.length < 2) return scoreMap;
 
 	try {
-		const db = await getDb();
-		const [rows] = await runQuery<[RawBm25Hit[]]>(
-			db,
-			`SELECT
-				id,
-				search::score(0) AS title_score,
-				search::score(1) AS path_score,
-				search::score(2) AS desc_score,
-				search::score(3) AS content_score
-			FROM page
-			WHERE workspace_id = $ws
-				AND (title @0@ $q OR path @1@ $q OR description @2@ $q OR content @3@ $q);`,
-			{ ws: workspaceId, q: cleaned }
-		);
+		const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+		if (!wsUuid) return scoreMap;
+		const likePattern = `%${cleaned}%`;
+		const rows = await db
+			.select({
+				id: pages.id,
+				score: sql<number>`(
+					ts_rank(${pages.searchVector}, websearch_to_tsquery('simple', ${cleaned})) * 10.0
+					+ similarity(${pages.title}, ${cleaned}) * 4.0
+					+ similarity(${pages.slug}, ${cleaned}) * 2.0
+				)::float8`
+			})
+			.from(pages)
+			.where(
+				and(
+					eq(pages.workspaceId, wsUuid),
+					sql`(
+						${pages.searchVector} @@ websearch_to_tsquery('simple', ${cleaned})
+						OR ${pages.title} ILIKE ${likePattern}
+						OR ${pages.slug} ILIKE ${likePattern}
+						OR similarity(${pages.title}, ${cleaned}) > 0.15
+					)`
+				)
+			);
 
-		for (const row of rows ?? []) {
-			const id = toIdString(row.id);
-			const weighted =
-				(Number(row.title_score) || 0) * 3.0 +
-				(Number(row.path_score) || 0) * 2.5 +
-				(Number(row.desc_score) || 0) * 1.5 +
-				(Number(row.content_score) || 0) * 1.0;
-			if (weighted > 0) {
-				scoreMap.set(id, weighted);
-			}
+		for (const row of rows) {
+			const score = Number(row.score);
+			if (Number.isFinite(score) && score > 0) scoreMap.set(row.id, score);
 		}
 	} catch {
-		// Fall back cleanly to hybrid fuzzy scorer if an unusual query cannot be parsed by FTS
+		// Malformed/unsupported FTS query falls back to pure hybrid fuzzy scoring.
 	}
-
 	return scoreMap;
 }
