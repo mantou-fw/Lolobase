@@ -4,6 +4,8 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { parseExcalidrawScene } from '#lib/domain/drawing/drawing.schema.js';
 	import { renderExcalidrawSceneToSvg } from '#lib/domain/drawing/excalidraw-svg.js';
+	import { MERMAID_INIT_OPTIONS } from '#lib/domain/diagram/mermaid-config.js';
+	import { hardenSvgElement } from './svg-sanitize.js';
 	import { fetchDrawingById } from '#lib/remote/drawings.remote.js';
 	import { fetchKanbanBoardById } from '#lib/remote/kanban.remote.js';
 	import { fetchNoteById } from '#lib/remote/notes.remote.js';
@@ -29,28 +31,6 @@
 		if (className) node.className = className;
 		if (textContent !== undefined) node.textContent = textContent;
 		return node;
-	}
-
-	function hardenSvgElement(root: Element): void {
-		for (const forbidden of root.querySelectorAll('script, iframe, object, embed, foreignObject')) {
-			forbidden.remove();
-		}
-		const elements = [root, ...root.querySelectorAll('*')];
-		for (const element of elements) {
-			for (const attr of [...element.attributes]) {
-				const name = attr.name.toLowerCase();
-				if (name.startsWith('on')) {
-					element.removeAttribute(attr.name);
-					continue;
-				}
-				if (
-					(name === 'href' || name === 'xlink:href' || name === 'src') &&
-					/^\s*javascript:/i.test(attr.value)
-				) {
-					element.removeAttribute(attr.name);
-				}
-			}
-		}
 	}
 
 	function appendSafeSvg(container: HTMLElement, svgMarkup: string): boolean {
@@ -86,8 +66,7 @@
 
 		const { default: mermaid } = await import('mermaid');
 		mermaid.initialize({
-			startOnLoad: false,
-			securityLevel: 'strict',
+			...MERMAID_INIT_OPTIONS,
 			theme: isDark ? 'dark' : 'default'
 		});
 

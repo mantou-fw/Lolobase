@@ -274,9 +274,9 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 				const result: Omit<TreeNode, 'pageId'>[] = [];
 				for (const node of nodes) {
 					const children = sanitize(node.children ?? []);
-					if (node.kind === 'folder') {
-						if (children.length === 0) continue;
-						if (!canAccessPage(ctx.role, 'pages:read', node.path)) continue;
+					if (node.kind === 'folder' && children.length === 0) {
+						// Keep a folder only when it is a necessary parent of visible children.
+						continue;
 					}
 					const { pageId: _pageId, ...safeNode } = node;
 					result.push({ ...safeNode, children });

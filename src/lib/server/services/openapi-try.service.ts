@@ -51,15 +51,50 @@ interface RateBucket {
 }
 
 const rateBuckets = new Map<string, RateBucket>();
+const coarseRateBuckets = new Map<string, number[]>();
 let globalActive = 0;
 
 export function resetOpenApiTryRateLimits(): void {
 	rateBuckets.clear();
+	coarseRateBuckets.clear();
 	globalActive = 0;
+}
+
+function pruneRateBuckets(now: number): void {
+	if (rateBuckets.size > 200) {
+		for (const [key, bucket] of rateBuckets) {
+			if (bucket.active === 0 && bucket.hits.every((hit) => now - hit >= RATE_WINDOW_MS)) {
+				rateBuckets.delete(key);
+			}
+		}
+	}
+	if (coarseRateBuckets.size > 200) {
+		for (const [key, hits] of coarseRateBuckets) {
+			if (hits.every((hit) => now - hit >= RATE_WINDOW_MS)) coarseRateBuckets.delete(key);
+		}
+	}
+}
+
+/** Coarse endpoint limiter applied before request/DB/manifest processing. */
+export function consumeOpenApiTryCoarseSlot(
+	key: string,
+	limit = 60,
+	windowMs = RATE_WINDOW_MS
+): void {
+	const now = Date.now();
+	pruneRateBuckets(now);
+	const hits = (coarseRateBuckets.get(key) ?? []).filter((hit) => now - hit < windowMs);
+	if (hits.length >= limit) {
+		coarseRateBuckets.set(key, hits);
+		throw new Error('Try-it-out rate limit exceeded');
+	}
+	hits.push(now);
+	coarseRateBuckets.set(key, hits);
 }
 
 function acquireRateSlot(key: string): () => void {
 	const now = Date.now();
+	pruneRateBuckets(now);
 	let bucket = rateBuckets.get(key);
 	if (!bucket) {
 		bucket = { hits: [], active: 0 };
@@ -145,26 +180,32 @@ type PinnedLookupCallback = (
 ) => void;
 
 export function createPinnedLookup(addresses: string[]) {
+	const resolved = addresses
+		.map((address) => ({ address: address.trim(), family: isIP(address.trim()) }))
+		.filter((entry) => entry.family === 4 || entry.family === 6) as Array<{
+		address: string;
+		family: 4 | 6;
+	}>;
 	return (_hostname: string, options: unknown, callback: PinnedLookupCallback): void => {
 		const wantsAll =
 			typeof options === 'object' &&
 			options !== null &&
-			'options' in options &&
 			typeof (options as { all?: unknown }).all === 'boolean'
 				? Boolean((options as { all?: boolean }).all)
 				: false;
-		if (wantsAll) {
-			callback(
-				null,
-				addresses.map((address) => ({ address, family: isIP(address) || 4 }))
-			);
+		if (resolved.length === 0) {
+			callback(new Error('No pinned addresses available'), '');
 			return;
 		}
-		callback(null, addresses[0]!, isIP(addresses[0]!) || 4);
+		if (wantsAll) {
+			callback(null, resolved);
+			return;
+		}
+		callback(null, resolved[0]!.address, resolved[0]!.family);
 	};
 }
 
-function performPinnedHttpRequest(
+export function performPinnedHttpRequest(
 	url: URL,
 	addresses: string[],
 	options: {
@@ -173,6 +214,8 @@ function performPinnedHttpRequest(
 		body: string;
 		timeoutMs: number;
 		maxBytes: number;
+		rejectUnauthorized?: boolean;
+		servername?: string;
 	}
 ): Promise<OpenApiTryItOutResult> {
 	return new Promise((resolve, reject) => {
@@ -187,12 +230,21 @@ function performPinnedHttpRequest(
 		const fail = (error: Error) => finish(() => reject(error));
 		const succeed = (result: OpenApiTryItOutResult) => finish(() => resolve(result));
 		const transport = url.protocol === 'https:' ? https : http;
+		const hostname = url.hostname.replace(/^\[|\]$/g, '');
+		const tlsOptions =
+			url.protocol === 'https:'
+				? {
+						rejectUnauthorized: options.rejectUnauthorized ?? true,
+						...(isIP(hostname) ? {} : { servername: options.servername ?? hostname })
+					}
+				: {};
 		const request = transport.request(
 			url,
 			{
 				method: options.method,
 				headers: options.headers,
-				lookup: createPinnedLookup(addresses) as never
+				lookup: createPinnedLookup(addresses) as never,
+				...tlsOptions
 			},
 			(response) => {
 				const status = response.statusCode ?? 0;

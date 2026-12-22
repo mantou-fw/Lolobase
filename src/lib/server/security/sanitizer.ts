@@ -111,28 +111,62 @@ function sanitizeDataAttributes(attribs: Record<string, string>): Record<string,
 	return next;
 }
 
+const PUBLIC_ASSET_PATH_RE =
+	/^\/_api\/assets\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PUBLIC_KROKI_PATH_RE = /^\/_api\/diagrams\/kroki\/[a-z0-9-]+\/[A-Za-z0-9_\-=]+$/;
+
+function normalizePublicPath(raw: string): string | null {
+	const trimmed = raw.trim();
+	if (!trimmed) return null;
+	if (trimmed.startsWith('//') || trimmed.startsWith('\\')) return null;
+	let candidate = trimmed;
+	if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(candidate)) {
+		if (!/^https?:\/\//i.test(candidate)) return null;
+		try {
+			candidate = new URL(candidate).pathname;
+		} catch {
+			return null;
+		}
+	} else {
+		try {
+			candidate = new URL(candidate, 'https://public.invalid').pathname;
+		} catch {
+			return null;
+		}
+	}
+	for (let pass = 0; pass < 3; pass += 1) {
+		let decoded = candidate;
+		try {
+			decoded = decodeURIComponent(candidate);
+		} catch {
+			// Keep undecoded; invalid escapes cannot bypass URL normalization below.
+		}
+		decoded = decoded.replace(/\\/g, '/');
+		try {
+			candidate = new URL(decoded, 'https://public.invalid').pathname;
+		} catch {
+			return null;
+		}
+	}
+	return candidate;
+}
+
+function isAllowedPublicInternalPath(pathname: string): boolean {
+	return PUBLIC_ASSET_PATH_RE.test(pathname) || PUBLIC_KROKI_PATH_RE.test(pathname);
+}
+
 /**
- * Resolve root-relative/relative URLs before checking reserved internal routes,
- * so tricks like /docs/../_edit/x or /%5Fedit/x cannot pass as public links.
+ * Resolve root-relative/relative/absolute URLs before checking reserved internal
+ * routes, so tricks like /docs/../_edit/x, /%5Fedit/x or https://site/_edit
+ * are filtered while public asset/Kroki paths remain allowed in public docs.
  */
 export function isBlockedInternalPublicPath(raw: string): boolean {
-	const trimmed = raw.trim();
-	if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('\\')) return false;
-	if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return false;
-	try {
-		const url = new URL(trimmed, 'https://public.invalid');
-		let path = url.pathname;
-		try {
-			path = decodeURIComponent(path);
-		} catch {
-			// Keep undecoded path; URL normalization already handled dot segments.
-		}
-		path = path.replace(/\\/g, '/');
-		const normalized = new URL(path, 'https://public.invalid').pathname;
-		return normalized === '/_' || normalized.startsWith('/_');
-	} catch {
-		return false;
+	const normalized = normalizePublicPath(raw);
+	if (!normalized) return false;
+	if (normalized === '/_' || normalized.startsWith('/_')) {
+		return !isAllowedPublicInternalPath(normalized);
 	}
+	return false;
 }
 
 export interface SanitizeRenderedHtmlOptions {

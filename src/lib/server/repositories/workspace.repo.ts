@@ -133,7 +133,7 @@ export async function updateWorkspaceRecord(
 /** Internal docs manifest read; never expose it through WorkspaceSummary. */
 export async function findWorkspaceDocsManifestBySlug(
 	slug: string
-): Promise<{ docsManifest: Record<string, unknown> } | null> {
+): Promise<{ docsManifest: unknown } | null> {
 	const db = await getDb();
 	const [row] = await db
 		.select({ docsManifest: workspaces.docsManifest })
@@ -141,12 +141,9 @@ export async function findWorkspaceDocsManifestBySlug(
 		.where(eq(workspaces.slug, slug))
 		.limit(1);
 	if (!row) return null;
-	return {
-		docsManifest:
-			row.docsManifest && typeof row.docsManifest === 'object' && !Array.isArray(row.docsManifest)
-				? (row.docsManifest as Record<string, unknown>)
-				: {}
-	};
+	// Preserve non-object JSONB values (null/array/string/number/bool) so
+	// callers can fail closed instead of silently treating them as {}.
+	return { docsManifest: row.docsManifest };
 }
 
 export async function updateWorkspaceDocsManifest(

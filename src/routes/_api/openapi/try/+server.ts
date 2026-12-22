@@ -1,14 +1,37 @@
 import { json, type RequestHandler } from '@sveltejs/kit';
 import { normalizeSegment } from '#lib/domain/page/page-path.js';
 import {
+	consumeOpenApiTryCoarseSlot,
 	getConfiguredOpenApiAllowedBaseUrls,
 	tryOpenApiRequest
 } from '#lib/server/services/openapi-try.service.js';
 import { getPublicWorkspaceDocsManifest } from '#lib/server/services/docs-manifest.service.js';
+import { getPublicPages } from '#lib/server/services/public-docs.service.js';
 
 const MAX_REQUEST_JSON_BYTES = 300 * 1024;
 
 export const POST: RequestHandler = async ({ request, getClientAddress }) => {
+	let clientIp = '';
+	try {
+		clientIp = getClientAddress()?.trim() || '';
+	} catch {
+		clientIp = '';
+	}
+	if (!clientIp) {
+		const forwarded = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? '';
+		clientIp = forwarded.slice(0, 100) || 'unknown';
+	}
+	try {
+		consumeOpenApiTryCoarseSlot(`endpoint:${clientIp}`);
+	} catch {
+		return json(
+			{ error: 'Try-it-out rate limit exceeded' },
+			{
+				status: 429,
+				headers: { 'Cache-Control': 'no-store', 'Retry-After': '60' }
+			}
+		);
+	}
 	const contentLength = Number.parseInt(request.headers.get('content-length') ?? '', 10);
 	if (Number.isFinite(contentLength) && contentLength > MAX_REQUEST_JSON_BYTES) {
 		return json({ error: 'Request payload too large' }, { status: 413 });
@@ -34,6 +57,9 @@ export const POST: RequestHandler = async ({ request, getClientAddress }) => {
 	const body = payload as Record<string, unknown>;
 	const workspaceSlug = normalizeSegment(String(body.workspace ?? body.slug ?? ''));
 	if (!workspaceSlug) return json({ error: 'Workspace is required' }, { status: 400 });
+	// Uniform 404 for nonexistent, invalid-manifest, or zero-exposed-page workspaces.
+	const exposedPages = await getPublicPages(workspaceSlug);
+	if (exposedPages.length === 0) return json({ error: 'Not found' }, { status: 404 });
 	const manifest = await getPublicWorkspaceDocsManifest(workspaceSlug);
 	if (!manifest) return json({ error: 'Not found' }, { status: 404 });
 	if (manifest.openapi?.tryItOut !== true) {
@@ -45,12 +71,6 @@ export const POST: RequestHandler = async ({ request, getClientAddress }) => {
 	}
 	const targetUrl = typeof body.targetUrl === 'string' ? body.targetUrl : '';
 	if (!targetUrl) return json({ error: 'targetUrl is required' }, { status: 400 });
-	let clientIp = 'unknown';
-	try {
-		clientIp = getClientAddress() || 'unknown';
-	} catch {
-		clientIp = 'unknown';
-	}
 	try {
 		const result = await tryOpenApiRequest(
 			{

@@ -17,7 +17,8 @@ export async function getWorkspaceDocsManifest(
 	const workspace = await findWorkspaceBySlug(workspaceSlug);
 	if (!workspace) throw new Error(`Workspace "${workspaceSlug}" not found`);
 	const row = await findWorkspaceDocsManifestBySlug(workspaceSlug);
-	const manifest = normalizeStoredDocsManifest(row?.docsManifest ?? {});
+	if (!row) throw new Error(`Workspace "${workspaceSlug}" not found`);
+	const manifest = normalizeStoredDocsManifest(row.docsManifest);
 	if (!manifest) throw new Error(`Workspace "${workspaceSlug}" has an invalid docs manifest`);
 	return manifest;
 }
@@ -29,7 +30,8 @@ export async function getPublicWorkspaceDocsManifest(
 	const workspace = await findWorkspaceBySlug(workspaceSlug);
 	if (!workspace) return null;
 	const row = await findWorkspaceDocsManifestBySlug(workspaceSlug);
-	return normalizeStoredDocsManifest(row?.docsManifest ?? {});
+	if (!row) return null;
+	return normalizeStoredDocsManifest(row.docsManifest);
 }
 
 /** Validate and persist an imported docs.json manifest. Invalid input is rejected. */

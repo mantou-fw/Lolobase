@@ -773,10 +773,20 @@ function isPrivateOrReservedIpv6Bytes(bytes: number[]): boolean {
 	const allZeroPrefix = (count: number) => b.slice(0, count).every((value) => value === 0);
 	if (b.every((value) => value === 0)) return true; // ::
 	if (allZeroPrefix(15) && b[15] === 1) return true; // ::1
-	// IPv4-mapped ::ffff:0:0/96 and IPv4-compatible ::/96 -> recursively inspect IPv4.
+	// IPv4-mapped ::ffff:0:0/96 and IPv4-translated ::ffff:0:0:0/96 -> inspect IPv4.
 	if (allZeroPrefix(10) && b[10] === 0xff && b[11] === 0xff) {
 		return isPrivateOrReservedIpv4Bytes(b.slice(12));
 	}
+	if (
+		allZeroPrefix(8) &&
+		b[8] === 0xff &&
+		b[9] === 0xff &&
+		b[10] === 0x00 &&
+		b[11] === 0x00
+	) {
+		return isPrivateOrReservedIpv4Bytes(b.slice(12));
+	}
+	// IPv4-compatible ::/96 -> recursively inspect IPv4.
 	if (allZeroPrefix(12)) {
 		return isPrivateOrReservedIpv4Bytes(b.slice(12));
 	}

@@ -19,6 +19,7 @@ pnpm smoke
 - Stops the dev server, deletes temporary upload files, and resets `lolobase_test` to the seeded baseline via `src/lib/server/db/phase1-live.spec.ts`.
 - Prints a per-check PASS/FAIL summary and exits non-zero on any failure.
 - Exercises the Phase 4 public agent-ready endpoints (`/llms.txt`, `/llms-full.txt?workspace=default`, `/skill.md`, `/w/default/<page>.md`) unauthenticated with cache/content-type/404-leak assertions, plus the new MCP navigation tools.
+- Regression coverage in `pnpm test` includes strict Excalidraw validation and XML-escaped SVG output, DOM-level SVG allowlist hardening (`happy-dom`, blocks `script`/`foreignObject`/SMIL/`style`/`use`/`image`/event handlers/style attributes/entity-obfuscated URLs), Mermaid `htmlLabels: false` config, real pinned HTTP/HTTPS transport (IPv4/IPv6, Host, SNI, multi-address fallback, 3xx rejection, timeout, size truncation), public docs asset/Kroki link allowlist, non-object JSONB manifest fail-closed, redirect destination validation, uniform Try-it-out 404 oracle/coarse rate limiting, and translated IPv6 SSRF blocking.
 - Exercises Phase 5 public Docs mode: strict `docs.json` manifest import/export, manifest navigation/versions/redirects/exclude/theming, anonymous public vs authenticated private/no-store cache headers, safe MDX components + reusable snippets, OpenAPI rendering/escaping, SEO/OG meta, `sitemap.xml`, dynamic absolute `robots.txt`, and uniform 404s.
 
 Last local run result: **11/11 checks passed** (automated evidence below).

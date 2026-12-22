@@ -21,6 +21,9 @@ Thumbs.db
 .deploy.local.json
 *.pem
 *.key
+# Self-signed localhost fixture used only by H-1 transport tests
+!src/lib/server/services/fixtures/test-cert.pem
+!src/lib/server/services/fixtures/test-key.pem
 *_ed25519
 *_ed25519.pub
 id_rsa

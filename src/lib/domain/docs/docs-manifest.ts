@@ -192,9 +192,23 @@ const manifestVersionObjectSchema = z
 			.transform((value) => (value ? normalizePagePath(value) : ''))
 			.optional()
 	})
-	.strict();
+	.strict()
+	.refine(
+		(version) =>
+			Boolean(version.id || version.slug || version.label || version.name || version.version),
+		'Version entry requires an id or label'
+	);
 
-const manifestVersionStringSchema = z.string().trim().min(1).max(64);
+const manifestVersionStringSchema = z
+	.string()
+	.trim()
+	.min(1)
+	.max(64)
+	.refine(
+		(value) => /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(value),
+		'Version must be a slug'
+	)
+	.transform((value) => normalizeSegment(value));
 
 const manifestVersionsSchema = z.preprocess((value) => {
 	if (value && typeof value === 'object' && !Array.isArray(value)) {
@@ -480,7 +494,7 @@ function normalizeManifestPageRef(
 export function parseDocsManifest(
 	input: unknown
 ): { success: true; data: DocsManifest } | { success: false; issues: string[] } {
-	const parsed = docsManifestSchema.safeParse(input ?? {});
+	const parsed = docsManifestSchema.safeParse(input === undefined ? {} : input);
 	if (parsed.success) return { success: true, data: parsed.data };
 	return {
 		success: false,
@@ -500,6 +514,10 @@ export function requireDocsManifest(input: unknown): DocsManifest {
 }
 
 export function normalizeStoredDocsManifest(input: unknown): DocsManifest | null {
+	if (!input || typeof input !== 'object' || Array.isArray(input)) {
+		console.warn('[docs-manifest] Non-object stored docs manifest (fail-closed)');
+		return null;
+	}
 	const parsed = parseDocsManifest(input);
 	if (parsed.success) return parsed.data;
 	console.warn(

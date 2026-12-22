@@ -152,7 +152,8 @@ async function loadPublicManifestContext(
 	const workspace = await findWorkspaceBySlug(slug);
 	if (!workspace) return null;
 	const row = await findWorkspaceDocsManifestBySlug(slug);
-	const manifest = normalizeStoredDocsManifest(row?.docsManifest ?? {});
+	if (!row) return null;
+	const manifest = normalizeStoredDocsManifest(row.docsManifest);
 	if (!manifest) return null;
 	return { workspace, manifest };
 }
@@ -207,16 +208,62 @@ export async function findPublicPageRecord(
 	return getPublicPageRecord(pagePath, workspaceSlug);
 }
 
-/** Find a manifest redirect for a public docs/raw markdown path. */
+async function resolvePublicRedirectTarget(
+	manifest: DocsManifest,
+	workspaceSlug: string,
+	rawTarget: string
+): Promise<string | null> {
+	const target = normalizePagePath(rawTarget);
+	if (!target || !isValidPagePath(target)) return null;
+	if (isManifestPathExcluded(manifest, target)) return null;
+	const targetPage = await findPublicPageByPath(target, workspaceSlug);
+	return targetPage ? targetPage.path : null;
+}
+
+export type PublicDocsRedirectDecision =
+	| { kind: 'none' }
+	| { kind: 'redirect'; to: string }
+	| { kind: 'invalid' };
+
+/** Resolve whether a public page redirects; invalid/excluded destinations are blocked. */
+export async function resolvePublicDocsRedirectDecision(
+	pagePath: string,
+	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG
+): Promise<PublicDocsRedirectDecision> {
+	const source = await getPublicPageRecord(pagePath, workspaceSlug);
+	if (!source) return { kind: 'none' };
+	const context = await loadPublicManifestContext(workspaceSlug);
+	if (!context) return { kind: 'invalid' };
+	const target = findManifestRedirect(context.manifest, source.path);
+	if (!target) return { kind: 'none' };
+	const safeTarget = await resolvePublicRedirectTarget(
+		context.manifest,
+		context.workspace.slug,
+		target
+	);
+	return safeTarget ? { kind: 'redirect', to: safeTarget } : { kind: 'invalid' };
+}
+
+/** Find a safe manifest redirect (source and destination must both be public docs). */
 export async function findPublicDocsRedirect(
 	pagePath: string,
 	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<string | null> {
-	const source = await getPublicPageRecord(pagePath, workspaceSlug);
-	if (!source) return null;
-	const context = await loadPublicManifestContext(workspaceSlug);
-	if (!context) return null;
-	return findManifestRedirect(context.manifest, source.path);
+	const decision = await resolvePublicDocsRedirectDecision(pagePath, workspaceSlug);
+	return decision.kind === 'redirect' ? decision.to : null;
+}
+
+function filterUsefulVersions(
+	versions: ReturnType<typeof getManifestVersions>,
+	pages: PublicPageRecord[]
+): ReturnType<typeof getManifestVersions> {
+	return versions.filter(
+		(version) =>
+			!version.pathPrefix ||
+			pages.some(
+				(page) => page.path === version.pathPrefix || page.path.startsWith(`${version.pathPrefix}/`)
+			)
+	);
 }
 
 function buildNavPage(
@@ -296,24 +343,26 @@ export async function getPublicDocsShell(
 			groups.push(autoGroup);
 		}
 	}
-	const tabs = getManifestNavTabs(manifest).map((tab) => {
-		const used = new Set(usedPaths);
-		const tabGroups = buildManifestGroups(tab.groups, pageByPath, used);
-		const tabPages = tab.pages
-			.map((reference) => {
-				const page = pageByPath.get(reference.path);
-				return page ? { path: page.path, title: reference.title || page.title, icon: '' } : null;
-			})
-			.filter((page): page is PublicDocsNavPage => Boolean(page));
-		return { title: tab.title, groups: tabGroups, pages: tabPages };
-	});
+	const tabs = getManifestNavTabs(manifest)
+		.map((tab) => {
+			const used = new Set(usedPaths);
+			const tabGroups = buildManifestGroups(tab.groups, pageByPath, used);
+			const tabPages = tab.pages
+				.map((reference) => {
+					const page = pageByPath.get(reference.path);
+					return page ? { path: page.path, title: reference.title || page.title, icon: '' } : null;
+				})
+				.filter((page): page is PublicDocsNavPage => Boolean(page));
+			return { title: tab.title, groups: tabGroups, pages: tabPages };
+		})
+		.filter((tab) => tab.groups.length > 0 || tab.pages.length > 0);
 	const branding = resolveManifestBranding(manifest, workspace.name || workspace.slug);
 	return {
 		workspaceSlug: workspace.slug,
 		branding,
 		groups,
 		tabs,
-		versions: getManifestVersions(manifest)
+		versions: filterUsefulVersions(getManifestVersions(manifest), pages)
 	};
 }
 
@@ -385,9 +434,12 @@ export async function loadPublicDocsPage(
 	if (!rawPage) return null;
 	const redirectTarget = findManifestRedirect(manifest, normalizedPath);
 	if (redirectTarget) {
-		return { redirectTo: buildPublicDocsPagePath(workspace.slug, redirectTarget) };
+		const safeTarget = await resolvePublicRedirectTarget(manifest, workspace.slug, redirectTarget);
+		if (!safeTarget) return null;
+		return { redirectTo: buildPublicDocsPagePath(workspace.slug, safeTarget) };
 	}
-	const versions = getManifestVersions(manifest);
+	const publicPages = await listExposedPublicPages(workspace.slug, manifest);
+	const versions = filterUsefulVersions(getManifestVersions(manifest), publicPages);
 	const requestedVersionId = options.version ? normalizeSegment(options.version) : '';
 	const currentVersion =
 		versions.find((version) => version.id === requestedVersionId) ??
@@ -411,7 +463,13 @@ export async function loadPublicDocsPage(
 	if (!page) return null;
 	const finalRedirect = findManifestRedirect(manifest, page.path);
 	if (finalRedirect) {
-		return { redirectTo: buildPublicDocsPagePath(workspace.slug, finalRedirect) };
+		const safeFinalTarget = await resolvePublicRedirectTarget(
+			manifest,
+			workspace.slug,
+			finalRedirect
+		);
+		if (!safeFinalTarget) return null;
+		return { redirectTo: buildPublicDocsPagePath(workspace.slug, safeFinalTarget) };
 	}
 	const shell = await getPublicDocsShell(workspace.slug);
 	if (!shell) return null;

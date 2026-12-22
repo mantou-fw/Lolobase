@@ -41,6 +41,7 @@
 		"cn": "^0.5.2",
 		"devalue": "6.0.4",
 		"drizzle-kit": "^0.31.11",
+		"happy-dom": "^21.0.4",
 		"shadcn-svelte": "^1.8.2",
 		"svelte": "^5.57.3",
 		"svelte-check": "^4.7.8",

@@ -4,8 +4,8 @@ import { isValidPagePath, normalizePagePath, normalizeSegment } from '#lib/domai
 import {
 	PUBLIC_DOCS_CACHE_CONTROL,
 	PUBLIC_DOCS_MARKDOWN_CONTENT_TYPE,
-	findPublicDocsRedirect,
-	getPublicPageMarkdown
+	getPublicPageMarkdown,
+	resolvePublicDocsRedirectDecision
 } from '#lib/server/services/public-docs.service.js';
 
 const NOT_FOUND_HEADERS = {
@@ -28,12 +28,13 @@ export const GET: RequestHandler = async ({ params }) => {
 	const workspaceSlug = normalizeSegment(params.workspace ?? '');
 	const pagePath = normalizePagePath(params.path ?? '');
 	if (!workspaceSlug || !pagePath || !isValidPagePath(pagePath)) return notFound();
-	const redirectTarget = await findPublicDocsRedirect(pagePath, workspaceSlug);
-	if (redirectTarget) {
+	const redirectDecision = await resolvePublicDocsRedirectDecision(pagePath, workspaceSlug);
+	if (redirectDecision.kind === 'invalid') return notFound();
+	if (redirectDecision.kind === 'redirect') {
 		return new Response(null, {
 			status: 308,
 			headers: {
-				Location: buildRawMarkdownUrl(workspaceSlug, redirectTarget),
+				Location: buildRawMarkdownUrl(workspaceSlug, redirectDecision.to),
 				'Cache-Control': 'no-store'
 			}
 		});
