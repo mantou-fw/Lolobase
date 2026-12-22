@@ -238,23 +238,52 @@ export function findMarkdownProtectedRanges(rawMarkdown: string): MarkdownProtec
 	return analyzeMarkdownProtected(rawMarkdown).ranges;
 }
 
-function splitProtectedMdxContent(
+const MDX_SNIPPET_RE = /\{\{\s*snippet\s*:\s*([A-Za-z0-9_\-/]+)\s*\}\}/gi;
+
+function replaceSnippetsWithRanges(
 	rawMarkdown: string,
-	ranges: readonly MarkdownProtectedRange[]
-): Array<{ process: boolean; text: string }> {
-	const parts: Array<{ process: boolean; text: string }> = [];
-	let last = 0;
+	ranges: readonly MarkdownProtectedRange[],
+	renderSnippet: (name: string) => string
+): { markdown: string; protectedRanges: MarkdownProtectedRange[] } {
+	const replaceSegment = (segment: string): string =>
+		segment.replace(MDX_SNIPPET_RE, (_match, name: string) => renderSnippet(name));
+	if (ranges.length === 0) {
+		return { markdown: replaceSegment(rawMarkdown), protectedRanges: [] };
+	}
+	let output = '';
+	let cursor = 0;
+	const mapped: MarkdownProtectedRange[] = [];
 	for (const range of ranges) {
-		if (range.start > last) {
-			parts.push({ process: true, text: rawMarkdown.slice(last, range.start) });
+		const start = Math.max(cursor, Math.min(rawMarkdown.length, range.start));
+		const end = Math.max(start, Math.min(rawMarkdown.length, range.end));
+		if (start > cursor) output += replaceSegment(rawMarkdown.slice(cursor, start));
+		if (end > start) {
+			const mappedStart = output.length;
+			output += rawMarkdown.slice(start, end);
+			mapped.push({ start: mappedStart, end: output.length });
+			cursor = end;
 		}
-		parts.push({ process: false, text: rawMarkdown.slice(range.start, range.end) });
-		last = range.end;
 	}
-	if (last < rawMarkdown.length) {
-		parts.push({ process: true, text: rawMarkdown.slice(last) });
+	if (cursor < rawMarkdown.length) output += replaceSegment(rawMarkdown.slice(cursor));
+	return { markdown: output, protectedRanges: mapped };
+}
+
+function maskProtectedRanges(
+	markdown: string,
+	ranges: readonly MarkdownProtectedRange[]
+): string {
+	if (ranges.length === 0) return markdown;
+	let output = '';
+	let cursor = 0;
+	for (const range of ranges) {
+		const start = Math.max(cursor, Math.min(markdown.length, range.start));
+		const end = Math.max(start, Math.min(markdown.length, range.end));
+		if (start > cursor) output += markdown.slice(cursor, start);
+		output += markdown.slice(start, end).replace(/[^\r\n]/g, ' ');
+		cursor = end;
 	}
-	return parts;
+	if (cursor < markdown.length) output += markdown.slice(cursor);
+	return output;
 }
 
 function isSafeHref(raw: string): boolean {
@@ -439,11 +468,27 @@ export function processMdxComponents(rawMarkdown: string, initial: MdxRenderCont
 		}
 	};
 
-	const processText = (text: string): string => {
-		if (complexityState.error) return escapeText(text);
-		// Inline snippet placeholders: {{snippet:name}}
-		let prepared = text.replace(/\{\{\s*snippet\s*:\s*([A-Za-z0-9_\-/]+)\s*\}\}/gi, (_m, name: string) => renderSnippet(name));
-		const collected = collectTags(prepared, complexityState);
+	const processMarkdown = (): string => {
+		if (complexityState.error) return escapeText(rawMarkdown);
+		let protectedRanges: readonly MarkdownProtectedRange[];
+		if (initial.protectedRanges) {
+			protectedRanges = initial.protectedRanges;
+		} else {
+			const protectedInfo = analyzeMarkdownProtected(rawMarkdown);
+			if (protectedInfo.error) {
+				complexityState.error ??= protectedInfo.error;
+				return escapeText(rawMarkdown);
+			}
+			protectedRanges = protectedInfo.ranges;
+		}
+		const snippetResult = replaceSnippetsWithRanges(
+			rawMarkdown,
+			protectedRanges,
+			renderSnippet
+		);
+		const prepared = snippetResult.markdown;
+		const masked = maskProtectedRanges(prepared, snippetResult.protectedRanges);
+		const collected = collectTags(masked, complexityState);
 		if (complexityState.error) return escapeText(prepared);
 		const { tags, matches } = collected;
 		let output = '';
@@ -503,25 +548,7 @@ export function processMdxComponents(rawMarkdown: string, initial: MdxRenderCont
 		return output;
 	};
 
-	let protectedRanges: readonly MarkdownProtectedRange[];
-	if (initial.protectedRanges) {
-		protectedRanges = initial.protectedRanges;
-	} else {
-		const protectedInfo = analyzeMarkdownProtected(rawMarkdown);
-		if (protectedInfo.error) {
-			complexityState.error ??= protectedInfo.error;
-			return {
-				markdown: escapeText(rawMarkdown),
-				tokens,
-				complexityError: complexityState.error ?? protectedInfo.error
-			};
-		}
-		protectedRanges = protectedInfo.ranges;
-	}
-	const parts = splitProtectedMdxContent(rawMarkdown, protectedRanges);
-	const rendered = parts
-		.map((part) => (part.process ? processText(part.text) : part.text))
-		.join('');
+	const rendered = processMarkdown();
 	return {
 		markdown: rendered,
 		tokens,

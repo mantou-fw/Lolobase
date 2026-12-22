@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { decodeHTML } from 'entities';
-import { parseDocument } from 'htmlparser2';
+import { Parser, parseDocument } from 'htmlparser2';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import { parseDocsManifest, type DocsManifest } from '../../domain/docs/docs-manifest.js';
@@ -10,6 +10,7 @@ import {
 	isValidPagePath,
 	normalizePagePath
 } from '../../domain/page/page-path.js';
+import { scanWikiLinks } from '../../domain/page/page-links.js';
 import { tagListSchema } from '../../domain/page/page.schema.js';
 import { renderMarkdownDocumentWithAudit } from './markdown.service.js';
 import {
@@ -311,13 +312,25 @@ function canonicalizeHref(raw: string): string {
 	return value.trim();
 }
 
-function countNewlines(text: string, end: number): number {
-	let count = 0;
-	const limit = Math.min(text.length, Math.max(0, end));
-	for (let index = 0; index < limit; index += 1) {
-		if (text.charCodeAt(index) === 10) count += 1;
+function buildNewlineOffsets(text: string): number[] {
+	const offsets: number[] = [];
+	let index = text.indexOf('\n');
+	while (index >= 0) {
+		offsets.push(index);
+		index = text.indexOf('\n', index + 1);
 	}
-	return count;
+	return offsets;
+}
+
+function lineNumberAtOffset(newlineOffsets: readonly number[], offset: number): number {
+	let low = 0;
+	let high = newlineOffsets.length;
+	while (low < high) {
+		const mid = (low + high) >>> 1;
+		if (newlineOffsets[mid]! < offset) low = mid + 1;
+		else high = mid;
+	}
+	return low + 1;
 }
 
 function parseRenderedHtml(html: string): {
@@ -363,84 +376,42 @@ interface AstSourceCandidate {
 	line: number;
 }
 
-function extractHtmlAnchorCandidates(
-	node: MarkdownAstNode,
-	add: (start: number, rawDestination: string, line: number) => void
-): void {
-	const value = node.value ?? '';
-	const position = node.position;
-	if (!value || !position) return;
-	const document = parseDocument(value, {
-		withStartIndices: true,
-		withEndIndices: true,
-		decodeEntities: true
-	}) as unknown as HtmlDomNode;
-	const stack = [...(document.children ?? [])].reverse();
-	while (stack.length > 0) {
-		const dom = stack.pop()!;
-		if (typeof dom.name === 'string' && Array.isArray(dom.children)) {
-			const name = dom.name.toLowerCase();
-			if (name === 'a' || name === 'card') {
-				const rawHref =
-					name === 'a'
-						? dom.attribs?.href ?? ''
-						: dom.attribs?.href ?? dom.attribs?.url ?? '';
-				const href = rawHref.trim();
-				if (href) {
-					const tagStartInValue =
-						typeof dom.startIndex === 'number'
-							? Math.max(0, Math.min(value.length, dom.startIndex))
-							: 0;
-					const line =
-						position.start.line + countNewlines(value, tagStartInValue);
-					const start = position.start.offset + tagStartInValue;
-					add(start, href, line);
-				}
-			}
-		}
-		if (dom.children && dom.children.length > 0) {
-			for (let index = dom.children.length - 1; index >= 0; index -= 1) {
-				stack.push(dom.children[index]!);
-			}
+function mergeExclusionRanges(
+	ranges: Array<{ start: number; end: number }>
+): Array<{ start: number; end: number }> {
+	const sorted = ranges
+		.filter((range) => range.end > range.start)
+		.sort((left, right) => left.start - right.start || left.end - right.end);
+	const merged: Array<{ start: number; end: number }> = [];
+	for (const range of sorted) {
+		const last = merged[merged.length - 1];
+		if (last && range.start <= last.end) {
+			last.end = Math.max(last.end, range.end);
+		} else {
+			merged.push({ start: range.start, end: range.end });
 		}
 	}
-}
-
-const AST_WIKI_LINK_RE = /\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]/g;
-
-function extractWikiCandidates(
-	node: MarkdownAstNode,
-	body: string,
-	add: (start: number, rawDestination: string, line: number) => void
-): void {
-	const value = node.value ?? '';
-	const position = node.position;
-	if (!value.includes('[[') || !position) return;
-	let searchFrom = position.start.offset;
-	for (const match of value.matchAll(AST_WIKI_LINK_RE)) {
-		const rawTarget = (match[1] ?? '').trim();
-		if (!rawTarget) continue;
-		if (/^(?:https?:|mailto:|tel:|#|data:|javascript:)/i.test(rawTarget)) continue;
-		const withoutSuffix = rawTarget.split('#')[0]!.split('?')[0]!.trim();
-		if (!withoutSuffix || withoutSuffix.startsWith('/_')) continue;
-		const normalized = normalizePagePath(withoutSuffix);
-		if (!normalized || isReservedPath(normalized)) continue;
-		const matchIndex = match.index ?? 0;
-		const line = position.start.line + countNewlines(value, matchIndex);
-		const foundOffset = body.indexOf(match[0], searchFrom);
-		const start = foundOffset >= 0 ? foundOffset : position.start.offset + matchIndex;
-		if (foundOffset >= 0) searchFrom = foundOffset + match[0].length;
-		add(start, `/${normalized}`, line);
-	}
+	return merged;
 }
 
 function collectSourceLinkCandidates(
 	root: MarkdownAstNode,
-	body: string
+	body: string,
+	protectedRanges?: readonly { start: number; end: number }[]
 ): Map<string, AstSourceCandidate[]> {
+	const newlineOffsets = buildNewlineOffsets(body);
+	const ranges = protectedRanges ?? collectProtectedRangesFromAst(root, body.length);
 	const byKey = new Map<string, AstSourceCandidate[]>();
+	const canonicalCache = new Map<string, string>();
+	const canonicalize = (raw: string): string => {
+		const cached = canonicalCache.get(raw);
+		if (cached !== undefined) return cached;
+		const value = canonicalizeHref(raw);
+		canonicalCache.set(raw, value);
+		return value;
+	};
 	const add = (start: number, rawDestination: string, line: number): void => {
-		const key = canonicalizeHref(rawDestination);
+		const key = canonicalize(rawDestination);
 		if (!key) return;
 		const candidate: AstSourceCandidate = { start, line };
 		const queue = byKey.get(key);
@@ -449,19 +420,48 @@ function collectSourceLinkCandidates(
 	};
 
 	const definitions = new Map<string, { url: string; line: number }>();
-	walkMarkdownAst(root, (node) => {
-		if (node.type !== 'definition') return true;
-		const identifier = (node.identifier ?? node.label ?? '').trim().toLowerCase();
-		const url = (node.url ?? '').trim();
-		if (identifier && url) {
-			definitions.set(identifier, {
-				url,
-				line: node.position?.start.line ?? 1
-			});
-		}
-		return true;
-	});
+	if (body.includes('[')) {
+		walkMarkdownAst(root, (node) => {
+			if (node.type !== 'definition') return true;
+			const identifier = (node.identifier ?? node.label ?? '').trim().toLowerCase();
+			const url = (node.url ?? '').trim();
+			if (identifier && url && !definitions.has(identifier)) {
+				definitions.set(identifier, {
+					url,
+					line: node.position?.start.line ?? 1
+				});
+			}
+			return true;
+		});
+	}
 
+	const hasWikiSyntax = body.includes('[[');
+	const htmlRanges: Array<{ start: number; end: number }> = [];
+	let htmlAnchorParserStart = 0;
+	let htmlAnchorNodeOffset = 0;
+	let htmlAnchorValueLength = 1;
+	let htmlAnchorParser: Parser;
+	htmlAnchorParser = new Parser(
+		{
+			onopentag(name, attribs) {
+				if (name !== 'a' && name !== 'Card') return;
+				const rawHref = name === 'a' ? attribs.href ?? '' : attribs.href ?? attribs.url ?? '';
+				const href = rawHref.trim();
+				if (!href) return;
+				const localOffset = Math.max(
+					0,
+					Math.min(htmlAnchorValueLength, htmlAnchorParser.startIndex - htmlAnchorParserStart)
+				);
+				const rawOffset = htmlAnchorNodeOffset + localOffset;
+				add(rawOffset, href, lineNumberAtOffset(newlineOffsets, rawOffset));
+			}
+		},
+		{
+			decodeEntities: true,
+			recognizeSelfClosing: true,
+			lowerCaseTags: false
+		}
+	);
 	walkMarkdownAst(root, (node) => {
 		const position = node.position;
 		switch (node.type) {
@@ -490,16 +490,55 @@ function collectSourceLinkCandidates(
 				}
 				return false;
 			}
-			case 'html':
-				if (position) extractHtmlAnchorCandidates(node, add);
+			case 'html': {
+				if (position) {
+					if (hasWikiSyntax) {
+						htmlRanges.push({
+							start: position.start.offset,
+							end: position.end.offset
+						});
+					}
+					const value = node.value ?? '';
+					const trimmed = value.trimStart();
+					if (
+						!trimmed.startsWith('<!--') &&
+						!/^<\/(?:a|Card)\s*>/.test(trimmed)
+					) {
+						htmlAnchorParserStart = htmlAnchorParser.startIndex;
+						htmlAnchorNodeOffset = position.start.offset;
+						htmlAnchorValueLength = value.length;
+						htmlAnchorParser.write(value);
+					}
+				}
 				return false;
-			case 'text':
-				if (position) extractWikiCandidates(node, body, add);
-				return true;
+			}
 			default:
 				return true;
 		}
 	});
+
+	if (hasWikiSyntax) {
+		const exclusions = mergeExclusionRanges([...ranges, ...htmlRanges]);
+		const scanSegment = (start: number, end: number): void => {
+			if (start >= end) return;
+			scanWikiLinks(body, start, end, (match) => {
+				const rawTarget = match.rawTarget.trim();
+				if (!rawTarget) return;
+				if (/^(?:https?:|mailto:|tel:|#|data:|javascript:)/i.test(rawTarget)) return;
+				const withoutSuffix = rawTarget.split('#')[0]!.split('?')[0]!.trim();
+				if (!withoutSuffix || withoutSuffix.startsWith('/_')) return;
+				const normalized = normalizePagePath(withoutSuffix);
+				if (!normalized || isReservedPath(normalized)) return;
+				add(match.start, `/${normalized}`, lineNumberAtOffset(newlineOffsets, match.start));
+			});
+		};
+		let cursor = 0;
+		for (const range of exclusions) {
+			if (range.start > cursor) scanSegment(cursor, range.start);
+			cursor = Math.max(cursor, range.end);
+		}
+		if (cursor < body.length) scanSegment(cursor, body.length);
+	}
 
 	for (const queue of byKey.values()) {
 		queue.sort((left, right) => left.start - right.start);
@@ -510,14 +549,20 @@ function collectSourceLinkCandidates(
 function assignSourceLinkLines(
 	root: MarkdownAstNode,
 	body: string,
-	links: Array<{ raw: string }>
+	links: Array<{ raw: string }>,
+	protectedRanges?: readonly { start: number; end: number }[]
 ): DocLink[] {
 	if (links.length === 0) return [];
-	const index = collectSourceLinkCandidates(root, body);
+	const index = collectSourceLinkCandidates(root, body, protectedRanges);
 	const consumed = new Map<string, number>();
+	const canonicalCache = new Map<string, string>();
 	const mapped: DocLink[] = [];
 	for (const link of links) {
-		const key = canonicalizeHref(link.raw);
+		let key = canonicalCache.get(link.raw);
+		if (key === undefined) {
+			key = canonicalizeHref(link.raw);
+			canonicalCache.set(link.raw, key);
+		}
 		const queue = index.get(key);
 		const next = consumed.get(key) ?? 0;
 		if (queue && next < queue.length) {
@@ -575,11 +620,7 @@ function analyzeMarkdownBody(body: string): DocAnalysisResult {
 			error: markdownParseErrorMessage(parsedAst.error)
 		});
 	}
-	cacheProtectedAnalysis(
-		body,
-		collectProtectedRangesFromAst(parsedAst.root, body.length),
-		null
-	);
+	cacheProtectedAnalysis(body, parsedAst.protectedRanges, null);
 	const firstH1 = getFirstTopLevelH1(parsedAst.root);
 	let rendered: ReturnType<typeof renderMarkdownDocumentWithAudit>;
 	try {
@@ -598,7 +639,12 @@ function analyzeMarkdownBody(body: string): DocAnalysisResult {
 	}
 	try {
 		const parsed = parseRenderedHtml(rendered.html);
-		const links = assignSourceLinkLines(parsedAst.root, body, parsed.links);
+		const links = assignSourceLinkLines(
+			parsedAst.root,
+			body,
+			parsed.links,
+			parsedAst.protectedRanges
+		);
 		return rememberAnalysisResult(body, {
 			ok: true,
 			headings: parsed.headings,

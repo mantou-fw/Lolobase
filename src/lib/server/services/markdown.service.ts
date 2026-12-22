@@ -1,6 +1,8 @@
 import { parseDocument } from 'htmlparser2';
 import { Marked, Renderer } from 'marked';
-import { rewriteWikiLinksToMarkdown } from '../../domain/page/page-links.js';
+import {
+	rewriteWikiLinksToMarkdownWithRanges
+} from '../../domain/page/page-links.js';
 import { slugifyTitle } from '../../domain/page/page-path.js';
 import type { PageTocItem } from '../../domain/page/page.types.js';
 import { sanitizeRenderedHtml } from '../security/sanitizer.js';
@@ -74,9 +76,9 @@ interface SimpleHtmlNode {
 	children?: SimpleHtmlNode[];
 }
 
-function stripInlineTags(html: string): string {
+function stripInlineTags(html: string, options: { decodeEntities?: boolean; collapseWhitespace?: boolean } = {}): string {
 	const document = parseDocument(html, {
-		decodeEntities: false
+		decodeEntities: options.decodeEntities ?? false
 	}) as unknown as SimpleHtmlNode;
 	const parts: string[] = [];
 	const stack = [...(document.children ?? [])].reverse();
@@ -91,7 +93,8 @@ function stripInlineTags(html: string): string {
 			}
 		}
 	}
-	return parts.join('').trim();
+	const text = parts.join('');
+	return options.collapseWhitespace ? text.replace(/\s+/g, ' ').trim() : text.trim();
 }
 
 function escapeHtml(text: string): string {
@@ -254,17 +257,21 @@ function renderMarkdownHtml(
 			(state.renderNesting ?? 0) === 0 &&
 			rawWrapperTracker.depth() === 0;
 		const renderedInline = this.parser.parseInline(tokens);
-		const plainText = stripInlineTags(renderedInline);
-		const id = createUniqueSlug(plainText, slugCounts);
+		const slugText = stripInlineTags(renderedInline);
+		const auditText = stripInlineTags(renderedInline, {
+			decodeEntities: true,
+			collapseWhitespace: true
+		});
+		const id = createUniqueSlug(slugText, slugCounts);
 		state.headingAudit?.push({
 			depth,
 			id,
-			text: plainText,
+			text: auditText,
 			topLevel
 		});
 
 		if (depth >= 2 && depth <= 4) {
-			toc.push({ id, text: plainText, depth });
+			toc.push({ id, text: auditText, depth });
 		}
 
 		return `<h${depth} id="${id}">${renderedInline}</h${depth}>\n`;
@@ -287,14 +294,18 @@ function renderMarkdownHtml(
 		options.publicDocs && options.workspaceSlug
 			? `/w/${encodeURIComponent(options.workspaceSlug)}`
 			: '';
-	const withLinks = rewriteWikiLinksToMarkdown(rawMarkdown, workspacePrefix);
-	const protectedAnalysis = analyzeMarkdownProtected(withLinks);
+	const protectedAnalysis = analyzeMarkdownProtected(rawMarkdown);
 	if (protectedAnalysis.error) {
 		throw new Error(protectedAnalysis.error);
 	}
-	const withMath = preprocessInlineMathWithRanges(
-		withLinks,
+	const rewritten = rewriteWikiLinksToMarkdownWithRanges(
+		rawMarkdown,
+		workspacePrefix,
 		protectedAnalysis.ranges
+	);
+	const withMath = preprocessInlineMathWithRanges(
+		rewritten.markdown,
+		rewritten.protectedRanges
 	);
 	const processed = processMdxComponents(withMath.markdown, {
 		snippets: options.snippets ?? {},

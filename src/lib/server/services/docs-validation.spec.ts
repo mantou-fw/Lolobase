@@ -1124,7 +1124,7 @@ describe('docs validation service and CLI', () => {
 			repeatedListResult.issues.some(
 				(item) =>
 					item.code === 'invalid_markdown' &&
-					/list nesting exceeds 64/i.test(item.message)
+					/list nesting|marker count exceeds 512/i.test(item.message)
 			)
 		).toBe(true);
 		expect(repeatedListElapsed).toBeLessThan(1000);
@@ -1169,8 +1169,12 @@ describe('docs validation service and CLI', () => {
 			{ docsRoot: 'docs' }
 		);
 		const repeatedElapsed = performance.now() - repeatedStart;
-		expect(repeatedResult.ok).toBe(true);
-		expect(repeatedResult.issues).toEqual([]);
+		expect(repeatedResult.ok).toBe(false);
+		expect(
+			repeatedResult.issues.some(
+				(item) => item.code === 'invalid_markdown' && /raw "<" count exceeds 30000/i.test(item.message)
+			)
+		).toBe(true);
 		expect(repeatedElapsed).toBeLessThan(1000);
 
 		const renderStart = performance.now();
@@ -1720,6 +1724,12 @@ describe('docs validation service and CLI', () => {
 		);
 		expect(inlineAttribute.metadata?.title).toBe('A X B');
 
+		const auditEntityContent = '# Acme &mdash; Docs &copy; &nbsp; `code` ![alt](x.png) end\n';
+		const auditEntity = renderMarkdownDocumentWithAudit(auditEntityContent);
+		const auditEntityMetadata = parseDocFile('docs/audit-entity.md', auditEntityContent);
+		expect(auditEntity.headings[0]?.text).toBe(auditEntityMetadata.metadata?.title);
+		expect(auditEntity.headings[0]?.text).toBe('Acme \u2014 Docs \u00a9 code end');
+
 		const audit = renderMarkdownDocumentWithAudit(
 			'<section>\n\n# Hidden Section\n\n</section>\n\n# Real\n\n> # Quoted\n'
 		);
@@ -1769,18 +1779,37 @@ describe('docs validation service and CLI', () => {
 			expect(elapsed, `${scenario.name} took ${elapsed.toFixed(1)}ms`).toBeLessThan(1000);
 		}
 
-		const rawContextFree = [
-			'`'.repeat(10_001),
-			'<'.repeat(10_001),
-			'['.repeat(20_001)
+		const wrappedRawTokens: Array<{ name: string; content: string }> = [
+			{
+				name: '10,001 angle brackets in code',
+				content: `# T\n\n\`\`\`\n${'<'.repeat(10_001)}\n\`\`\`\n`
+			},
+			{
+				name: '10,001 backticks in code',
+				content: `# T\n\n\`\`\`\n${'`'.repeat(10_001)}\n\`\`\`\n`
+			},
+			{
+				name: '20,001 brackets in code',
+				content: `# T\n\n\`\`\`\n${'['.repeat(20_001)}\n\`\`\`\n`
+			},
+			{
+				name: '10,000 angle brackets in comment',
+				content: `# T\n\n<!-- ${'<'.repeat(10_000)} -->\n`
+			},
+			{
+				name: '20,000 brackets in comment',
+				content: `# T\n\n<!-- ${'['.repeat(20_000)} -->\n`
+			}
 		];
-		for (const raw of rawContextFree) {
-			expect(validate(`# T\n\n${raw}\n`).ok).toBe(true);
+		for (const scenario of wrappedRawTokens) {
+			const result = validate(scenario.content);
+			expect(result.ok, scenario.name).toBe(true);
+			expect(result.issues, scenario.name).toEqual([]);
 		}
 
-		const tooManyNodes = '`x` '.repeat(30_001);
+		const tooManyNodes = '- x\n'.repeat(17_001);
 		const nodeStarted = performance.now();
-		const nodeResult = validate(`# T\n\n${tooManyNodes}\n`);
+		const nodeResult = validate(`# T\n\n${tooManyNodes}`);
 		expect(nodeResult.ok).toBe(false);
 		expect(
 			nodeResult.issues.some(
@@ -1789,7 +1818,7 @@ describe('docs validation service and CLI', () => {
 					/node count exceeds 50000/i.test(item.message)
 			)
 		).toBe(true);
-		expect(performance.now() - nodeStarted).toBeLessThan(1000);
+		expect(performance.now() - nodeStarted).toBeLessThan(1500);
 
 		expect(
 			validate(`# T\n\n${'> '.repeat(65)}x`).issues.some(
@@ -1841,32 +1870,32 @@ describe('docs validation service and CLI', () => {
 			{
 				name: '800 repeated list markers',
 				content: `# T\n\n${'- '.repeat(800)}x`,
-				expected: /list nesting exceeds 64/i
+				expected: /list nesting|marker count exceeds 512/i
 			},
 			{
 				name: '3000 repeated list markers',
 				content: `# T\n\n${'- '.repeat(3000)}x`,
-				expected: /list nesting exceeds 64/i
+				expected: /list nesting|marker count exceeds 512/i
 			},
 			{
 				name: '100000 repeated list markers',
 				content: `# T\n\n${'- '.repeat(100_000)}x`,
-				expected: /list nesting exceeds 64/i
+				expected: /list nesting|marker count exceeds 512/i
 			},
 			{
 				name: '4000 repeated ordered markers',
 				content: `# T\n\n${'1. '.repeat(4000)}x`,
-				expected: /list nesting exceeds 64/i
+				expected: /list nesting|marker count exceeds 512/i
 			},
 			{
 				name: '5000 repeated ordered markers',
 				content: `# T\n\n${'1. '.repeat(5000)}x`,
-				expected: /list nesting exceeds 64/i
+				expected: /list nesting|marker count exceeds 512/i
 			},
 			{
 				name: '4000 repeated blockquote markers',
 				content: `# T\n\n${'> '.repeat(4000)}x`,
-				expected: /blockquote nesting exceeds 64/i
+				expected: /blockquote nesting|marker count exceeds 512/i
 			},
 			{
 				name: '70 nested list lines',
@@ -1911,19 +1940,19 @@ describe('docs validation service and CLI', () => {
 				rendered = renderMarkdownDocument(content);
 			}).not.toThrow();
 			const elapsed = performance.now() - started;
-			expect(rendered?.complexityError).toMatch(/nesting exceeds 64/i);
+			expect(rendered?.complexityError).toMatch(/nesting.*exceeds|marker count exceeds 512/i);
 			expect(rendered?.html).toContain('markdown-error');
 			expect(rendered?.html).not.toContain('Maximum call stack');
 			expect(elapsed).toBeLessThan(1000);
 		}
 
 		const audit = renderMarkdownDocumentWithAudit('- '.repeat(4000));
-		expect(audit.complexityError).toMatch(/list nesting exceeds 64/i);
+		expect(audit.complexityError).toMatch(/nesting|marker count exceeds 512/i);
 		expect(audit.toc).toEqual([]);
 		expect(audit.headings).toEqual([]);
 		expect(audit.html).toContain('markdown-error');
 		const publicRender = renderPublicMarkdownDocument('> '.repeat(4000), 'default');
-		expect(publicRender.complexityError).toMatch(/blockquote nesting exceeds 64/i);
+		expect(publicRender.complexityError).toMatch(/nesting|marker count exceeds 512/i);
 		expect(publicRender.html).toContain('markdown-error');
 	});
 
@@ -2289,6 +2318,364 @@ describe('docs validation service and CLI', () => {
 		expect(tagResult.ok).toBe(true);
 		expect(tagResult.issues).toEqual([]);
 		expect(renderMarkdownDocument(tags).complexityError).toBeUndefined();
+	});
+
+	it('maps 8k source links linearly and handles source-line edge cases', () => {
+		const wikiLinks = Array.from(
+			{ length: 8_000 },
+			(_, index) => `[[missing-wiki-${index}|Label]]`
+		).join('\n');
+		const wikiStarted = performance.now();
+		const wikiResult = validateDocsSet(
+			[{ path: 'docs/wiki-lines.md', content: `# W\n\n${wikiLinks}\n` }],
+			{ docsRoot: 'docs' }
+		);
+		const wikiElapsed = performance.now() - wikiStarted;
+		expect(wikiResult.ok).toBe(false);
+		expect(wikiResult.issues).toHaveLength(8_000);
+		expect(wikiResult.issues[0]?.line).toBe(3);
+		expect(wikiResult.issues[7_999]?.line).toBe(8_002);
+		expect(wikiElapsed).toBeLessThan(1500);
+
+		const htmlAnchors = Array.from(
+			{ length: 8_000 },
+			(_, index) => `<a href="missing-anchor-${index}.md">x</a>`
+		).join('\n');
+		const anchorStarted = performance.now();
+		const anchorResult = validateDocsSet(
+			[{ path: 'docs/anchor-lines.md', content: `# A\n\n${htmlAnchors}\n` }],
+			{ docsRoot: 'docs' }
+		);
+		const anchorElapsed = performance.now() - anchorStarted;
+		expect(anchorResult.ok).toBe(false);
+		expect(anchorResult.issues).toHaveLength(8_000);
+		expect(anchorResult.issues[0]?.line).toBe(3);
+		expect(anchorResult.issues[7_999]?.line).toBe(8_002);
+		expect(anchorElapsed).toBeLessThan(1500);
+
+		const duplicateDefinitions = validateDocsSet(
+			[
+				{
+					path: 'docs/first-def.md',
+					content: [
+						'# First Def',
+						'',
+						'[used][dup]',
+						'',
+						'[dup]: missing-first.md',
+						'[dup]: missing-second.md'
+					].join('\n')
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(
+			duplicateDefinitions.issues.some(
+				(item) =>
+					item.code === 'dead_link' &&
+					item.line === 5 &&
+					item.message.includes('missing-first.md')
+			)
+		).toBe(true);
+		expect(
+			duplicateDefinitions.issues.some((item) => item.message.includes('missing-second.md'))
+		).toBe(false);
+
+		const formattedWiki = validateDocsSet(
+			[{ path: 'docs/formatted-wiki.md', content: '# W\n\n[[missing-formatted|**Bold**]]\n' }],
+			{ docsRoot: 'docs' }
+		);
+		expect(
+			formattedWiki.issues.find((item) => item.message.includes('/missing-formatted'))?.line
+		).toBe(3);
+
+		const entityNewline = validateDocsSet(
+			[
+				{
+					path: 'docs/entity-newline.md',
+					content: '# W\n\nintro&#10;[[missing-entity-newline|Label]]\n'
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		expect(
+			entityNewline.issues.find((item) => item.message.includes('missing-entity-newline'))
+				?.line
+		).toBe(3);
+
+		const cardCase = validateDocsSet(
+			[
+				{
+					path: 'docs/card-case.md',
+					content: [
+						'# Card Case',
+						'',
+						'<card href="missing-card-case.md">x</card>',
+						'',
+						'[real](missing-card-case.md)'
+					].join('\n')
+				}
+			],
+			{ docsRoot: 'docs' }
+		);
+		const cardIssues = cardCase.issues.filter((item) =>
+			item.message.includes('missing-card-case.md')
+		);
+		expect(cardIssues).toHaveLength(1);
+		expect(cardIssues[0]?.line).toBe(5);
+	});
+
+	it('maps 16k wiki and HTML anchor source lines linearly', () => {
+		const wiki16kContent =
+			'# W16\n\n' +
+			Array.from({ length: 16_000 }, (_, index) => `[[missing-wide-${index}]]`).join(' ') +
+			'\n';
+		const wiki16kStarted = performance.now();
+		const wiki16kResult = validateDocsSet(
+			[{ path: 'docs/wiki-wide.md', content: wiki16kContent }],
+			{ docsRoot: 'docs' }
+		);
+		const wiki16kElapsed = performance.now() - wiki16kStarted;
+		expect(wiki16kResult.ok).toBe(false);
+		expect(wiki16kResult.issues).toHaveLength(16_000);
+		expect(wiki16kResult.issues[0]?.line).toBe(3);
+		expect(wiki16kElapsed).toBeLessThan(3000);
+
+		const anchors16kContent =
+			'# A16\n\n' +
+			Array.from(
+				{ length: 16_000 },
+				(_, index) => `<a href="missing-wide-${index}.md">x`
+			).join('\n') +
+			'\n';
+		const anchors16kStarted = performance.now();
+		const anchors16kResult = validateDocsSet(
+			[{ path: 'docs/anchors-wide.md', content: anchors16kContent }],
+			{ docsRoot: 'docs' }
+		);
+		const anchors16kElapsed = performance.now() - anchors16kStarted;
+		expect(anchors16kResult.ok).toBe(false);
+		expect(anchors16kResult.issues.length).toBeGreaterThan(0);
+		expect(anchors16kResult.issues[0]?.line).toBe(3);
+		expect(anchors16kElapsed).toBeLessThan(3000);
+	});
+
+	it('rejects H2-H4 stateless DoS patterns quickly while preserving code/comment exemptions', () => {
+		const validate = (content: string) =>
+			validateDocsSet([{ path: 'docs/dos.md', content }], { docsRoot: 'docs' });
+		const rejecting: Array<{ name: string; content: string; expected: RegExp; maxMs: number }> = [
+			{
+				name: '4-space continuation list bypass',
+				content: `# T\n\n- outer\n    ${'- '.repeat(4000)}x`,
+				expected: /marker count exceeds 512/i,
+				maxMs: 500
+			},
+			{
+				name: 'interleaved blockquote list bypass',
+				content: `# T\n\n${'> - '.repeat(4000)}x`,
+				expected: /marker count exceeds 512/i,
+				maxMs: 500
+			},
+			{
+				name: 'interleaved list blockquote bypass',
+				content: `# T\n\n${'- > '.repeat(4000)}x`,
+				expected: /marker count exceeds 512/i,
+				maxMs: 500
+			},
+			{
+				name: '100k list markers',
+				content: `# T\n\n${'- '.repeat(100_000)}x`,
+				expected: /marker count exceeds 512/i,
+				maxMs: 500
+			},
+			{
+				name: '100k blockquote markers',
+				content: `# T\n\n${'> '.repeat(100_000)}x`,
+				expected: /marker count exceeds 512/i,
+				maxMs: 500
+			},
+			{
+				name: '100k star run',
+				content: `# T\n\n${'*'.repeat(100_000)}x`,
+				expected: /repeated delimiter run exceeds 512/i,
+				maxMs: 500
+			},
+			{
+				name: '8k star run',
+				content: `# T\n\n${'*'.repeat(8192)}x`,
+				expected: /repeated delimiter run exceeds 512/i,
+				maxMs: 100
+			},
+			{
+				name: '8k split star run',
+				content: `# T\n\n${'*'.repeat(4096)}x${'*'.repeat(4096)}`,
+				expected: /repeated delimiter run exceeds 512/i,
+				maxMs: 100
+			},
+			{
+				name: '10k underscore run',
+				content: `# T\n\n${'_'.repeat(10_000)}x`,
+				expected: /repeated delimiter run exceeds 512/i,
+				maxMs: 100
+			},
+			{
+				name: '8k bracket run outside code',
+				content: `# T\n\n${'['.repeat(8192)}x`,
+				expected: /repeated delimiter run exceeds 512/i,
+				maxMs: 200
+			},
+			{
+				name: '50k brackets',
+				content: `# T\n\n${'['.repeat(50_000)}x`,
+				expected: /raw "\[" count exceeds 30000/i,
+				maxMs: 500
+			},
+			{
+				name: '100k brackets',
+				content: `# T\n\n${'['.repeat(100_000)}x`,
+				expected: /raw "\[" count exceeds 30000/i,
+				maxMs: 500
+			},
+			{
+				name: '30,001 raw angle brackets',
+				content: `# T\n\n${'<A'.repeat(30_001)}x`,
+				expected: /raw "<" count exceeds 30000/i,
+				maxMs: 500
+			},
+			{
+				name: '30,001 raw backticks',
+				content: `# T\n\n${'`'.repeat(30_001)}x`,
+				expected: /raw backtick count exceeds 30000/i,
+				maxMs: 500
+			},
+			{
+				name: 'emphasis marker total',
+				content: `# T\n\n${'*a'.repeat(5001)}`,
+				expected: /emphasis marker count exceeds 5000/i,
+				maxMs: 500
+			},
+			{
+				name: '50,001 lines',
+				content: '\n'.repeat(50_001),
+				expected: /too many lines/i,
+				maxMs: 500
+			},
+			{
+				name: '513 leading columns',
+				content: `# T\n\n${' '.repeat(513)}x`,
+				expected: /leading indentation exceeds 512/i,
+				maxMs: 500
+			},
+			{
+				name:
+					'40k nested raw div opens',
+				content: `${'<div>'.repeat(40_000)}`,
+				expected: /raw "<" count exceeds 30000/i,
+				maxMs: 100
+			},
+			{
+				name: '50k nested raw div opens',
+				content: `${'<div>'.repeat(50_000)}`,
+				expected: /raw "<" count exceeds 30000/i,
+				maxMs: 100
+			}
+		];
+		for (const scenario of rejecting) {
+			const started = performance.now();
+			const result = validate(scenario.content);
+			const elapsed = performance.now() - started;
+			expect(result.ok, scenario.name).toBe(false);
+			expect(
+				result.issues.some(
+					(item) =>
+						item.code === 'invalid_markdown' &&
+						scenario.expected.test(item.message)
+				),
+				scenario.name
+			).toBe(true);
+			expect(elapsed, `${scenario.name} took ${elapsed.toFixed(1)}ms`).toBeLessThan(
+				scenario.maxMs
+			);
+		}
+
+		const valid: Array<{ name: string; content: string }> = [
+			{
+				name: 'fenced 100 blockquote markers',
+				content: `# T\n\n\`\`\`\n${'> '.repeat(100)}x\n\`\`\`\n`
+			},
+			{
+				name: 'fenced 100 list markers',
+				content: `# T\n\n\`\`\`\n${'- '.repeat(100)}x\n\`\`\`\n`
+			},
+			{
+				name: 'comment 100 blockquote markers',
+				content: `# T\n\n<!--\n${'> '.repeat(100)}x\n-->\n`
+			},
+			{
+				name: '65 indented code markers',
+				content: `# T\n\n    ${'> '.repeat(65)}x\n`
+			},
+			{
+				name: '129-space code line',
+				content: `# T\n\n${' '.repeat(129)}code\n`
+			}
+		];
+		for (const scenario of valid) {
+			const started = performance.now();
+			const result = validate(scenario.content);
+			const elapsed = performance.now() - started;
+			expect(result.ok, scenario.name).toBe(true);
+			expect(result.issues, scenario.name).toEqual([]);
+			expect(elapsed, scenario.name).toBeLessThan(500);
+		}
+
+		const bracketRenderStart = performance.now();
+		const bracketRender = renderMarkdownDocument('['.repeat(50_000));
+		expect(bracketRender.complexityError).toMatch(/raw "\[" count exceeds 30000/i);
+		expect(bracketRender.html).toContain('markdown-error');
+		expect(performance.now() - bracketRenderStart).toBeLessThan(500);
+
+		const starRenderStart = performance.now();
+		const starRender = renderMarkdownDocument('*'.repeat(8192));
+		expect(starRender.complexityError).toMatch(/repeated delimiter run exceeds 512/i);
+		expect(performance.now() - starRenderStart).toBeLessThan(100);
+
+		const codeBracketsStarted = performance.now();
+		const codeBrackets = renderMarkdownDocument(
+			`# T\n\n\`\`\`\n${'['.repeat(20_001)}\n\`\`\`\n`
+		);
+		expect(codeBrackets.complexityError).toBeUndefined();
+		expect(performance.now() - codeBracketsStarted).toBeLessThan(200);
+	});
+
+	it('does not render MDX inside inline pre/script/style/textarea and caps HTML wrapper depth', () => {
+		for (const [tag, content] of [
+			['pre', 'Text <pre><Callout>inline-pre</Callout></pre> after'],
+			['script', 'Text <script><Callout>inline-script</Callout></script> after'],
+			['style', 'Text <style><Callout>inline-style</Callout></style> after'],
+			['textarea', 'Text <textarea><Callout>inline-textarea</Callout></textarea> after']
+		] as const) {
+			const rendered = renderMarkdownDocument(content);
+			expect(rendered.complexityError, tag).toBeUndefined();
+			expect(rendered.html, tag).not.toContain('mdx-callout');
+			expect(rendered.html, tag).not.toContain('data-mdx-placeholder');
+		}
+		const cardInPre = renderMarkdownDocument(
+			'Text <pre><Card href="/inside">inside</Card></pre> after'
+		);
+		expect(cardInPre.html).not.toContain('mdx-card');
+
+		const deepWrappers = validateDocsSet(
+			[{ path: 'docs/deep-html.md', content: `${'<div>'.repeat(65)}# Title` }],
+			{ docsRoot: 'docs' }
+		);
+		expect(
+			deepWrappers.issues.some(
+				(item) =>
+					item.code === 'invalid_markdown' &&
+					/html wrapper nesting exceeds 64/i.test(item.message)
+			)
+		).toBe(true);
 	});
 
 	it('runs as a standalone CLI with zero/non-zero exit codes and JSON output', async () => {
