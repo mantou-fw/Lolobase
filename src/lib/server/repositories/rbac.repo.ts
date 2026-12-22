@@ -5,9 +5,9 @@ import {
 	type Permission,
 	type RbacRole
 } from '../../domain/rbac/rbac.types.js';
-import { getDb } from '../db/bootstrap.js';
-import { runQuery } from '../db/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/record-id.js';
+import { getDb } from '../db/surreal/bootstrap.js';
+import { runQuery } from '../db/surreal/client.js';
+import { toIdString, toIsoString, toRecordId } from '../db/surreal/record-id.js';
 
 interface RawRoleRecord {
 	id: unknown;

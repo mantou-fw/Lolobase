@@ -1,9 +1,9 @@
 import { buildNoteExcerpt, parseMarkdownChecklists } from '../../domain/note/note-checklist.js';
 import { NOTE_COLORS, type NoteColor, type NoteSummary } from '../../domain/note/note.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
-import { getDb } from '../db/bootstrap.js';
-import { runQuery } from '../db/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/record-id.js';
+import { getDb } from '../db/surreal/bootstrap.js';
+import { runQuery } from '../db/surreal/client.js';
+import { toIdString, toIsoString, toRecordId } from '../db/surreal/record-id.js';
 
 export interface NoteRow {
 	id: string;

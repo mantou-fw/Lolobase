@@ -1,4 +1,8 @@
 import {
+	DATABASE_URL,
+	PG_POOL_MAX,
+	PG_SSL_MODE,
+	PGVECTOR_ENABLED,
 	WIKI_ADMIN_PASSPHRASE,
 	WIKI_ASSETS_DIR,
 	WIKI_DB_DATABASE,
@@ -10,6 +14,12 @@ import {
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 
+export type PgSslMode = 'disable' | 'prefer' | 'require' | 'verify-full';
+
+const DEFAULT_DATABASE_URL = 'postgres://lolobase:lolobase@localhost:5432/lolobase';
+const DEFAULT_PG_POOL_MAX = 10;
+const PG_SSL_MODES: readonly PgSslMode[] = ['disable', 'prefer', 'require', 'verify-full'];
+
 export interface ServerConfig {
 	dbUrl: string;
 	dbNamespace: string;
@@ -18,6 +28,10 @@ export interface ServerConfig {
 	sessionSecret: string;
 	adminPassphrase: string;
 	krokiUrl: string;
+	databaseUrl: string;
+	pgPoolMax: number;
+	pgSslMode: PgSslMode;
+	pgvectorEnabled: boolean;
 }
 
 const FALLBACK_SESSION_SECRET_KEY = '__wikiFallbackSessionSecret' as const;
@@ -47,6 +61,31 @@ function resolveDbUrl(rawUrl: string): string {
 	return trimmed;
 }
 
+function resolveDatabaseUrl(rawUrl: string | undefined): string {
+	const trimmed = rawUrl?.trim();
+	return trimmed && trimmed.length > 0 ? trimmed : DEFAULT_DATABASE_URL;
+}
+
+function resolvePositiveInt(rawValue: string | undefined, fallback: number): number {
+	const trimmed = rawValue?.trim();
+	if (!trimmed) return fallback;
+	const parsed = Number.parseInt(trimmed, 10);
+	return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function resolveBoolean(rawValue: string | undefined, fallback: boolean): boolean {
+	const normalized = rawValue?.trim().toLowerCase();
+	if (!normalized) return fallback;
+	if (['1', 'true', 'yes', 'on'].includes(normalized)) return true;
+	if (['0', 'false', 'no', 'off'].includes(normalized)) return false;
+	return fallback;
+}
+
+function resolvePgSslMode(rawValue: string | undefined, fallback: PgSslMode): PgSslMode {
+	const normalized = rawValue?.trim().toLowerCase() as PgSslMode | undefined;
+	return normalized && PG_SSL_MODES.includes(normalized) ? normalized : fallback;
+}
+
 export function getServerConfig(): ServerConfig {
 	const rawDbUrl = process.env.WIKI_DB_URL?.trim() || WIKI_DB_URL;
 	const rawAssetsDir = process.env.WIKI_ASSETS_DIR?.trim() || WIKI_ASSETS_DIR;
@@ -61,6 +100,13 @@ export function getServerConfig(): ServerConfig {
 		assetsDir: path.resolve(process.cwd(), rawAssetsDir),
 		sessionSecret: rawSessionSecret || getOrCreateFallbackSecret(),
 		adminPassphrase: rawPassphrase,
-		krokiUrl: rawKrokiUrl.replace(/\/+$/, '')
+		krokiUrl: rawKrokiUrl.replace(/\/+$/, ''),
+		databaseUrl: resolveDatabaseUrl(process.env.DATABASE_URL?.trim() || DATABASE_URL),
+		pgPoolMax: resolvePositiveInt(process.env.PG_POOL_MAX, PG_POOL_MAX ?? DEFAULT_PG_POOL_MAX),
+		pgSslMode: resolvePgSslMode(process.env.PG_SSL_MODE, PG_SSL_MODE ?? 'disable'),
+		pgvectorEnabled: resolveBoolean(
+			process.env.PGVECTOR_ENABLED,
+			typeof PGVECTOR_ENABLED === 'boolean' ? PGVECTOR_ENABLED : true
+		)
 	};
 }

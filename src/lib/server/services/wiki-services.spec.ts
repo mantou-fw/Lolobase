@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { renderExcalidrawSceneToSvg } from '../../domain/drawing/excalidraw-svg.js';
-import { closeDb } from '../db/client.js';
+import { closeDb } from '../db/surreal/client.js';
 import {
 	getPendingProposalCount,
 	listWorkspaceProposals,

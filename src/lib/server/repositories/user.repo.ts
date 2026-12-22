@@ -1,8 +1,8 @@
 import type { PublicUser, UserRole } from '../../domain/auth/auth.types.js';
 import { getServerConfig } from '../config/env.js';
-import { getDb } from '../db/bootstrap.js';
-import { runQuery } from '../db/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/record-id.js';
+import { getDb } from '../db/surreal/bootstrap.js';
+import { runQuery } from '../db/surreal/client.js';
+import { toIdString, toIsoString, toRecordId } from '../db/surreal/record-id.js';
 
 interface RawUserRecord {
 	id: unknown;

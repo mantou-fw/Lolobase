@@ -1,9 +1,9 @@
 import { parseExcalidrawScene } from '../../domain/drawing/drawing.schema.js';
 import type { DrawingDetail, DrawingSummary } from '../../domain/drawing/drawing.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
-import { getDb } from '../db/bootstrap.js';
-import { runQuery } from '../db/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/record-id.js';
+import { getDb } from '../db/surreal/bootstrap.js';
+import { runQuery } from '../db/surreal/client.js';
+import { toIdString, toIsoString, toRecordId } from '../db/surreal/record-id.js';
 
 interface RawDrawingRecord {
 	id: unknown;

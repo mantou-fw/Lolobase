@@ -1,9 +1,9 @@
 import { resolveMcpTokenStatus } from '../../domain/mcp/mcp.schema.js';
 import { MCP_SCOPES, type McpScope, type McpTokenSummary } from '../../domain/mcp/mcp.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
-import { getDb } from '../db/bootstrap.js';
-import { runQuery } from '../db/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/record-id.js';
+import { getDb } from '../db/surreal/bootstrap.js';
+import { runQuery } from '../db/surreal/client.js';
+import { toIdString, toIsoString, toRecordId } from '../db/surreal/record-id.js';
 
 export interface McpTokenRow extends McpTokenSummary {
 	tokenHash: string;

@@ -1,92 +1,161 @@
-import { createNodeEngines } from '@surrealdb/node';
-import fs from 'node:fs';
-import path from 'node:path';
-import { Surreal } from 'surrealdb';
-import { getServerConfig } from '../config/env.js';
+import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
+import type { ExtractTablesWithRelations } from 'drizzle-orm';
+import type { PgTransaction } from 'drizzle-orm/pg-core';
+import type { NodePgQueryResultHKT } from 'drizzle-orm/node-postgres';
+import { Pool, type PoolConfig } from 'pg';
+import { getServerConfig, type PgSslMode } from '../config/env.js';
+import * as schema from './schema.js';
 
-interface DbSingletonState {
-	client: Surreal | null;
-	connectPromise: Promise<Surreal> | null;
-	url: string | null;
-	bootstrapped: boolean;
+export type Database = NodePgDatabase<typeof schema>;
+export type DbTransaction = PgTransaction<
+	NodePgQueryResultHKT,
+	typeof schema,
+	ExtractTablesWithRelations<typeof schema>
+>;
+
+interface PgSingletonState {
+	pool: Pool | null;
+	db: Database | null;
+	shutdownInstalled: boolean;
 }
 
-const GLOBAL_DB_KEY = '__wikiSurrealSingleton' as const;
+const GLOBAL_PG_KEY = '__lolobasePgSingleton' as const;
 
-function getSingletonState(): DbSingletonState {
+function getSingletonState(): PgSingletonState {
 	const store = globalThis as Record<string, unknown>;
-	if (!store[GLOBAL_DB_KEY]) {
-		store[GLOBAL_DB_KEY] = {
-			client: null,
-			connectPromise: null,
-			url: null,
-			bootstrapped: false
-		} satisfies DbSingletonState;
+	if (!store[GLOBAL_PG_KEY]) {
+		store[GLOBAL_PG_KEY] = {
+			pool: null,
+			db: null,
+			shutdownInstalled: false
+		} satisfies PgSingletonState;
 	}
-	return store[GLOBAL_DB_KEY] as DbSingletonState;
+	return store[GLOBAL_PG_KEY] as PgSingletonState;
 }
 
-function ensureStorageParentDir(dbUrl: string): void {
-	if (!dbUrl.startsWith('surrealkv://')) return;
-	const targetDir = dbUrl.slice('surrealkv://'.length);
-	const parentDir = path.dirname(targetDir);
-	fs.mkdirSync(parentDir, { recursive: true });
+function resolveSslSettings(
+	mode: PgSslMode,
+	databaseUrl: string
+): Pick<PoolConfig, 'connectionString' | 'ssl'> {
+	switch (mode) {
+		case 'disable':
+			return { connectionString: databaseUrl, ssl: false };
+		case 'require':
+			// Encrypt the connection but do not verify the server certificate (libpq sslmode=require).
+			return { connectionString: databaseUrl, ssl: { rejectUnauthorized: false } };
+		case 'verify-full':
+			// Verify both certificate chain and hostname (Node TLS checks servername by default).
+			return { connectionString: databaseUrl, ssl: { rejectUnauthorized: true } };
+		case 'prefer':
+			// Let pg/libpq-style connection string handling try TLS first, then fall back.
+			try {
+				const url = new URL(databaseUrl);
+				url.searchParams.set('sslmode', 'prefer');
+				return { connectionString: url.toString(), ssl: undefined };
+			} catch {
+				return { connectionString: databaseUrl, ssl: undefined };
+			}
+	}
 }
 
-async function openConnection(url: string, namespace: string, database: string): Promise<Surreal> {
-	ensureStorageParentDir(url);
-	const client = new Surreal({ engines: createNodeEngines() });
-	await client.connect(url);
-	await client.use({ namespace, database });
-	return client;
+function buildPoolConfig(): PoolConfig {
+	const config = getServerConfig();
+	const sslSettings = resolveSslSettings(config.pgSslMode, config.databaseUrl);
+
+	return {
+		...sslSettings,
+		max: config.pgPoolMax,
+		idleTimeoutMillis: 30_000,
+		connectionTimeoutMillis: 10_000,
+		allowExitOnIdle: true,
+		application_name: 'lolobase'
+	};
 }
 
-export async function getRawDb(): Promise<Surreal> {
-	const state = getSingletonState();
-	if (state.client) return state.client;
+function installShutdownHandlers(state: PgSingletonState): void {
+	if (state.shutdownInstalled) return;
+	state.shutdownInstalled = true;
 
-	if (!state.connectPromise) {
-		const config = getServerConfig();
-		state.url = config.dbUrl;
-		state.connectPromise = openConnection(config.dbUrl, config.dbNamespace, config.dbDatabase)
-			.then((client) => {
-				state.client = client;
-				return client;
-			})
-			.catch((error) => {
-				state.connectPromise = null;
-				throw error;
+	// Never register process signal handlers during unit tests (Vitest sets VITEST).
+	if (process.env.VITEST || process.env.NODE_ENV === 'test') return;
+
+	for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+		const handler = () => {
+			void closePool().finally(() => {
+				process.removeListener(signal, handler);
+				try {
+					// Re-emit the signal now that our listener is gone so Node's default
+					// termination behavior runs after the pool has drained.
+					process.kill(process.pid, signal);
+				} catch {
+					process.exit(1);
+				}
 			});
+		};
+		process.once(signal, handler);
 	}
-
-	return state.connectPromise;
 }
 
-export function isDbBootstrapped(): boolean {
-	return getSingletonState().bootstrapped;
-}
-
-export function markDbBootstrapped(value: boolean): void {
-	getSingletonState().bootstrapped = value;
-}
-
-export async function runQuery<T extends unknown[] = unknown[]>(
-	db: Surreal,
-	surql: string,
-	vars?: Record<string, unknown>
-): Promise<T> {
-	const result = await db.query(surql, vars).collect();
-	return result as T;
-}
-
-export async function closeDb(): Promise<void> {
+export function getPool(): Pool {
 	const state = getSingletonState();
-	const client = state.client;
-	state.client = null;
-	state.connectPromise = null;
-	state.url = null;
-	state.bootstrapped = false;
-	if (client) {
-		await client.close();
+	if (state.pool) return state.pool;
+
+	const pool = new Pool(buildPoolConfig());
+	// Idle-client errors are emitted on the pool; log instead of crashing the process.
+	pool.on('error', (error) => {
+		console.error('[db] Unexpected idle PostgreSQL client error:', error);
+	});
+	state.pool = pool;
+	installShutdownHandlers(state);
+	return pool;
+}
+
+export function getDb(): Database {
+	const state = getSingletonState();
+	if (state.db) return state.db;
+	const dbInstance = drizzle(getPool(), { schema });
+	state.db = dbInstance;
+	return dbInstance;
+}
+
+/**
+ * Lazy Drizzle database handle for repositories:
+ *   import { db } from '../db/client.js';
+ *   await db.select().from(pages)...
+ * The underlying pool is only constructed on first property access.
+ */
+export const db: Database = new Proxy({} as Database, {
+	get(_target, property, receiver) {
+		const realDb = getDb();
+		const value = Reflect.get(realDb, property, realDb);
+		if (typeof value === 'function') {
+			return value.bind(realDb);
+		}
+		return value;
+	}
+});
+
+/**
+ * Runs `fn` inside a PostgreSQL transaction. Drizzle issues BEGIN on entry,
+ * COMMIT when the callback resolves, and ROLLBACK if it throws or rejects.
+ */
+export async function withTx<T>(fn: (tx: DbTransaction) => Promise<T>): Promise<T> {
+	return getDb().transaction(async (tx) => fn(tx as DbTransaction));
+}
+
+/** Opens a trivial query and returns the PostgreSQL server version string. */
+export async function checkConnection(): Promise<string> {
+	const result = await getPool().query<{ version: string }>('SELECT version() AS version');
+	return result.rows[0]?.version ?? '';
+}
+
+/** Drains and closes the singleton pool. Safe to call multiple times. */
+export async function closePool(): Promise<void> {
+	const state = getSingletonState();
+	const pool = state.pool;
+	state.pool = null;
+	state.db = null;
+	if (pool) {
+		await pool.end();
 	}
 }
