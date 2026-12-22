@@ -20,10 +20,13 @@ export interface RenderMarkdownAuditHeading {
 	depth: number;
 	id: string;
 	text: string;
+	/** True only when the heading was rendered at the document's top level. */
+	topLevel?: boolean;
 }
 
 export interface RenderedMarkdownWithAudit extends RenderedMarkdown {
 	headings: RenderMarkdownAuditHeading[];
+	complexityError?: string;
 }
 
 export interface RenderMarkdownOptions {
@@ -43,6 +46,8 @@ interface RenderState {
 	stack: string[];
 	budget: MdxBudget;
 	headingAudit?: RenderMarkdownAuditHeading[];
+	complexityState?: { error: string | null };
+	renderNesting?: number;
 }
 
 const CODE_FENCE_OR_INLINE_RE = /(```[\s\S]*?```|`[^`\n]+`)/g;
@@ -163,12 +168,36 @@ function renderMarkdownHtml(
 	const toc = state.toc;
 	const slugCounts = state.slugCounts;
 	const renderer = new Renderer();
+	let blockNesting = 0;
+	const baseBlockquote = renderer.blockquote;
+	renderer.blockquote = function (token) {
+		blockNesting += 1;
+		try {
+			return baseBlockquote.call(this, token);
+		} finally {
+			blockNesting -= 1;
+		}
+	};
+	const baseList = renderer.list;
+	renderer.list = function (token) {
+		blockNesting += 1;
+		try {
+			return baseList.call(this, token);
+		} finally {
+			blockNesting -= 1;
+		}
+	};
 
 	renderer.heading = function ({ tokens, depth }) {
 		const renderedInline = this.parser.parseInline(tokens);
 		const plainText = stripInlineTags(renderedInline);
 		const id = createUniqueSlug(plainText, slugCounts);
-		state.headingAudit?.push({ depth, id, text: plainText });
+		state.headingAudit?.push({
+			depth,
+			id,
+			text: plainText,
+			topLevel: blockNesting === 0 && (state.renderNesting ?? 0) === 0
+		});
 
 		if (depth >= 2 && depth <= 4) {
 			toc.push({ id, text: plainText, depth });
@@ -201,11 +230,18 @@ function renderMarkdownHtml(
 		depth: state.depth,
 		stack: state.stack,
 		budget: state.budget,
+		complexityState: state.complexityState,
 		renderInner: (innerMarkdown, snippets, stack, depth, budget) =>
 			renderMarkdownHtml(
 				innerMarkdown,
 				{ ...options, snippets },
-				{ ...state, depth, stack, budget }
+				{
+					...state,
+					depth,
+					stack,
+					budget,
+					renderNesting: (state.renderNesting ?? 0) + 1
+				}
 			)
 	});
 	const rawHtml = marked.parse(processed.markdown) as string;
@@ -230,7 +266,8 @@ export function renderMarkdownDocument(
 		slugCounts: new Map<string, number>(),
 		depth: 0,
 		stack: [],
-		budget: createMdxBudget()
+		budget: createMdxBudget(),
+		renderNesting: 0
 	});
 	return { html, toc };
 }
@@ -242,15 +279,23 @@ export function renderMarkdownDocumentWithAudit(
 ): RenderedMarkdownWithAudit {
 	const toc: PageTocItem[] = [];
 	const headings: RenderMarkdownAuditHeading[] = [];
+	const complexityState = { error: null as string | null };
 	const html = renderMarkdownHtml(rawMarkdown, options, {
 		toc,
 		slugCounts: new Map<string, number>(),
 		depth: 0,
 		stack: [],
 		budget: createMdxBudget(),
-		headingAudit: headings
+		headingAudit: headings,
+		complexityState,
+		renderNesting: 0
 	});
-	return { html, toc, headings };
+	return {
+		html,
+		toc,
+		headings,
+		...(complexityState.error ? { complexityError: complexityState.error } : {})
+	};
 }
 
 export function renderPublicMarkdownDocument(

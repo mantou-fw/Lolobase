@@ -2194,6 +2194,159 @@ FRESH_RETRY_BODY
 		).toBe(true);
 	});
 
+	it('fails closed on ambiguous manifests before pending page add/modify/remove and retries the same delivery', async () => {
+		await primeFreshnessBase();
+		const storedManifestBefore = (await findWorkspaceDocsManifestBySlug('default'))?.docsManifest ?? null;
+		const stateBefore = await getGitHubSyncState(REPO, 'main');
+		const guideBefore = await findPageByPath('guide', 'default');
+		const startBefore = await findPageByPath('guides/start', 'default');
+		expect(guideBefore).not.toBeNull();
+		expect(startBefore).not.toBeNull();
+		const guideVersionBefore = await pageVersionCount(guideBefore!.id);
+		const startVersionBefore = await pageVersionCount(startBefore!.id);
+
+		const retryManifest = JSON.stringify({
+			name: 'Retry Manifest Fixed',
+			navigation: {
+				groups: [
+					{ group: 'Guides', pages: ['guide', 'new-page', 'api/reference'] }
+				]
+			}
+		});
+		const ghostManifest = JSON.stringify({
+			name: 'Ghost Manifest',
+			navigation: { groups: [{ group: 'Ghosts', pages: ['ghost/page'] }] }
+		});
+		const retryGuideMd = `---
+title: Synced Guide
+description: Synced from GitHub
+tags:
+  - synced
+visibility: public
+---
+# Synced Guide
+
+Read the [API](api/reference.md).
+
+Updated body from GitHub push.
+`;
+		const newPageMd = `---
+title: Retry New Page
+description: Added on retry
+tags:
+  - synced
+visibility: public
+---
+# Retry New Page
+
+NEW_RETRY_PAGE_BODY
+`;
+		const sha = 'm1-pages-retry-sha';
+		const failedMock = makeMockFetch({
+			contents: {
+				[`${REPO}:docs/docs.json`]: retryManifest,
+				[`${REPO}:docs.json`]: ghostManifest,
+				[`${REPO}:docs/guide.md`]: retryGuideMd,
+				[`${REPO}:docs/new-page.md`]: newPageMd
+			}
+		});
+		const failed = await processGitHubEvent(
+			'push',
+			pushPayload(
+				REPO,
+				'refs/heads/main',
+				sha,
+				{
+					modified: ['docs/docs.json', 'docs/guide.md'],
+					added: ['docs.json', 'docs/new-page.md'],
+					removed: ['docs/guides/start.mdx']
+				},
+				{ before: 'fb-sha-1' }
+			),
+			{ fetchImpl: failedMock.fetchImpl, deliveryId: 'm1-pages-retry-delivery' }
+		);
+		expect(failed.status).toBe('failed');
+		expect(failed.ok).toBe(false);
+		expect(failed.manifest?.updated).toBe(false);
+		expect(failed.pages).toEqual({
+			created: [],
+			updated: [],
+			unchanged: [],
+			deleted: []
+		});
+		expect(failed.files.synced).toEqual([]);
+		expect(
+			failed.validation?.issues.some(
+				(item) => item.code === 'invalid_manifest' && item.message.includes('Ambiguous')
+			)
+		).toBe(true);
+		expect((await findPageByPath('guide', 'default'))?.content).toBe(guideBefore!.content);
+		expect(await findPageByPath('new-page', 'default')).toBeNull();
+		const startAfterFailure = await findPageByPath('guides/start', 'default');
+		expect(startAfterFailure?.publishState).toBe('published');
+		expect(await pageVersionCount(guideBefore!.id)).toBe(guideVersionBefore);
+		expect(await pageVersionCount(startBefore!.id)).toBe(startVersionBefore);
+		expect((await findWorkspaceDocsManifestBySlug('default'))?.docsManifest ?? null).toEqual(
+			storedManifestBefore
+		);
+		expect(await getGitHubSyncState(REPO, 'main')).toEqual(stateBefore);
+
+		const retryMock = makeMockFetch({
+			contents: {
+				[`${REPO}:docs/docs.json`]: retryManifest,
+				[`${REPO}:docs/guide.md`]: retryGuideMd,
+				[`${REPO}:docs/new-page.md`]: newPageMd
+			}
+		});
+		const retryPayload = pushPayload(
+			REPO,
+			'refs/heads/main',
+			sha,
+			{
+				modified: ['docs/docs.json', 'docs/guide.md'],
+				added: ['docs/new-page.md'],
+				removed: ['docs/guides/start.mdx']
+			},
+			{ before: 'fb-sha-1' }
+		);
+		const retried = await processGitHubEvent('push', retryPayload, {
+			fetchImpl: retryMock.fetchImpl,
+			deliveryId: 'm1-pages-retry-delivery'
+		});
+		expect(retried.status).toBe('processed');
+		expect(retried.ok).toBe(true);
+		expect(retried.pages.created).toEqual(['new-page']);
+		expect(retried.pages.updated).toEqual(['guide']);
+		expect(retried.pages.deleted).toEqual(['guides/start']);
+		expect(retried.manifest).toMatchObject({
+			path: 'docs/docs.json',
+			updated: true,
+			errors: []
+		});
+		expect((await findPageByPath('guide', 'default'))?.content).toContain(
+			'Updated body from GitHub push.'
+		);
+		const newPage = await findPageByPath('new-page', 'default');
+		expect(newPage?.title).toBe('Retry New Page');
+		expect(newPage?.content).toContain('NEW_RETRY_PAGE_BODY');
+		expect((await findPageByPath('guides/start', 'default'))?.publishState).toBe('draft');
+		expect(await pageVersionCount(guideBefore!.id)).toBe(guideVersionBefore + 1);
+		expect(await pageVersionCount(startBefore!.id)).toBe(startVersionBefore + 1);
+		expect((await findWorkspaceDocsManifestBySlug('default'))?.docsManifest).toMatchObject({
+			name: 'Retry Manifest Fixed'
+		});
+		expect((await getGitHubSyncState(REPO, 'main'))?.lastSha).toBe(sha);
+
+		const duplicate = await processGitHubEvent('push', retryPayload, {
+			fetchImpl: (async () => {
+				throw new Error('completed duplicate must not fetch');
+			}) as unknown as typeof fetch,
+			deliveryId: 'm1-pages-retry-delivery'
+		});
+		expect(duplicate.status).toBe('ignored');
+		expect(duplicate.ignoredReason).toContain('Duplicate webhook delivery');
+	});
+
 	it('requires compare for forced pushes even when before equals lastSha (regression)', async () => {
 		await primeFreshnessBase();
 		const mock = makeMockFetch({

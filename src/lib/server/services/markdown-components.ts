@@ -22,11 +22,16 @@ export function createMdxBudget(): MdxBudget {
 	};
 }
 
+export interface MdxComplexityState {
+	error: string | null;
+}
+
 export interface MdxRenderContext {
 	snippets: Record<string, string>;
 	depth: number;
 	stack: string[];
 	budget: MdxBudget;
+	complexityState?: MdxComplexityState;
 	renderInner: (
 		markdown: string,
 		snippets: Record<string, string>,
@@ -36,14 +41,17 @@ export interface MdxRenderContext {
 	) => string;
 }
 
+const MAX_MDX_COMPONENT_DEPTH = 64;
+const MAX_MDX_COMPONENT_TAGS = 20_000;
+
 const RESERVED_SNIPPET_NAMES = new Set(['constructor', 'prototype', '__proto__']);
 
 export interface MdxProcessResult {
 	markdown: string;
 	tokens: Map<string, string>;
+	complexityError?: string;
 }
 
-const CODE_SEGMENT_RE = /(```[\s\S]*?```|`[^`\n]+`)/g;
 const ALLOWED_TAGS = new Set([
 	'Callout',
 	'Steps',
@@ -101,8 +109,6 @@ interface ScannedTag {
 	raw: string;
 }
 
-const MAX_TAG_LOOKAHEAD = 4096;
-
 function isEscapedAt(text: string, index: number): boolean {
 	let backslashes = 0;
 	for (let cursor = index - 1; cursor >= 0 && text[cursor] === '\\'; cursor -= 1) {
@@ -111,8 +117,15 @@ function isEscapedAt(text: string, index: number): boolean {
 	return backslashes % 2 === 1;
 }
 
-function scanTag(text: string, index: number): ScannedTag | null {
-	if (text[index] !== '<') return null;
+/**
+ * Linear quote-aware tag scanner. Returns the next cursor position so a
+ * malformed `<` does not cause the caller to rescan the rest of the input.
+ */
+function scanTagLinear(
+	text: string,
+	index: number
+): { tag: ScannedTag | null; resumeAt: number } {
+	if (text[index] !== '<') return { tag: null, resumeAt: index + 1 };
 	let cursor = index + 1;
 	let closing = false;
 	if (text[cursor] === '/') {
@@ -120,31 +133,16 @@ function scanTag(text: string, index: number): ScannedTag | null {
 		cursor += 1;
 	}
 	const first = text[cursor];
-	if (!first || !/[A-Z]/.test(first)) return null;
+	if (!first || !/[A-Z]/.test(first)) return { tag: null, resumeAt: index + 1 };
 	const nameStart = cursor;
 	while (cursor < text.length && /[A-Za-z0-9]/.test(text[cursor]!)) cursor += 1;
 	const name = text.slice(nameStart, cursor);
-	const limit = Math.min(text.length, index + MAX_TAG_LOOKAHEAD);
 	let quote: string | null = null;
 	const attrStart = cursor;
-	while (cursor < limit) {
+	while (cursor < text.length) {
 		const ch = text[cursor]!;
 		if (quote) {
-			if (ch === quote) {
-				quote = null;
-				cursor += 1;
-				continue;
-			}
-			if (ch === '<') {
-				const next = text[cursor + 1];
-				const afterSlash = next === '/' ? text[cursor + 2] : next;
-				if (
-					(next && /[A-Z]/.test(next)) ||
-					(next === '/' && afterSlash && /[A-Z]/.test(afterSlash))
-				) {
-					return null;
-				}
-			}
+			if (ch === quote) quote = null;
 			cursor += 1;
 			continue;
 		}
@@ -153,55 +151,233 @@ function scanTag(text: string, index: number): ScannedTag | null {
 			cursor += 1;
 			continue;
 		}
-		if (ch === '<') return null;
+		if (ch === '<') {
+			return { tag: null, resumeAt: cursor };
+		}
 		if (ch === '>') {
 			const attrsRaw = text.slice(attrStart, cursor);
 			const selfClosing = /\/\s*$/.test(attrsRaw) && !closing;
 			return {
-				start: index,
-				end: cursor + 1,
-				name,
-				closing,
-				selfClosing,
-				attrsRaw: selfClosing ? attrsRaw.replace(/\/\s*$/, '') : attrsRaw,
-				raw: text.slice(index, cursor + 1)
+				tag: {
+					start: index,
+					end: cursor + 1,
+					name,
+					closing,
+					selfClosing,
+					attrsRaw: selfClosing ? attrsRaw.replace(/\/\s*$/, '') : attrsRaw,
+					raw: text.slice(index, cursor + 1)
+				},
+				resumeAt: cursor + 1
 			};
 		}
 		cursor += 1;
 	}
-	return null;
+	return { tag: null, resumeAt: text.length };
 }
 
-function findMatchingCloseTag(
+function collectTags(
 	text: string,
-	fromIndex: number,
-	tagName: string
-): { innerEnd: number; closeEnd: number } | null {
-	let depth = 1;
-	let cursor = fromIndex;
+	complexityState: MdxComplexityState
+): { tags: ScannedTag[]; matches: Map<number, number> } {
+	const tags: ScannedTag[] = [];
+	const matches = new Map<number, number>();
+	const stack: number[] = [];
+	let cursor = 0;
 	while (cursor < text.length) {
 		const next = text.indexOf('<', cursor);
-		if (next < 0) return null;
+		if (next < 0) break;
 		if (isEscapedAt(text, next)) {
 			cursor = next + 1;
 			continue;
 		}
-		const tag = scanTag(text, next);
-		if (!tag) {
-			cursor = next + 1;
+		const scanned = scanTagLinear(text, next);
+		if (!scanned.tag) {
+			cursor = Math.max(next + 1, scanned.resumeAt);
 			continue;
 		}
-		if (tag.name === tagName) {
+		const tag = scanned.tag;
+		if (tags.length + 1 > MAX_MDX_COMPONENT_TAGS) {
+			complexityState.error ??= `Markdown component usage exceeds ${MAX_MDX_COMPONENT_TAGS} tags`;
+			return { tags, matches };
+		}
+		const tagIndex = tags.length;
+		if (!tag.selfClosing) {
 			if (tag.closing) {
-				depth -= 1;
-				if (depth === 0) return { innerEnd: tag.start, closeEnd: tag.end };
-			} else if (!tag.selfClosing) {
-				depth += 1;
+				const openIndex = stack.length > 0 ? stack[stack.length - 1]! : -1;
+				if (openIndex >= 0 && tags[openIndex]!.name === tag.name) {
+					stack.pop();
+					matches.set(openIndex, tagIndex);
+				}
+			} else {
+				stack.push(tagIndex);
+				if (stack.length > MAX_MDX_COMPONENT_DEPTH) {
+					complexityState.error ??= `Markdown component nesting exceeds ${MAX_MDX_COMPONENT_DEPTH} levels`;
+					return { tags, matches };
+				}
 			}
 		}
-		cursor = tag.end;
+		tags.push(tag);
+		cursor = scanned.resumeAt;
 	}
-	return null;
+	return { tags, matches };
+}
+
+interface ProtectedRange {
+	start: number;
+	end: number;
+}
+
+function mergeProtectedRanges(ranges: ProtectedRange[]): ProtectedRange[] {
+	const sorted = ranges
+		.filter((range) => range.end > range.start)
+		.sort((left, right) => left.start - right.start || left.end - right.end);
+	const merged: ProtectedRange[] = [];
+	for (const range of sorted) {
+		const last = merged[merged.length - 1];
+		if (last && range.start <= last.end) last.end = Math.max(last.end, range.end);
+		else merged.push({ ...range });
+	}
+	return merged;
+}
+
+export interface MarkdownProtectedRange {
+	start: number;
+	end: number;
+}
+
+export function findMarkdownProtectedRanges(rawMarkdown: string): MarkdownProtectedRange[] {
+	const length = rawMarkdown.length;
+	const indentedRanges: ProtectedRange[] = [];
+	let lineStart = 0;
+	let previousBlank = true;
+	let indentedActive = false;
+	while (lineStart <= length) {
+		const newline = rawMarkdown.indexOf('\n', lineStart);
+		const lineEnd = newline < 0 ? length : newline;
+		const lineEndWithNewline = newline < 0 ? length : newline + 1;
+		let rawBlank = true;
+		for (let index = lineStart; index < lineEnd; index += 1) {
+			if (rawMarkdown[index] !== ' ' && rawMarkdown[index] !== '\t') {
+				rawBlank = false;
+				break;
+			}
+		}
+		if (rawBlank) {
+			previousBlank = true;
+			if (newline < 0) break;
+			lineStart = newline + 1;
+			continue;
+		}
+		let columns = 0;
+		let cursor = lineStart;
+		while (cursor < lineEnd && (rawMarkdown[cursor] === ' ' || rawMarkdown[cursor] === '\t')) {
+			columns += rawMarkdown[cursor] === '\t' ? 4 : 1;
+			cursor += 1;
+		}
+		if (columns >= 4 && (previousBlank || indentedActive)) {
+			indentedRanges.push({ start: lineStart, end: lineEndWithNewline });
+			indentedActive = true;
+			previousBlank = false;
+		} else {
+			indentedActive = false;
+			previousBlank = false;
+		}
+		if (newline < 0) break;
+		lineStart = newline + 1;
+	}
+
+	const extraRanges: ProtectedRange[] = [];
+	let cursor = 0;
+	let indentedIndex = 0;
+	while (cursor < length) {
+		while (
+			indentedIndex < indentedRanges.length &&
+			indentedRanges[indentedIndex]!.end <= cursor
+		) {
+			indentedIndex += 1;
+		}
+		const indented = indentedRanges[indentedIndex];
+		if (indented && cursor >= indented.start && cursor < indented.end) {
+			cursor = indented.end;
+			continue;
+		}
+		if (rawMarkdown.startsWith('<!--', cursor)) {
+			const close = rawMarkdown.indexOf('-->', cursor + 4);
+			const end = close < 0 ? length : close + 3;
+			extraRanges.push({ start: cursor, end });
+			cursor = end;
+			continue;
+		}
+		const ch = rawMarkdown[cursor];
+		if (ch === '`' || ch === '~') {
+			let runEnd = cursor + 1;
+			while (runEnd < length && rawMarkdown[runEnd] === ch) runEnd += 1;
+			const runLength = runEnd - cursor;
+			if (runLength >= 3) {
+				let search = runEnd;
+				let closeStart = -1;
+				let closeEnd = -1;
+				while (search < length) {
+					const found = rawMarkdown.indexOf(ch, search);
+					if (found < 0) break;
+					let end = found;
+					while (end < length && rawMarkdown[end] === ch) end += 1;
+					if (end - found >= runLength) {
+						closeStart = found;
+						closeEnd = end;
+						break;
+					}
+					search = end;
+				}
+				if (closeStart >= 0) {
+					extraRanges.push({ start: cursor, end: closeEnd });
+					cursor = closeEnd;
+				} else {
+					extraRanges.push({ start: cursor, end: length });
+					cursor = length;
+				}
+				continue;
+			}
+			if (ch === '`') {
+				const run = rawMarkdown.slice(cursor, runEnd);
+				const close = rawMarkdown.indexOf(run, runEnd);
+				if (close >= 0) {
+					const end = close + runLength;
+					extraRanges.push({ start: cursor, end });
+					cursor = end;
+					continue;
+				}
+			}
+			cursor = runEnd;
+			continue;
+		}
+		cursor += 1;
+	}
+
+	return mergeProtectedRanges([...indentedRanges, ...extraRanges]);
+}
+
+/**
+ * Find code/comment regions that MDX preprocessing must leave untouched.
+ * Linear scan; ranges are merged before splitting into process/skip chunks.
+ */
+function splitProtectedMdxContent(
+	rawMarkdown: string
+): Array<{ process: boolean; text: string }> {
+	const ranges = findMarkdownProtectedRanges(rawMarkdown);
+	const parts: Array<{ process: boolean; text: string }> = [];
+	let last = 0;
+	for (const range of ranges) {
+		if (range.start > last) {
+			parts.push({ process: true, text: rawMarkdown.slice(last, range.start) });
+		}
+		parts.push({ process: false, text: rawMarkdown.slice(range.start, range.end) });
+		last = range.end;
+	}
+	if (last < rawMarkdown.length) {
+		parts.push({ process: true, text: rawMarkdown.slice(last) });
+	}
+	return parts;
 }
 
 function isSafeHref(raw: string): boolean {
@@ -235,7 +411,8 @@ export function processMdxComponents(rawMarkdown: string, initial: MdxRenderCont
 		return `\n\n<div data-mdx-placeholder="${key}"></div>\n\n`;
 	};
 
-	const context: MdxRenderContext = { ...initial };
+	const complexityState: MdxComplexityState = initial.complexityState ?? { error: null };
+	const context: MdxRenderContext = { ...initial, complexityState };
 
 	const renderSnippet = (nameRaw: string): string => {
 		const name = nameRaw.trim();
@@ -386,70 +563,76 @@ export function processMdxComponents(rawMarkdown: string, initial: MdxRenderCont
 	};
 
 	const processText = (text: string): string => {
+		if (complexityState.error) return escapeText(text);
 		// Inline snippet placeholders: {{snippet:name}}
 		let prepared = text.replace(/\{\{\s*snippet\s*:\s*([A-Za-z0-9_\-/]+)\s*\}\}/gi, (_m, name: string) => renderSnippet(name));
+		const collected = collectTags(prepared, complexityState);
+		if (complexityState.error) return escapeText(prepared);
+		const { tags, matches } = collected;
 		let output = '';
 		let cursor = 0;
+		let tagIndex = 0;
 		while (cursor < prepared.length) {
-			const next = prepared.indexOf('<', cursor);
-			if (next < 0) {
+			while (tagIndex < tags.length && tags[tagIndex]!.start < cursor) tagIndex += 1;
+			const tag = tags[tagIndex];
+			if (!tag) {
 				output += prepared.slice(cursor);
 				break;
 			}
-			output += prepared.slice(cursor, next);
-			if (isEscapedAt(prepared, next)) {
-				output += '<';
-				cursor = next + 1;
-				continue;
-			}
+			output += prepared.slice(cursor, tag.start);
 			context.budget.scannedTags += 1;
 			if (context.budget.scannedTags > context.budget.maxScannedTags) {
-				output += escapeText(prepared.slice(next));
+				output += escapeText(prepared.slice(tag.start));
 				break;
-			}
-			const tag = scanTag(prepared, next);
-			if (!tag) {
-				output += '<';
-				cursor = next + 1;
-				continue;
 			}
 			if (tag.name === 'Snippet' && !tag.closing) {
 				output += renderComponent(tag, null);
 				cursor = tag.end;
+				tagIndex += 1;
 				continue;
 			}
 			if (tag.closing) {
-				output += context.depth === 0 ? escapeText(tag.raw) : escapeText(tag.raw);
+				output += escapeText(tag.raw);
 				cursor = tag.end;
+				tagIndex += 1;
 				continue;
 			}
 			if (!ALLOWED_TAGS.has(tag.name)) {
 				// Unknown MDX/JSX component: fall back to literal text.
 				output += escapeText(tag.raw);
 				cursor = tag.end;
+				tagIndex += 1;
 				continue;
 			}
 			if (tag.selfClosing) {
 				output += renderComponent(tag, '');
 				cursor = tag.end;
+				tagIndex += 1;
 				continue;
 			}
-			const match = findMatchingCloseTag(prepared, tag.end, tag.name);
-			if (!match) {
+			const closingIndex = matches.get(tagIndex);
+			if (closingIndex === undefined) {
 				output += escapeText(tag.raw);
 				cursor = tag.end;
+				tagIndex += 1;
 				continue;
 			}
-			const inner = prepared.slice(tag.end, match.innerEnd);
+			const closeTag = tags[closingIndex]!;
+			const inner = prepared.slice(tag.end, closeTag.start);
 			output += renderComponent(tag, inner);
-			cursor = match.closeEnd;
+			cursor = closeTag.end;
+			tagIndex = closingIndex + 1;
 		}
 		return output;
 	};
 
-	const parts = rawMarkdown.split(CODE_SEGMENT_RE);
+	const parts = splitProtectedMdxContent(rawMarkdown);
 	const rendered = parts
-		.map((part, index) => (index % 2 === 1 ? part : processText(part)))
+		.map((part) => (part.process ? processText(part.text) : part.text))
 		.join('');
-	return { markdown: rendered, tokens };
+	return {
+		markdown: rendered,
+		tokens,
+		...(complexityState.error ? { complexityError: complexityState.error } : {})
+	};
 }
