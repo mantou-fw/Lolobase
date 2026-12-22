@@ -158,9 +158,14 @@ export async function updateWorkspaceDocsManifest(
 		.where(eq(workspaces.slug, slug))
 		.returning({ docsManifest: workspaces.docsManifest });
 	if (!updated) return null;
-	return updated.docsManifest && typeof updated.docsManifest === 'object'
-		? (updated.docsManifest as Record<string, unknown>)
-		: {};
+	if (
+		!updated.docsManifest ||
+		typeof updated.docsManifest !== 'object' ||
+		Array.isArray(updated.docsManifest)
+	) {
+		throw new Error('Stored docs manifest is not a JSON object');
+	}
+	return updated.docsManifest as Record<string, unknown>;
 }
 
 export async function deleteWorkspaceById(workspaceRecordId: string): Promise<void> {

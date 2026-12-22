@@ -143,9 +143,13 @@ function parseElement(candidate: unknown): ExcalidrawElement | null {
 	return result;
 }
 
+function utf8ByteLength(value: string): number {
+	return new TextEncoder().encode(value).length;
+}
+
 export function parseExcalidrawScene(rawJson: string): ExcalidrawScene {
 	if (!rawJson.trim()) return createEmptyExcalidrawScene();
-	if (Buffer.byteLength(rawJson, 'utf8') > MAX_SCENE_BYTES) return createEmptyExcalidrawScene();
+	if (utf8ByteLength(rawJson) > MAX_SCENE_BYTES) return createEmptyExcalidrawScene();
 	try {
 		const parsed = JSON.parse(rawJson) as unknown;
 		if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {

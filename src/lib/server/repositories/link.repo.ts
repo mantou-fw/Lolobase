@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull, isNull, or } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, isNull, or } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import type { PageLinkRef } from '../../domain/page/page.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
@@ -262,7 +262,8 @@ export async function findOutboundLinks(
 				eq(pageLinks.sourcePageId, pageId),
 				isNotNull(pageLinks.targetPageId)
 			)
-		);
+		)
+		.orderBy(asc(target.slug), asc(target.id));
 	return rows.map((row) => ({
 		id: row.id,
 		path: row.path,
@@ -297,7 +298,8 @@ export async function findBacklinks(
 				eq(pageLinks.targetPageId, pageId),
 				isNotNull(pageLinks.targetPageId)
 			)
-		);
+		)
+		.orderBy(asc(source.slug), asc(source.id));
 	return rows.map((row) => ({
 		id: row.id,
 		path: row.path,

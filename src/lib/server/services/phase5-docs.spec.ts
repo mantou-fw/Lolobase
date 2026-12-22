@@ -1,4 +1,5 @@
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
@@ -13,6 +14,7 @@ import {
 } from '../../domain/docs/docs-manifest.js';
 import { closeTestDatabase, hasTestDatabaseUrl, loadTestEnv, resetTestDatabase } from '../db/test-helpers.js';
 import { insertPage } from '../repositories/page.repo.js';
+import { insertAsset } from '../repositories/asset.repo.js';
 import { insertFolder } from '../repositories/folder.repo.js';
 import {
 	findWorkspaceBySlug,
@@ -85,6 +87,8 @@ import { POST as postTryOpenApi } from '../../../routes/_api/openapi/try/+server
 import { GET as getRawMarkdown } from '../../../routes/w/[workspace]/[...path].md/+server.js';
 import { load as loadDocsPage } from '../../../routes/w/[workspace]/[...path]/+page.server.js';
 import { load as loadHomeDocsPage } from '../../../routes/w/[workspace]/+page.server.js';
+import { GET as getPublicAsset } from '../../../routes/w/[workspace]/_assets/[id]/+server.js';
+import { readPublicAssetBinary } from './public-asset.service.js';
 
 loadTestEnv();
 
@@ -245,11 +249,22 @@ describe('Phase 5 domain: manifest validation + MDX component whitelist + OpenAP
 				]
 			},
 			{ versions: ['bad/version'] },
-			{ versions: [{ default: true }] }
+			{ versions: [{ default: true }] },
+			{ versions: [{ id: 'V1', label: 'uppercase' }] },
+			{ versions: [{ id: 'v1_beta', label: 'underscore' }] },
+			{ versions: [{ slug: 'v1 beta' }] },
+			{ versions: [{ label: '!!!' }] },
+			{ versions: ['V1'] },
+			{ versions: ['v1_beta'] },
+			{ versions: [{ id: '-v1' }] },
+			{ versions: [{ slug: 'v1--beta' }] }
 		];
 		for (const invalid of invalidCases) {
 			expect(parseDocsManifest(invalid).success).toBe(false);
 		}
+		expect(parseDocsManifest({ versions: [{ id: 'v1-beta', label: 'Beta' }] }).success).toBe(true);
+		expect(parseDocsManifest({ versions: [{ label: 'Version 1' }] }).success).toBe(true);
+		expect(getManifestVersions({ versions: [{ label: 'Version 1' }] })[0]?.id).toBe('version-1');
 		expect(normalizeStoredDocsManifest({ branding: { colors: { primary: 'bad' } } })).toBeNull();
 		for (const badPath of ['../evil', './evil', '..', 'foo/../../_edit']) {
 			expect(pagePathSchema.safeParse(badPath).success, badPath).toBe(false);
@@ -407,6 +422,36 @@ describe('Phase 5 domain: manifest validation + MDX component whitelist + OpenAP
 		expect(publicLinks).toContain(`href="/_api/assets/${assetId}"`);
 		expect(publicLinks).toContain('href="https://example.com/safe"');
 		expect(publicLinks).toContain('src="https://example.com/a.png"');
+
+		const rewrittenAssets = sanitizeRenderedHtml(
+			`<p><img src="/_api/assets/${assetId}" alt="asset"><a href="/_api/assets/${assetId}">download</a></p>`,
+			{ publicDocs: true, workspaceSlug: 'docs-ws' }
+		);
+		expect(rewrittenAssets).toContain(`src="/w/docs-ws/_assets/${assetId}"`);
+		expect(rewrittenAssets).toContain(`href="/w/docs-ws/_assets/${assetId}"`);
+		expect(rewrittenAssets).not.toContain('src="/_api/assets/');
+		expect(rewrittenAssets).not.toContain('href="/_api/assets/');
+
+		const bypassAttempts = sanitizeRenderedHtml(
+			[
+				'<a href="/%2f_edit">a</a>',
+				'<a href="/%2f_tokens">b</a>',
+				'<a href="/%5c_edit">c</a>',
+				'<a href="/docs/../_tokens">d</a>',
+				'<a href="/_edit%2f..">e</a>',
+				'<a href="https://docs.example/\\_edit">f</a>',
+				'<a href="//evil.example/_edit">g</a>',
+				'<img src="/_api/assets/AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA" alt="upper">',
+				'<a href="https://example.com/safe?q=%2f">query slash</a>'
+			].join(''),
+			{ publicDocs: true, workspaceSlug: 'docs-ws' }
+		);
+		expect(bypassAttempts).not.toContain('/_edit');
+		expect(bypassAttempts).not.toContain('/_tokens');
+		expect(bypassAttempts).not.toContain('evil.example');
+		expect(bypassAttempts).not.toContain('AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA');
+		expect(bypassAttempts).toContain('href="https://example.com/safe?q=%2f"');
+		expect(bypassAttempts).toContain('query slash');
 
 		const source = await readFile(path.resolve('src/lib/components/wiki/MarkdownContent.svelte'), 'utf8');
 		expect(source).not.toContain('innerHTML');
@@ -806,6 +851,12 @@ describe('Phase 5 domain: manifest validation + MDX component whitelist + OpenAP
 			'64:ff9b::a9fe:a9fe',
 			'::ffff:0:7f00:1',
 			'::ffff:0:a9fe:a9fe',
+			'127.1',
+			'2130706433',
+			'0x7f000001',
+			'0177.0.0.1',
+			'017700000001',
+			'999.1.1.1',
 			'2002:7f00:1::',
 			'2001:0:4136:e378:8000:63bf:80ff:ffff',
 			'fc00::1',
@@ -829,6 +880,31 @@ describe('Phase 5 domain: manifest validation + MDX component whitelist + OpenAP
 				'http://[::ffff:a9fe:a9fe]'
 			]).ok
 		).toBe(false);
+		for (const nonCanonical of [
+			'http://127.1/',
+			'http://2130706433/',
+			'http://0x7f000001/',
+			'http://0177.0.0.1/'
+		]) {
+			expect(validateOpenApiTryItOutTarget(nonCanonical, [nonCanonical.slice(0, -1)]).ok, nonCanonical).toBe(false);
+		}
+		for (const bypassTarget of [
+			'https://api.example.com/v1/..%2fadmin',
+			'https://api.example.com/v1/%2fadmin',
+			'https://api.example.com/v1/..%5cadmin',
+			'https://api.example.com/v1/%2e%2e/admin',
+			'https://api.example.com/v1/%252e%252e/admin'
+		]) {
+			expect(
+				isUrlAllowedByBase(new URL(bypassTarget), 'https://api.example.com/v1'),
+				bypassTarget
+			).toBe(false);
+			expect(
+				validateOpenApiTryItOutTarget(bypassTarget, ['https://api.example.com/v1']).ok,
+				bypassTarget
+			).toBe(false);
+		}
+		expect(isUrlAllowedByBase(new URL('https://api.example.com/v1/pets'), 'https://api.example.com/v1')).toBe(true);
 
 		let resolveCalls = 0;
 		const pinned = await assertSafeOpenApiTarget(
@@ -848,6 +924,45 @@ describe('Phase 5 domain: manifest validation + MDX component whitelist + OpenAP
 		});
 		expect(lookupResult.error).toBeNull();
 		expect(lookupResult.address).toBe('93.184.216.34');
+
+		const dualLookup = createPinnedLookup(['127.0.0.1', '::1', 'invalid']);
+		const twoArgResult = await new Promise<{
+			error: unknown;
+			address: unknown;
+			family: unknown;
+		}>((resolve) => {
+			dualLookup('rebind.example', (error, address, family) =>
+				resolve({ error, address, family })
+			);
+		});
+		expect(twoArgResult).toMatchObject({ error: null, address: '127.0.0.1', family: 4 });
+		const familyFiltered = await new Promise<{ error: unknown; address: unknown; family: unknown }>(
+			(resolve) => {
+				dualLookup('rebind.example', { family: 6 }, (error, address, family) =>
+					resolve({ error, address, family })
+				);
+			}
+		);
+		expect(familyFiltered).toMatchObject({ error: null, address: '::1', family: 6 });
+		const allFamilyFiltered = await new Promise<{ error: unknown; address: unknown }>(
+			(resolve) => {
+				dualLookup('rebind.example', { all: true, family: 4 }, (error, address) =>
+					resolve({ error, address })
+				);
+			}
+		);
+		expect(allFamilyFiltered).toEqual({
+			error: null,
+			address: [{ address: '127.0.0.1', family: 4 }]
+		});
+		const noFamilyMatch = await new Promise<{ error: unknown }>((resolve) => {
+			createPinnedLookup(['127.0.0.1'])(
+				'rebind.example',
+				{ family: 6 },
+				(error) => resolve({ error })
+			);
+		});
+		expect(noFamilyMatch.error).toBeInstanceOf(Error);
 
 		const timingOut = await assertSafeOpenApiTarget(
 			'https://slow.example/v1/pets',
@@ -871,6 +986,7 @@ describe('Phase 5 domain: manifest validation + MDX component whitelist + OpenAP
 				getConfiguredOpenApiAllowedBaseUrls([
 					'https://evil.example',
 					'https://api.example.com/v1/pets',
+					'https://api.example.com/v1/..%2fadmin',
 					'https://api.example.com'
 				])
 			).toEqual(['https://api.example.com/v1/pets']);
@@ -966,6 +1082,18 @@ describe('Phase 5 domain: manifest validation + MDX component whitelist + OpenAP
 describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (PostgreSQL)', () => {
 	const otherWorkspace = 'docs-other';
 	let importedManifest: ReturnType<typeof requireDocsManifest>;
+	const publicAssetBytes = Buffer.from([
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49,
+		0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06,
+		0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89
+	]);
+	let assetsTempDir = '';
+	let previousAssetsDir: string | undefined;
+	let publicAssetId = '';
+	let unreferencedAssetId = '';
+	let privateAssetId = '';
+	let excludedAssetId = '';
+	let otherAssetId = '';
 
 	beforeAll(async () => {
 		await resetTestDatabase();
@@ -1249,11 +1377,130 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 			{ name: 'install', title: 'Install snippet', content: 'SNIPPET_INSTALL **content**' },
 			'default'
 		);
+		previousAssetsDir = process.env.WIKI_ASSETS_DIR;
+		assetsTempDir = await mkdtemp(path.join(os.tmpdir(), 'lolobase-public-assets-'));
+		process.env.WIKI_ASSETS_DIR = assetsTempDir;
+		const publicAsset = await insertAsset({
+			workspaceId: 'default',
+			fileName: 'public-asset.png',
+			storedName: 'public-asset.png',
+			mimeType: 'image/png',
+			kind: 'image',
+			sizeBytes: publicAssetBytes.length,
+			createdAt: now
+		});
+		const unreferencedAsset = await insertAsset({
+			workspaceId: 'default',
+			fileName: 'unreferenced.png',
+			storedName: 'unreferenced.png',
+			mimeType: 'image/png',
+			kind: 'image',
+			sizeBytes: publicAssetBytes.length,
+			createdAt: now
+		});
+		const privateAsset = await insertAsset({
+			workspaceId: 'default',
+			fileName: 'private.png',
+			storedName: 'private.png',
+			mimeType: 'image/png',
+			kind: 'image',
+			sizeBytes: publicAssetBytes.length,
+			createdAt: now
+		});
+		const excludedAsset = await insertAsset({
+			workspaceId: 'default',
+			fileName: 'excluded.png',
+			storedName: 'excluded.png',
+			mimeType: 'image/png',
+			kind: 'image',
+			sizeBytes: publicAssetBytes.length,
+			createdAt: now
+		});
+		const otherAsset = await insertAsset({
+			workspaceId: otherWorkspace,
+			fileName: 'other.png',
+			storedName: 'other.png',
+			mimeType: 'image/png',
+			kind: 'image',
+			sizeBytes: publicAssetBytes.length,
+			createdAt: now
+		});
+		publicAssetId = publicAsset.id;
+		unreferencedAssetId = unreferencedAsset.id;
+		privateAssetId = privateAsset.id;
+		excludedAssetId = excludedAsset.id;
+		otherAssetId = otherAsset.id;
+		for (const name of ['public-asset.png', 'unreferenced.png', 'private.png', 'excluded.png', 'other.png']) {
+			await writeFile(path.join(assetsTempDir, name), publicAssetBytes);
+		}
+		await insertPage({
+			workspaceId: 'default',
+			path: 'docs/assets',
+			title: 'Asset Docs',
+			description: 'Public docs referencing an uploaded asset',
+			icon: '',
+			content: [
+				'# Asset Docs',
+				'',
+				`![Public asset](/_api/assets/${publicAssetId})`,
+				'',
+				`<a href="/_api/assets/${publicAssetId}">Download asset</a>`
+			].join('\n'),
+			tags: [],
+			publishState: 'published',
+			outboundTargets: [],
+			now,
+			visibility: 'public'
+		});
+		await insertPage({
+			workspaceId: 'default',
+			path: 'docs/private-asset',
+			title: 'Private Asset Page',
+			description: 'References an asset from a private page',
+			icon: '',
+			content: `![Private](/_api/assets/${privateAssetId})`,
+			tags: [],
+			publishState: 'published',
+			outboundTargets: [],
+			now,
+			visibility: 'private'
+		});
+		await insertPage({
+			workspaceId: 'default',
+			path: 'internal/asset-page',
+			title: 'Excluded Asset Page',
+			description: 'References an asset from an excluded page',
+			icon: '',
+			content: `![Excluded](/_api/assets/${excludedAssetId})`,
+			tags: [],
+			publishState: 'published',
+			outboundTargets: [],
+			now,
+			visibility: 'public'
+		});
+		await insertPage({
+			workspaceId: otherWorkspace,
+			path: 'docs/other-asset',
+			title: 'Other Workspace Asset',
+			description: 'References an asset from another workspace',
+			icon: '',
+			content: `![Other](/_api/assets/${otherAssetId})`,
+			tags: [],
+			publishState: 'published',
+			outboundTargets: [],
+			now,
+			visibility: 'public'
+		});
 		// Import in beforeAll so each DB test is independently runnable via -t.
 		await importWorkspaceDocsManifest('default', importedManifest);
 	});
 
 	afterAll(async () => {
+		if (assetsTempDir) {
+			if (previousAssetsDir === undefined) delete process.env.WIKI_ASSETS_DIR;
+			else process.env.WIKI_ASSETS_DIR = previousAssetsDir;
+			await rm(assetsTempDir, { recursive: true, force: true }).catch(() => undefined);
+		}
 		await closeTestDatabase();
 	});
 
@@ -1456,6 +1703,62 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 				setHeaders: () => undefined
 			} as never)
 		).rejects.toMatchObject({ status: 404 });
+	});
+
+	it('serves anonymous public assets only when referenced by exposed public docs', async () => {
+		const page = await loadPublicDocsPage('default', 'docs/assets');
+		expect(page?.page?.html).toContain(`src="/w/default/_assets/${publicAssetId}"`);
+		expect(page?.page?.html).toContain(`href="/w/default/_assets/${publicAssetId}"`);
+		expect(page?.page?.html).not.toContain(`src="/_api/assets/${publicAssetId}"`);
+
+		const publicBinary = await readPublicAssetBinary('default', publicAssetId);
+		expect(publicBinary).not.toBeNull();
+		expect(Buffer.from(publicBinary!.bytes)).toEqual(publicAssetBytes);
+		for (const blockedId of [
+			unreferencedAssetId,
+			privateAssetId,
+			excludedAssetId,
+			otherAssetId
+		]) {
+			expect(await readPublicAssetBinary('default', blockedId), blockedId).toBeNull();
+		}
+		expect(await readPublicAssetBinary('docs-other', otherAssetId)).not.toBeNull();
+		expect(await readPublicAssetBinary('docs-other', publicAssetId)).toBeNull();
+		expect(await readPublicAssetBinary('missing-ws', publicAssetId)).toBeNull();
+		expect(await readPublicAssetBinary('Default', publicAssetId)).toBeNull();
+
+		const handler = getPublicAsset as unknown as (event: {
+			params: { workspace: string; id: string };
+		}) => Promise<Response>;
+		const allowed = await handler({ params: { workspace: 'default', id: publicAssetId } });
+		expect(allowed.status).toBe(200);
+		expect(allowed.headers.get('content-type')).toBe('image/png');
+		expect(allowed.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
+		expect(allowed.headers.get('x-content-type-options')).toBe('nosniff');
+		expect(allowed.headers.get('content-disposition')).toMatch(/^inline;/);
+		expect(Buffer.from(await allowed.arrayBuffer())).toEqual(publicAssetBytes);
+
+		const denied = await handler({
+			params: { workspace: 'default', id: unreferencedAssetId }
+		});
+		expect(denied.status).toBe(404);
+		expect(denied.headers.get('cache-control')).toBe('no-store');
+		const wrongWorkspace = await handler({
+			params: { workspace: 'docs-other', id: publicAssetId }
+		});
+		expect(wrongWorkspace.status).toBe(404);
+
+		await getPool().query(
+			`UPDATE workspaces SET docs_manifest = '[]'::jsonb WHERE slug = 'default'`
+		);
+		try {
+			expect(await readPublicAssetBinary('default', publicAssetId)).toBeNull();
+		} finally {
+			await updateWorkspaceDocsManifest(
+				'default',
+				importedManifest as unknown as Record<string, unknown>
+			);
+		}
 	});
 
 	it('filters excluded pages from llms/sitemap/raw endpoints and exposes manifest redirects', async () => {
@@ -1968,7 +2271,7 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 					},
 					expect.objectContaining({
 						allowedBaseUrls: ['https://api.example.com/v1'],
-						rateLimitKey: 'default:203.0.113.5'
+						rateLimitKey: 'default:shared'
 					})
 				);
 			} finally {

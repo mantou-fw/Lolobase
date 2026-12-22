@@ -1,6 +1,26 @@
-import { assertPermission } from '#lib/server/security/auth-guard.js';
 import { fetchKrokiSvg } from '#lib/server/services/diagram.service.js';
 import type { RequestHandler } from './$types';
+
+const RATE_WINDOW_MS = 60_000;
+const MAX_REQUESTS_PER_WINDOW = 60;
+const rateBuckets = new Map<string, number[]>();
+
+function consumeRateSlot(rawKey: string): boolean {
+	const now = Date.now();
+	if (rateBuckets.size > 200) {
+		for (const [key, hits] of rateBuckets) {
+			if (hits.every((hit) => now - hit >= RATE_WINDOW_MS)) rateBuckets.delete(key);
+		}
+	}
+	const hits = (rateBuckets.get(rawKey) ?? []).filter((hit) => now - hit < RATE_WINDOW_MS);
+	if (hits.length >= MAX_REQUESTS_PER_WINDOW) {
+		rateBuckets.set(rawKey, hits);
+		return false;
+	}
+	hits.push(now);
+	rateBuckets.set(rawKey, hits);
+	return true;
+}
 
 function createFallbackSvg(diagramType: string, reason: string): string {
 	const safeType = diagramType.replace(/[^a-z0-9_-]/gi, '');
@@ -16,15 +36,37 @@ function createFallbackSvg(diagramType: string, reason: string): string {
 	</svg>`;
 }
 
-export const GET: RequestHandler = async ({ params }) => {
-	await assertPermission('pages:read');
+const SVG_RESPONSE_HEADERS = {
+	'Content-Type': 'image/svg+xml; charset=utf-8',
+	'Content-Disposition': 'inline; filename="diagram.svg"',
+	'Content-Security-Policy': "default-src 'none'; sandbox",
+	'X-Content-Type-Options': 'nosniff'
+};
+
+export const GET: RequestHandler = async ({ params, getClientAddress }) => {
+	let clientKey = '';
+	try {
+		clientKey = getClientAddress()?.trim() || '';
+	} catch {
+		clientKey = '';
+	}
+	if (!consumeRateSlot(clientKey || 'shared')) {
+		return new Response('Too many diagram render requests', {
+			status: 429,
+			headers: {
+				...SVG_RESPONSE_HEADERS,
+				'Content-Type': 'text/plain; charset=utf-8',
+				'Cache-Control': 'no-store',
+				'Retry-After': '60'
+			}
+		});
+	}
 	try {
 		const svg = await fetchKrokiSvg(params.type, params.payload);
 		return new Response(svg, {
 			headers: {
-				'Content-Type': 'image/svg+xml; charset=utf-8',
-				'Cache-Control': 'public, max-age=86400',
-				'X-Content-Type-Options': 'nosniff'
+				...SVG_RESPONSE_HEADERS,
+				'Cache-Control': 'public, max-age=86400'
 			}
 		});
 	} catch (err) {
@@ -32,7 +74,7 @@ export const GET: RequestHandler = async ({ params }) => {
 		return new Response(createFallbackSvg(params.type, reason), {
 			status: 200,
 			headers: {
-				'Content-Type': 'image/svg+xml; charset=utf-8',
+				...SVG_RESPONSE_HEADERS,
 				'Cache-Control': 'no-store'
 			}
 		});

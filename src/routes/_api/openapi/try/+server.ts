@@ -17,10 +17,9 @@ export const POST: RequestHandler = async ({ request, getClientAddress }) => {
 	} catch {
 		clientIp = '';
 	}
-	if (!clientIp) {
-		const forwarded = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? '';
-		clientIp = forwarded.slice(0, 100) || 'unknown';
-	}
+	// Never trust an unconfigured proxy's X-Forwarded-For header; fall back to
+	// one fixed shared bucket when no trusted client address is available.
+	clientIp = clientIp.slice(0, 100) || 'shared';
 	try {
 		consumeOpenApiTryCoarseSlot(`endpoint:${clientIp}`);
 	} catch {

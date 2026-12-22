@@ -2,7 +2,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { isIP } from 'node:net';
 import { getServerConfig } from '../config/env.js';
-import { assertSafeOpenApiTarget } from './openapi.service.js';
+import { assertSafeOpenApiTarget, isUrlAllowedByBase } from './openapi.service.js';
 
 export interface OpenApiTryItOutInput {
 	targetUrl: string;
@@ -121,21 +121,7 @@ function acquireRateSlot(key: string): () => void {
 }
 
 function isBaseUrlWithin(candidate: URL, allowedBaseUrl: string): boolean {
-	let allowed: URL;
-	try {
-		allowed = new URL(allowedBaseUrl);
-	} catch {
-		return false;
-	}
-	if (allowed.protocol !== 'http:' && allowed.protocol !== 'https:') return false;
-	if (allowed.username || allowed.password) return false;
-	if (candidate.protocol !== 'http:' && candidate.protocol !== 'https:') return false;
-	if (candidate.username || candidate.password) return false;
-	if (candidate.origin !== allowed.origin) return false;
-	const allowedPath = allowed.pathname.replace(/\/+$/, '');
-	if (!allowedPath) return true;
-	const candidatePath = candidate.pathname.replace(/\/+$/, '');
-	return candidatePath === allowedPath || candidatePath.startsWith(`${allowedPath}/`);
+	return isUrlAllowedByBase(candidate, allowedBaseUrl);
 }
 
 /**
@@ -179,30 +165,65 @@ type PinnedLookupCallback = (
 	family?: number
 ) => void;
 
-export function createPinnedLookup(addresses: string[]) {
+export interface PinnedLookup {
+	(hostname: string, callback: PinnedLookupCallback): void;
+	(hostname: string, options: unknown, callback: PinnedLookupCallback): void;
+}
+
+export function createPinnedLookup(addresses: string[]): PinnedLookup {
 	const resolved = addresses
 		.map((address) => ({ address: address.trim(), family: isIP(address.trim()) }))
 		.filter((entry) => entry.family === 4 || entry.family === 6) as Array<{
 		address: string;
 		family: 4 | 6;
 	}>;
-	return (_hostname: string, options: unknown, callback: PinnedLookupCallback): void => {
+	return ((
+		_hostname: string,
+		optionsOrCallback: unknown,
+		maybeCallback?: PinnedLookupCallback
+	): void => {
+		const callback =
+			typeof optionsOrCallback === 'function'
+				? (optionsOrCallback as PinnedLookupCallback)
+				: maybeCallback;
+		if (!callback) return;
+		const options =
+			typeof optionsOrCallback === 'function' || optionsOrCallback === undefined
+				? {}
+				: optionsOrCallback;
+		const requestedFamily =
+			typeof options === 'number'
+				? options
+				: typeof options === 'object' && options !== null && 'family' in options
+					? Number((options as { family?: unknown }).family)
+					: 0;
 		const wantsAll =
 			typeof options === 'object' &&
 			options !== null &&
 			typeof (options as { all?: unknown }).all === 'boolean'
 				? Boolean((options as { all?: boolean }).all)
 				: false;
-		if (resolved.length === 0) {
-			callback(new Error('No pinned addresses available'), '');
+		const candidates =
+			requestedFamily === 4 || requestedFamily === 6
+				? resolved.filter((entry) => entry.family === requestedFamily)
+				: resolved;
+		if (candidates.length === 0) {
+			callback(
+				new Error(
+					requestedFamily === 4 || requestedFamily === 6
+						? `No pinned IPv${requestedFamily} addresses available`
+						: 'No pinned addresses available'
+				),
+				''
+			);
 			return;
 		}
 		if (wantsAll) {
-			callback(null, resolved);
+			callback(null, candidates);
 			return;
 		}
-		callback(null, resolved[0]!.address, resolved[0]!.family);
-	};
+		callback(null, candidates[0]!.address, candidates[0]!.family);
+	}) as PinnedLookup;
 }
 
 export function performPinnedHttpRequest(

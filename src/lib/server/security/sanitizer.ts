@@ -112,57 +112,87 @@ function sanitizeDataAttributes(attribs: Record<string, string>): Record<string,
 }
 
 const PUBLIC_ASSET_PATH_RE =
-	/^\/_api\/assets\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+	/^\/_api\/assets\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const PUBLIC_KROKI_PATH_RE = /^\/_api\/diagrams\/kroki\/[a-z0-9-]+\/[A-Za-z0-9_\-=]+$/;
+
+function isHttpSchemeUrl(raw: string): boolean {
+	return /^https?:\/\//i.test(raw);
+}
+
+function hasNonHttpScheme(raw: string): boolean {
+	return /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw) && !isHttpSchemeUrl(raw);
+}
 
 function normalizePublicPath(raw: string): string | null {
 	const trimmed = raw.trim();
 	if (!trimmed) return null;
-	if (trimmed.startsWith('//') || trimmed.startsWith('\\')) return null;
-	let candidate = trimmed;
-	if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(candidate)) {
-		if (!/^https?:\/\//i.test(candidate)) return null;
+	if (hasNonHttpScheme(trimmed)) return null;
+	if (!isHttpSchemeUrl(trimmed) && (trimmed.startsWith('//') || trimmed.startsWith('\\'))) {
+		return null;
+	}
+	// Reject raw path separators/backslashes and control bytes rather than
+	// silently normalizing them into a different route.
+	if (trimmed.includes('\\') || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+	let pathname = '';
+	try {
+		pathname = isHttpSchemeUrl(trimmed)
+			? new URL(trimmed).pathname
+			: new URL(trimmed, 'https://public.invalid').pathname;
+	} catch {
+		return null;
+	}
+	if (/%2f|%5c/i.test(pathname) || pathname.includes('\\')) return null;
+	for (let pass = 0; pass < 4; pass += 1) {
+		let decoded: string;
 		try {
-			candidate = new URL(candidate).pathname;
+			decoded = decodeURIComponent(pathname);
 		} catch {
 			return null;
 		}
-	} else {
+		if (decoded === pathname) break;
+		if (
+			decoded.startsWith('//') ||
+			decoded.includes('\\') ||
+			/%2f|%5c/i.test(decoded) ||
+			/[\u0000-\u001f\u007f]/.test(decoded)
+		) {
+			return null;
+		}
 		try {
-			candidate = new URL(candidate, 'https://public.invalid').pathname;
+			pathname = new URL(decoded, 'https://public.invalid').pathname;
 		} catch {
 			return null;
 		}
 	}
-	for (let pass = 0; pass < 3; pass += 1) {
-		let decoded = candidate;
-		try {
-			decoded = decodeURIComponent(candidate);
-		} catch {
-			// Keep undecoded; invalid escapes cannot bypass URL normalization below.
-		}
-		decoded = decoded.replace(/\\/g, '/');
-		try {
-			candidate = new URL(decoded, 'https://public.invalid').pathname;
-		} catch {
-			return null;
-		}
+	if (pathname.startsWith('//') || pathname.includes('\\') || /[\u0000-\u001f\u007f]/.test(pathname)) {
+		return null;
 	}
-	return candidate;
+	return pathname;
 }
 
 function isAllowedPublicInternalPath(pathname: string): boolean {
 	return PUBLIC_ASSET_PATH_RE.test(pathname) || PUBLIC_KROKI_PATH_RE.test(pathname);
 }
 
+function getPublicAssetId(raw: string): string | null {
+	const normalized = normalizePublicPath(raw);
+	if (!normalized) return null;
+	const match = PUBLIC_ASSET_PATH_RE.exec(normalized);
+	return match ? normalized.slice('/_api/assets/'.length) : null;
+}
+
 /**
  * Resolve root-relative/relative/absolute URLs before checking reserved internal
- * routes, so tricks like /docs/../_edit/x, /%5Fedit/x or https://site/_edit
- * are filtered while public asset/Kroki paths remain allowed in public docs.
+ * routes, so tricks like /docs/../_edit/x, /%5Fedit/x, %2f/%5c encoded paths,
+ * backslashes, and absolute same-origin admin URLs are filtered while public
+ * asset/Kroki paths remain allowed in public docs.
  */
 export function isBlockedInternalPublicPath(raw: string): boolean {
-	const normalized = normalizePublicPath(raw);
-	if (!normalized) return false;
+	const trimmed = raw.trim();
+	if (!trimmed) return false;
+	if (hasNonHttpScheme(trimmed)) return false;
+	const normalized = normalizePublicPath(trimmed);
+	if (!normalized) return true;
 	if (normalized === '/_' || normalized.startsWith('/_')) {
 		return !isAllowedPublicInternalPath(normalized);
 	}
@@ -171,12 +201,19 @@ export function isBlockedInternalPublicPath(raw: string): boolean {
 
 export interface SanitizeRenderedHtmlOptions {
 	publicDocs?: boolean;
+	workspaceSlug?: string;
 }
 
 export function sanitizeRenderedHtml(
 	dirtyHtml: string,
 	options: SanitizeRenderedHtmlOptions = {}
 ): string {
+	const rewritePublicAsset = (raw: string): string | null => {
+		if (!options.publicDocs || !options.workspaceSlug) return null;
+		const assetId = getPublicAssetId(raw);
+		if (!assetId) return null;
+		return `/w/${encodeURIComponent(options.workspaceSlug)}/_assets/${assetId}`;
+	};
 	return sanitizeHtml(dirtyHtml, {
 		parser: {
 			lowerCaseAttributeNames: false
@@ -207,6 +244,16 @@ export function sanitizeRenderedHtml(
 			}),
 			a: (tagName, attribs) => {
 				const href = (attribs.href ?? '').trim();
+				const publicAsset = rewritePublicAsset(href);
+				if (publicAsset) {
+					return {
+						tagName,
+						attribs: {
+							...attribs,
+							href: publicAsset
+						}
+					};
+				}
 				if (options.publicDocs && isBlockedInternalPublicPath(href)) {
 					return { tagName: 'span', attribs: {} };
 				}
@@ -223,6 +270,16 @@ export function sanitizeRenderedHtml(
 			},
 			img: (tagName, attribs) => {
 				const src = (attribs.src ?? '').trim();
+				const publicAsset = rewritePublicAsset(src);
+				if (publicAsset) {
+					return {
+						tagName,
+						attribs: {
+							...attribs,
+							src: publicAsset
+						}
+					};
+				}
 				if (options.publicDocs && isBlockedInternalPublicPath(src)) {
 					return {
 						tagName,

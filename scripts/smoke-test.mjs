@@ -4,6 +4,7 @@
 // resets the test DB back to the seeded baseline (via phase1-live spec).
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -39,6 +40,7 @@ let lastAuthCookieHeader = '';
 let serverProcess = null;
 let serverLogs = '';
 let assetsDir = '';
+let krokiServer = null;
 
 function log(message) {
   console.log(`[smoke] ${message}`);
@@ -151,12 +153,30 @@ function encodeRemoteArg(value) {
 async function main() {
   await truncatePublicTables();
   assetsDir = await mkdtemp(path.join(os.tmpdir(), 'lolobase-smoke-assets-'));
+  krokiServer = http.createServer((_request, response) => {
+    response.writeHead(200, { 'content-type': 'image/svg+xml' });
+    response.end(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40">' +
+        '<style>#smoke rect{fill:#ECECFF;stroke:#9370DB;stroke-width:1px;}' +
+        '#smoke text{fill:#333333;}</style>' +
+        '<script>alert(1)</script>' +
+        '<rect id="smoke" width="40" height="20" fill="#ECECFF" stroke="#9370DB" />' +
+        '<text x="5" y="15" fill="#333333">Kroki</text></svg>'
+    );
+  });
+  await new Promise((resolve, reject) => {
+    krokiServer.once('error', reject);
+    krokiServer.listen(0, '127.0.0.1', resolve);
+  });
+  const krokiPort = krokiServer.address().port;
+  const fakeKrokiUrl = `http://127.0.0.1:${krokiPort}`;
   const port = await getFreePort();
   const base = `http://127.0.0.1:${port}`;
   const env = {
     ...process.env,
     DATABASE_URL: databaseUrl,
     WIKI_ASSETS_DIR: assetsDir,
+    WIKI_KROKI_URL: fakeKrokiUrl,
     HOST: '127.0.0.1',
     PORT: String(port),
     ORIGIN: base,
@@ -364,12 +384,14 @@ async function main() {
 
   // 5. Asset multipart upload + secured download headers.
   let uploadedAsset = null;
+  let unreferencedAsset = null;
+  const smokePngBytes = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89
+  ]);
   await check('asset multipart upload/download headers', async () => {
-    const pngBytes = Buffer.from([
-      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
-      0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
-      0x89
-    ]);
+    const pngBytes = smokePngBytes;
     const form = new FormData();
     form.append('file', new Blob([pngBytes], { type: 'image/png' }), 'smoke.png');
     const uploadResponse = await fetch(`${base}/_api/assets`, {
@@ -380,6 +402,20 @@ async function main() {
     assert(uploadResponse.status === 201, `asset upload expected 201, got ${uploadResponse.status}`);
     uploadedAsset = await uploadResponse.json();
     assert(uploadedAsset.id && uploadedAsset.mimeType === 'image/png', 'unexpected asset response');
+
+    const unreferencedForm = new FormData();
+    unreferencedForm.append('file', new Blob([pngBytes], { type: 'image/png' }), 'unreferenced.png');
+    const unreferencedUpload = await fetch(`${base}/_api/assets`, {
+      method: 'POST',
+      headers: { Cookie: authCookie },
+      body: unreferencedForm
+    });
+    assert(
+      unreferencedUpload.status === 201,
+      `unreferenced asset upload expected 201, got ${unreferencedUpload.status}`
+    );
+    unreferencedAsset = await unreferencedUpload.json();
+    assert(unreferencedAsset.id, 'unreferenced asset response missing id');
 
     const download = await fetch(`${base}${uploadedAsset.url}`, {
       headers: { Cookie: authCookie }
@@ -542,6 +578,12 @@ async function main() {
         '',
         '<Accordion title="Smoke FAQ">Accordion body</Accordion>',
         '',
+        `![Smoke asset](/_api/assets/${uploadedAsset.id})`,
+        '',
+        '```graphviz',
+        'a -> b',
+        '```',
+        '',
         '{{snippet:smoke-snippet}}'
       ].join('\n'),
       tags: [],
@@ -683,6 +725,89 @@ async function main() {
     }
     assert(!mdxHtml.includes('<script>alert(1)'), 'MDX docs page leaked raw script tag');
     assert(!mdxHtml.includes('javascript:alert(1)'), 'MDX docs page leaked javascript: href');
+    assert(
+      mdxHtml.includes(`/w/default/_assets/${uploadedAsset.id}`),
+      'public docs page missing workspace-scoped asset URL'
+    );
+    assert(
+      !mdxHtml.includes(`src="/_api/assets/${uploadedAsset.id}"`),
+      'public docs page still exposed internal asset URL'
+    );
+    assert(
+      mdxHtml.includes('/_api/diagrams/kroki/graphviz/'),
+      'public docs page missing Kroki diagram URL'
+    );
+
+    // Anonymous public asset/Kroki reads: only referenced public assets are readable.
+    const publicAssetResponse = await fetch(
+      `${base}/w/default/_assets/${uploadedAsset.id}`
+    );
+    assert(
+      publicAssetResponse.status === 200,
+      `anonymous public asset expected 200, got ${publicAssetResponse.status}`
+    );
+    assert(
+      publicAssetResponse.headers.get('content-security-policy') === "default-src 'none'; sandbox",
+      'public asset CSP header missing'
+    );
+    assert(
+      publicAssetResponse.headers.get('x-content-type-options') === 'nosniff',
+      'public asset nosniff missing'
+    );
+    assert(
+      publicAssetResponse.headers.get('content-type') === 'image/png',
+      `public asset content-type unexpected: ${publicAssetResponse.headers.get('content-type')}`
+    );
+    assert(
+      /^inline;/i.test(publicAssetResponse.headers.get('content-disposition') || ''),
+      'public asset should inline safe image'
+    );
+    assert(
+      Buffer.from(await publicAssetResponse.arrayBuffer()).equals(smokePngBytes),
+      'public asset bytes differ from upload'
+    );
+
+    const unreferencedPublicAsset = await fetch(
+      `${base}/w/default/_assets/${unreferencedAsset.id}`
+    );
+    assert(
+      unreferencedPublicAsset.status === 404,
+      `unreferenced public asset expected 404, got ${unreferencedPublicAsset.status}`
+    );
+    const internalAssetAnon = await fetch(`${base}${uploadedAsset.url}`);
+    assert(
+      internalAssetAnon.status === 401,
+      `anonymous internal asset route expected 401, got ${internalAssetAnon.status}`
+    );
+    const wrongWorkspaceAsset = await fetch(
+      `${base}/w/docs-other/_assets/${uploadedAsset.id}`
+    );
+    assert(
+      wrongWorkspaceAsset.status === 404,
+      `wrong-workspace public asset expected 404, got ${wrongWorkspaceAsset.status}`
+    );
+
+    const anonymousKroki = await fetch(`${base}/_api/diagrams/kroki/graphviz/abc123`);
+    assert(
+      anonymousKroki.status === 200,
+      `anonymous Kroki render expected 200, got ${anonymousKroki.status}`
+    );
+    assert(
+      anonymousKroki.headers.get('content-security-policy') === "default-src 'none'; sandbox",
+      'Kroki response CSP missing'
+    );
+    assert(
+      anonymousKroki.headers.get('x-content-type-options') === 'nosniff',
+      'Kroki response nosniff missing'
+    );
+    assert(
+      (anonymousKroki.headers.get('content-type') || '').includes('image/svg+xml'),
+      'Kroki response content-type unexpected'
+    );
+    const anonymousKrokiSvg = await anonymousKroki.text();
+    assert(anonymousKrokiSvg.includes('<svg'), 'Kroki response missing SVG');
+    assert(!anonymousKrokiSvg.includes('<script'), 'Kroki response leaked script tag');
+    assert(anonymousKrokiSvg.includes('#ECECFF'), 'Kroki response stripped safe style colors');
 
     const apiDocsResponse = await fetch(`${base}/w/default/smoke/api`);
     assert(apiDocsResponse.status === 200, `OpenAPI docs page expected 200, got ${apiDocsResponse.status}`);
@@ -870,6 +995,11 @@ try {
   fail('smoke bootstrap', error);
 } finally {
   stopServer();
+  if (krokiServer) {
+    krokiServer.closeAllConnections?.();
+    await new Promise((resolve) => krokiServer.close(() => resolve())).catch(() => undefined);
+    krokiServer = null;
+  }
   if (assetsDir) {
     await rm(assetsDir, { recursive: true, force: true }).catch(() => undefined);
   }

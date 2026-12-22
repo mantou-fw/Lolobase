@@ -276,7 +276,8 @@ describe('C-1 SVG/DOM hardening and Mermaid config', () => {
 				expect(rect, id).not.toBeNull();
 				expect(rect?.getAttribute('fill'), id).toBeNull();
 			}
-			expect(root.querySelector('text')?.textContent).toBe('hello');
+			expect(root.textContent).toContain('bad link');
+			expect(root.textContent).toContain('hello');
 			for (const element of root.querySelectorAll('*')) {
 				for (const attribute of [...element.attributes]) {
 					expect(attribute.name.toLowerCase().startsWith('on')).toBe(false);
@@ -288,6 +289,144 @@ describe('C-1 SVG/DOM hardening and Mermaid config', () => {
 			}
 		} finally {
 			await window.close();
+		}
+	});
+
+	it('preserves safe Mermaid style rules/inline styles and unwraps clickable labels', async () => {
+		const payload = `<svg xmlns="http://www.w3.org/2000/svg">
+			<style>
+				#diagram .node rect, #diagram .node polygon { fill: #ECECFF; stroke: #9370DB; stroke-width: 1px; }
+				#diagram .label text { fill: #333333; color: #333333; font-family: "Trebuchet MS", Arial, sans-serif; }
+				@import url(https://evil.example/style.css);
+				#bad { fill: url(https://evil.example/x.svg); background: url(http://evil.example); }
+				#expr { fill: expression(alert(1)); behavior: url(x.htc); -moz-binding: url(y.xml); }
+				#js { fill: javascript:alert(1); stroke: data:image/svg+xml,AAAA; }
+				&lt;/style&gt;&lt;script&gt;alert(99)&lt;/script&gt;
+			</style>
+			<a href="javascript:alert(1)" onclick="alert(2)"><text class="label" style="fill: #333333; stroke: #9370DB; stroke-width: 1px; background: url(http://evil.example); fill: expression(alert(1));">Click label</text></a>
+			<rect id="safe" width="10" height="10" style="fill: #ECECFF; stroke: #9370DB; opacity: 0.9; position: absolute; filter: url(https://evil.example)" />
+			<rect id="unsafe-style" width="1" height="1" style="fill: url(http://evil.example); stroke: javascript:alert(1)" />
+		</svg>`;
+
+		const window = new Window();
+		try {
+			const parsed = new window.DOMParser().parseFromString(payload, 'image/svg+xml');
+			const root = parsed.documentElement;
+			hardenSvgElement(root as unknown as Element);
+
+			expect(root.querySelector('a')).toBeNull();
+			const text = root.querySelector('text.label');
+			expect(text).not.toBeNull();
+			expect(text?.textContent).toBe('Click label');
+			expect(text?.getAttribute('style')).toBe('fill: #333333; stroke: #9370DB; stroke-width: 1px');
+
+			const safeRect = root.querySelector('#safe');
+			expect(safeRect?.getAttribute('style')).toContain('fill: #ECECFF');
+			expect(safeRect?.getAttribute('style')).toContain('stroke: #9370DB');
+			expect(safeRect?.getAttribute('style')).toContain('opacity: 0.9');
+			expect(safeRect?.getAttribute('style')).not.toContain('position');
+			expect(safeRect?.getAttribute('style')).not.toContain('filter');
+			expect(root.querySelector('#unsafe-style')?.getAttribute('style')).toBeNull();
+
+			const styleText = root.querySelector('style')?.textContent ?? '';
+			expect(styleText).toContain('fill: #ECECFF');
+			expect(styleText).toContain('stroke: #9370DB');
+			expect(styleText).toContain('fill: #333333');
+			expect(styleText).toContain('font-family: "Trebuchet MS", Arial, sans-serif');
+			for (const forbidden of [
+				'@import',
+				'@keyframes',
+				'url(http',
+				'url(https',
+				'url(#bad',
+				'expression',
+				'javascript:',
+				'data:',
+				'behavior',
+				'-moz-binding',
+				'</style',
+				'<script'
+			]) {
+				expect(styleText.toLowerCase()).not.toContain(forbidden.toLowerCase());
+			}
+			expect(root.querySelector('script')).toBeNull();
+		} finally {
+			await window.close();
+		}
+	});
+
+	it('preserves Mermaid real render colors, styles and labels after hardening', async () => {
+		const window = new Window({ url: 'http://localhost/' });
+		const keys = [
+			'window',
+			'document',
+			'DOMParser',
+			'XMLSerializer',
+			'Element',
+			'HTMLElement',
+			'SVGElement',
+			'Node',
+			'CSSStyleSheet',
+			'getComputedStyle',
+			'MutationObserver',
+			'ShadowRoot',
+			'DocumentFragment',
+			'Text',
+			'Comment',
+			'Event',
+			'CustomEvent',
+			'NodeFilter',
+			'SVGSVGElement'
+		] as const;
+		const previous = new Map<string, PropertyDescriptor | undefined>();
+		for (const key of keys) {
+			previous.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+			const value = key === 'window' ? window : (window as unknown as Record<string, unknown>)[key];
+			if (value !== undefined) {
+				Object.defineProperty(globalThis, key, {
+					value,
+					configurable: true,
+					writable: true
+				});
+			}
+		}
+		try {
+			const { default: mermaid } = await import('mermaid');
+			// happy-dom's DOMPurify integration returns empty SVG at securityLevel strict;
+			// use loose only to generate a genuine Mermaid SVG fixture, then harden it with
+			// the same production allowlist (production config is still verified as strict).
+			mermaid.initialize({
+				...MERMAID_INIT_OPTIONS,
+				securityLevel: 'loose'
+			});
+			const { svg } = await mermaid.render(
+				'mermaid-harden-test',
+				'flowchart LR\n  A[Hello] --> B[World]'
+			);
+			expect(svg.length).toBeGreaterThan(1000);
+			expect(svg).toContain('<style');
+			expect(svg).not.toMatch(/foreignObject/i);
+
+			const parsed = new window.DOMParser().parseFromString(svg, 'image/svg+xml');
+			const root = parsed.documentElement;
+			hardenSvgElement(root as unknown as Element);
+
+			const styleText = root.querySelector('style')?.textContent ?? '';
+			expect(styleText).toContain('.node rect');
+			expect(styleText).toMatch(/fill:\s*#ffffff/i);
+			expect(styleText).toMatch(/stroke:\s*#28253d/i);
+			expect(styleText).toMatch(/\.label text[^{]*\{[^}]*fill:\s*#28253d/i);
+			expect(styleText).not.toContain('@keyframes');
+			expect(root.querySelectorAll('rect').length).toBeGreaterThan(0);
+			expect(root.textContent).toContain('Hello');
+			expect(root.textContent).toContain('World');
+		} finally {
+			await window.close();
+			for (const key of keys) {
+				const descriptor = previous.get(key);
+				if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+				else Reflect.deleteProperty(globalThis, key);
+			}
 		}
 	});
 

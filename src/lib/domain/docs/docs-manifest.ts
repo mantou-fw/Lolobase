@@ -166,16 +166,14 @@ const manifestVersionObjectSchema = z
 			.trim()
 			.min(1)
 			.max(64)
-			.refine((value) => isValidSegment(normalizeSegment(value)), 'Version id must be a slug')
-			.transform((value) => normalizeSegment(value))
+			.refine(isManifestVersionId, 'Version id must be a lowercase slug')
 			.optional(),
 		slug: z
 			.string()
 			.trim()
 			.min(1)
 			.max(64)
-			.refine((value) => isValidSegment(normalizeSegment(value)), 'Version slug must be a slug')
-			.transform((value) => normalizeSegment(value))
+			.refine(isManifestVersionId, 'Version slug must be a lowercase slug')
 			.optional(),
 		label: z.string().trim().min(1).max(64).optional(),
 		name: z.string().trim().min(1).max(64).optional(),
@@ -204,11 +202,7 @@ const manifestVersionStringSchema = z
 	.trim()
 	.min(1)
 	.max(64)
-	.refine(
-		(value) => /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(value),
-		'Version must be a slug'
-	)
-	.transform((value) => normalizeSegment(value));
+	.refine(isManifestVersionId, 'Version must be a lowercase slug');
 
 const manifestVersionsSchema = z.preprocess((value) => {
 	if (value && typeof value === 'object' && !Array.isArray(value)) {
@@ -412,10 +406,14 @@ export const docsManifestSchema = z
 		for (const [index, version] of (manifest.versions ?? []).entries()) {
 			const id =
 				typeof version === 'string'
-					? normalizeSegment(version)
+					? version
 					: (version.id ??
 						version.slug ??
 						normalizeSegment(version.label ?? version.name ?? version.version ?? ''));
+			if (!isManifestVersionId(id)) {
+				addIssue(['versions', index], `Invalid version id: ${id || '(empty)'}`);
+				continue;
+			}
 			if (versionIds.has(id)) addIssue(['versions', index], `Duplicate version id: ${id}`);
 			versionIds.add(id);
 		}
@@ -595,8 +593,8 @@ export function getManifestVersions(manifest: DocsManifest): DocsManifestVersion
 	);
 	for (const raw of versions) {
 		if (typeof raw === 'string') {
-			const id = normalizeSegment(raw);
-			if (!id || seen.has(id)) continue;
+			const id = raw;
+			if (!isManifestVersionId(id) || seen.has(id)) continue;
 			seen.add(id);
 			normalized.push({
 				id,
@@ -608,7 +606,7 @@ export function getManifestVersions(manifest: DocsManifest): DocsManifestVersion
 		}
 		const id =
 			raw.id ?? raw.slug ?? normalizeSegment(raw.label ?? raw.name ?? raw.version ?? '');
-		if (!id || seen.has(id)) continue;
+		if (!isManifestVersionId(id) || seen.has(id)) continue;
 		seen.add(id);
 		normalized.push({
 			id,
@@ -666,6 +664,9 @@ export function isManifestPathExcluded(manifest: DocsManifest, pagePath: string)
 	return false;
 }
 
+const VERSION_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
 export function isManifestVersionId(value: string): boolean {
-	return Boolean(normalizeSegment(value)) && isValidSegment(normalizeSegment(value));
+	const trimmed = value.trim();
+	return trimmed.length > 0 && trimmed.length <= 64 && VERSION_SLUG_RE.test(trimmed);
 }

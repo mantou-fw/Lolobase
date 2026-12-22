@@ -199,7 +199,10 @@ function renderMarkdownHtml(
 		/<div\s+data-mdx-placeholder="([^"]+)"\s*><\/div>/g,
 		(full, key: string) => processed.tokens.get(key) ?? full
 	);
-	return sanitizeRenderedHtml(withComponents, { publicDocs: Boolean(options.publicDocs) });
+	return sanitizeRenderedHtml(withComponents, {
+		publicDocs: Boolean(options.publicDocs),
+		workspaceSlug: options.workspaceSlug
+	});
 }
 
 export function renderMarkdownDocument(

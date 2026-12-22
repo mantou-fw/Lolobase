@@ -830,6 +830,14 @@ function isPrivateOrReservedIpv6Bytes(bytes: number[]): boolean {
 	return false;
 }
 
+function looksLikeNonCanonicalIpv4(value: string): boolean {
+	const lower = value.trim().toLowerCase();
+	if (!lower || lower.includes(':') || lower.includes('%')) return false;
+	if (/^[0-9]+$/.test(lower)) return true;
+	if (/^0x[0-9a-f]+$/.test(lower)) return true;
+	return /^(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){1,3}$/.test(lower);
+}
+
 export function isPrivateOrReservedAddress(address: string): boolean {
 	let trimmed = address.trim();
 	if (trimmed.startsWith('[') && trimmed.endsWith(']')) trimmed = trimmed.slice(1, -1);
@@ -843,6 +851,8 @@ export function isPrivateOrReservedAddress(address: string): boolean {
 		const bytes = parseIpv6Address(trimmed);
 		return bytes ? isPrivateOrReservedIpv6Bytes(bytes) : true;
 	}
+	// Reject non-canonical legacy IPv4 forms (127.1, 2130706433, 0x7f000001, 0177.0.0.1).
+	if (looksLikeNonCanonicalIpv4(trimmed)) return true;
 	return false;
 }
 
@@ -864,6 +874,42 @@ function isBlockedHostname(hostname: string): boolean {
 	return false;
 }
 
+function normalizeAllowlistPath(rawPathname: string): string | null {
+	let current = rawPathname || '/';
+	if (!current.startsWith('/')) current = `/${current}`;
+	if (/[\u0000-\u001f\u007f\\]/.test(current) || /%2f|%5c/i.test(current)) return null;
+	for (let pass = 0; pass < 4; pass += 1) {
+		let decoded: string;
+		try {
+			decoded = decodeURIComponent(current);
+		} catch {
+			return null;
+		}
+		if (decoded === current) break;
+		if (
+			decoded.startsWith('//') ||
+			decoded.includes('\\') ||
+			/[\u0000-\u001f\u007f]/.test(decoded) ||
+			/%2f|%5c/i.test(decoded)
+		) {
+			return null;
+		}
+		current = decoded;
+	}
+	if (
+		!current.startsWith('/') ||
+		current.startsWith('//') ||
+		current.includes('\\') ||
+		/[\u0000-\u001f\u007f]/.test(current)
+	) {
+		return null;
+	}
+	const segments = current.split('/');
+	if (segments.some((segment) => segment === '.' || segment === '..')) return null;
+	const withoutTrailingSlash = current.replace(/\/+$/, '');
+	return withoutTrailingSlash || '/';
+}
+
 export function isUrlAllowedByBase(target: URL, baseUrl: string): boolean {
 	let base: URL;
 	try {
@@ -876,9 +922,11 @@ export function isUrlAllowedByBase(target: URL, baseUrl: string): boolean {
 	if (base.username || base.password) return false;
 	if (target.username || target.password) return false;
 	if (target.origin !== base.origin) return false;
-	const basePath = base.pathname.replace(/\/+$/, '');
-	if (!basePath) return true;
-	return target.pathname === basePath || target.pathname.startsWith(`${basePath}/`);
+	const basePath = normalizeAllowlistPath(base.pathname);
+	const targetPath = normalizeAllowlistPath(target.pathname);
+	if (!basePath || !targetPath) return false;
+	if (basePath === '/') return true;
+	return targetPath === basePath || targetPath.startsWith(`${basePath}/`);
 }
 
 export function validateOpenApiTryItOutTarget(
