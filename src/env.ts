@@ -66,5 +66,15 @@ export const variables = defineEnvVars({
 		public: false,
 		schema: optionalBoolean(true),
 		description: 'Whether pgvector embeddings/indexes are enabled (default: true)'
+	},
+	PUBLIC_SITE_URL: {
+		public: false,
+		schema: optionalString(''),
+		description: 'Public origin used for sitemap, canonical URLs, OpenGraph and Twitter metadata'
+	},
+	OPENAPI_ALLOWED_BASE_URLS: {
+		public: false,
+		schema: optionalString(''),
+		description: 'Comma-separated allowlist of base URLs permitted for optional OpenAPI Try-it-out server-side proxy'
 	}
 });

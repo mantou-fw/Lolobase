@@ -42,6 +42,10 @@ function mapRowToWorkspace(row: WorkspaceRow): WorkspaceSummary {
 		showDraftsInSidebar: row.showDraftsInSidebar,
 		requireApprovalForEdits: row.requireApprovalForEdits,
 		isDefault: row.isDefault,
+		docsManifest:
+			row.docsManifest && typeof row.docsManifest === 'object' && !Array.isArray(row.docsManifest)
+				? (row.docsManifest as Record<string, unknown>)
+				: {},
 		createdAt: row.createdAt.toISOString(),
 		updatedAt: row.updatedAt.toISOString()
 	};
@@ -128,6 +132,23 @@ export async function updateWorkspaceRecord(
 
 	if (!updated) throw new Error('Workspace not found');
 	return mapRowToWorkspace(updated);
+}
+
+export async function updateWorkspaceDocsManifest(
+	slug: string,
+	manifest: Record<string, unknown>,
+	now: string = new Date().toISOString()
+): Promise<Record<string, unknown> | null> {
+	const db = await getDb();
+	const [updated] = await db
+		.update(workspaces)
+		.set({ docsManifest: manifest, updatedAt: toDate(now) })
+		.where(eq(workspaces.slug, slug))
+		.returning({ docsManifest: workspaces.docsManifest });
+	if (!updated) return null;
+	return updated.docsManifest && typeof updated.docsManifest === 'object'
+		? (updated.docsManifest as Record<string, unknown>)
+		: {};
 }
 
 export async function deleteWorkspaceById(workspaceRecordId: string): Promise<void> {

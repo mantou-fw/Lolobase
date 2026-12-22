@@ -29,6 +29,13 @@
       "when": 1797911237115,
       "tag": "0003_qa_batch_a_constraints",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797915536855,
+      "tag": "0004_m3_workspace_docs_manifest",
+      "breakpoints": true
     }
   ]
 }

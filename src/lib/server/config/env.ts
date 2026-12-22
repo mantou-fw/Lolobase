@@ -6,7 +6,9 @@ import {
 	WIKI_ADMIN_PASSPHRASE,
 	WIKI_ASSETS_DIR,
 	WIKI_KROKI_URL,
-	WIKI_SESSION_SECRET
+	WIKI_SESSION_SECRET,
+	OPENAPI_ALLOWED_BASE_URLS,
+	PUBLIC_SITE_URL
 } from '$app/env/private';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
@@ -26,6 +28,8 @@ export interface ServerConfig {
 	pgPoolMax: number;
 	pgSslMode: PgSslMode;
 	pgvectorEnabled: boolean;
+	publicSiteUrl: string;
+	openApiAllowedBaseUrls: string[];
 }
 
 const FALLBACK_SESSION_SECRET_KEY = '__wikiFallbackSessionSecret' as const;
@@ -71,6 +75,33 @@ function resolvePgSslMode(rawValue: string | undefined, fallback: PgSslMode): Pg
 	return normalized && PG_SSL_MODES.includes(normalized) ? normalized : fallback;
 }
 
+function resolvePublicSiteUrl(): string {
+	const raw = process.env.PUBLIC_SITE_URL?.trim() || PUBLIC_SITE_URL?.trim() || process.env.ORIGIN?.trim() || '';
+	if (!raw) return 'http://localhost:3000';
+	try {
+		const parsed = new URL(raw);
+		if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return 'http://localhost:3000';
+		return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+	} catch {
+		return 'http://localhost:3000';
+	}
+}
+
+function resolveOpenApiAllowedBaseUrls(): string[] {
+	const raw = process.env.OPENAPI_ALLOWED_BASE_URLS?.trim() || OPENAPI_ALLOWED_BASE_URLS?.trim() || '';
+	return raw
+		.split(',')
+		.map((entry) => entry.trim())
+		.filter((entry) => {
+			try {
+				const parsed = new URL(entry);
+				return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && !parsed.username && !parsed.password;
+			} catch {
+				return false;
+			}
+		});
+}
+
 export function getServerConfig(): ServerConfig {
 	const rawAssetsDir = process.env.WIKI_ASSETS_DIR?.trim() || WIKI_ASSETS_DIR;
 	const rawSessionSecret = process.env.WIKI_SESSION_SECRET?.trim() || WIKI_SESSION_SECRET;
@@ -99,6 +130,8 @@ export function getServerConfig(): ServerConfig {
 		pgvectorEnabled: resolveBoolean(
 			process.env.PGVECTOR_ENABLED,
 			typeof PGVECTOR_ENABLED === 'boolean' ? PGVECTOR_ENABLED : true
-		)
+		),
+		publicSiteUrl: resolvePublicSiteUrl(),
+		openApiAllowedBaseUrls: resolveOpenApiAllowedBaseUrls()
 	};
 }

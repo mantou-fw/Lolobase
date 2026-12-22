@@ -156,3 +156,51 @@ export async function writeWorkspaceSettings(
 		updatedAt: now.toISOString()
 	};
 }
+
+/** Generic workspace-scoped JSON setting read (SQL stays in repository layer). */
+export async function readWorkspaceSettingValue(
+	workspaceSlug: string,
+	key: string
+): Promise<unknown> {
+	const workspace = await findWorkspaceBySlug(workspaceSlug);
+	if (!workspace) return null;
+	const db = await getDb();
+	const [row] = await db
+		.select({ value: settings.value })
+		.from(settings)
+		.where(and(eq(settings.workspaceId, workspace.id), eq(settings.key, key)))
+		.limit(1);
+	return row?.value ?? null;
+}
+
+/** Generic workspace-scoped JSON setting upsert (SQL stays in repository layer). */
+export async function writeWorkspaceSettingValue(
+	workspaceSlug: string,
+	key: string,
+	value: Record<string, unknown>
+): Promise<void> {
+	const workspace = await findWorkspaceBySlug(workspaceSlug);
+	if (!workspace) throw new Error(`Workspace "${workspaceSlug}" not found`);
+	const now = new Date();
+	await withTx(async (tx) => {
+		const [updated] = await tx
+			.update(workspaces)
+			.set({ updatedAt: now })
+			.where(and(eq(workspaces.id, workspace.id), eq(workspaces.slug, workspace.slug)))
+			.returning({ id: workspaces.id });
+		if (!updated) throw new Error(`Workspace "${workspaceSlug}" not found`);
+		await tx
+			.insert(settings)
+			.values({
+				workspaceId: workspace.id,
+				key,
+				value,
+				createdAt: now,
+				updatedAt: now
+			})
+			.onConflictDoUpdate({
+				target: [settings.workspaceId, settings.key],
+				set: { value, updatedAt: now }
+			});
+	});
+}

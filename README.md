@@ -32,6 +32,13 @@
 - **Version History, Tags, Local Assets & JSON Backups** (`/_history/<path>`, `/_tags`, `/_assets`, `/_settings`).
 - **Kanban Boards & Tasks** (`/_kanban`) — Keyed columns, fractional-rank task ordering with transactional moves/rebalance, checklists, due dates, and note extraction.
 
+### Public Docs Mode, docs.json Manifest, Safe MDX, OpenAPI & SEO
+- **Clean public Docs layout** - `/w/<workspace>/...` renders a read-only docs experience with manifest-driven sidebar navigation, versions, right-hand TOC, breadcrumbs, light/dark toggle, canonical/OpenGraph/Twitter metadata and cache headers. Only `visibility=public` + published + non-excluded pages are exposed; private/workspace/draft/missing paths return a uniform `404`. Internal `_edit`, `_reviews`, `_kanban`, `_notes`, `_rbac`, `_tokens` routes stay protected and are never rendered in public docs.
+- **`docs.json` manifest** - Per-workspace JSONB manifest (`workspaces.docs_manifest`, migration `0004`) validated with Zod, imported/exported via permission-scoped remote commands (`workspaces:manage`). Supports branding (name/logo/hex colors/mode), navigation groups/tabs, versions, safe relative redirects (308), `exclude` rules, and OpenAPI sources.
+- **Safe MDX components + reusable snippets** - `Callout`, `Steps`, `Tabs`, `CodeGroup`, `CardGroup`, `Accordion` and `<Snippet>` / `{{snippet:name}}` render through the server-side sanitizer/whitelist; unknown components and malicious props/raw HTML safely degrade or strip. Snippets are managed via permission-scoped remote commands.
+- **Offline OpenAPI 3.x rendering** - JSON/YAML OpenAPI parser with `$ref` resolution/cycle guards renders endpoint groups, parameters, request/response schemas and cURL/JavaScript/Python examples. Optional Try-it-out is disabled unless explicitly configured; its server-side proxy enforces an allowlist, blocks localhost/private/reserved IPs and credentials, rejects redirects, and caps timeout/body size.
+- **SEO outputs** - Dynamic `/sitemap.xml` (public + published + non-excluded pages, absolute `PUBLIC_SITE_URL`/`ORIGIN` URLs) and hardened `static/robots.txt` disallowing internal routes while pointing at the sitemap.
+
 ### Agent-Ready Public Documentation (`/llms.txt`, `/llms-full.txt`, `/skill.md`, `/w/<workspace>/<path>.md`)
 - **Unauthenticated, read-only endpoints** - Expose **only `visibility=public` pages** from a single workspace (default workspace unless a valid `?workspace=<slug>` is provided), with no private/internal metadata or secrets and public `Cache-Control` headers.
 - **Mintlify-style discovery** - `GET /llms.txt` returns a Markdown link index (titles, canonical `.md` URLs, descriptions), `GET /llms-full.txt` returns merged full Markdown for the workspace, `GET /skill.md` returns product capabilities + API/MCP usage guide, and `GET /w/<workspace>/<path>.md` returns raw Markdown for a single public page (all non-public/missing pages return a uniform `404`).
@@ -159,6 +166,8 @@ All secrets are strictly **server-only** (`src/env.ts` → `$app/env/private`) a
 | `WIKI_ADMIN_PASSPHRASE` | *(empty / disabled)* | Optional additional edit-lock passphrase |
 | `WIKI_KROKI_URL` | `https://kroki.io` | Server-only Kroki / PlantUML rendering endpoint |
 | `HOST` / `PORT` / `ORIGIN` | `127.0.0.1` / `3000` / `http://$HOST:$PORT` | Production Node server bind & SvelteKit origin |
+| `PUBLIC_SITE_URL` | *(empty; falls back to `ORIGIN` or `http://localhost:3000`)* | Public origin used for sitemap, canonical, OpenGraph/Twitter URLs |
+| `OPENAPI_ALLOWED_BASE_URLS` | *(empty)* | Comma-separated http(s) base URL allowlist for optional OpenAPI Try-it-out server-side proxy |
 
 ---
 
@@ -211,6 +220,13 @@ curl -s http://127.0.0.1:5173/w/default/<page/path>.md
 ```
 
 These endpoints only expose `visibility=public` pages in one workspace (`?workspace=<slug>` supported, defaulting safely to `default`); private, workspace-only, cross-workspace, or missing raw `.md` pages return `404`.
+
+---
+
+
+### Public Docs Mode & `docs.json`
+
+Public docs pages live at `/w/<workspace>/<path>` and raw Markdown at `/w/<workspace>/<path>.md`. A workspace manifest can be imported/exported with the `importDocsManifestCommand` / `exportDocsManifest` remote functions (requires `workspaces:manage`). See `docs/smoke-test.md` for the Phase 5 smoke checklist (manifest import/export, MDX/XSS, OpenAPI, sitemap, robots, OG meta).
 
 ---
 

@@ -1,4 +1,4 @@
-import { AGENT_API_ENDPOINTS, buildWikiKbSkillMarkdown } from '../../domain/mcp/mcp-guide.js';
+import { AGENT_API_ENDPOINTS, buildWikiKbSkillMarkdown, type AgentApiEndpoint } from '../../domain/mcp/mcp-guide.js';
 import {
 	createTaskSchema,
 	moveTaskSchema,
@@ -34,6 +34,8 @@ import {
 	listPageSummaries,
 	updatePage
 } from '../services/page.service.js';
+import { getWorkspaceDocsManifest } from '../services/docs-manifest.service.js';
+import { parseOpenApiDocument } from '../services/openapi.service.js';
 import { searchPages } from '../services/search.service.js';
 import { listTagsWithCounts } from '../services/tag.service.js';
 import type { AuthenticatedMcpContext } from '../services/mcp-token.service.js';
@@ -283,7 +285,40 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		requiredScopes: ['mcp:read'],
 		requiredPermissions: ['mcp:use'],
 		inputSchema: { type: 'object', properties: {} },
-		execute: async () => AGENT_API_ENDPOINTS
+		execute: async (ctx) => {
+			const endpoints: AgentApiEndpoint[] = [...AGENT_API_ENDPOINTS];
+			try {
+				const manifest = await getWorkspaceDocsManifest(ctx.workspaceId);
+				const openapi = manifest.openapi;
+				if (openapi) {
+					const inputs: Array<string | Record<string, unknown>> = [];
+					const direct = openapi.content ?? openapi.spec;
+					if (direct !== undefined) inputs.push(direct);
+					for (const source of Object.values(openapi.sources ?? {})) {
+						const content = source.content ?? source.spec;
+						if (content !== undefined) inputs.push(content);
+					}
+					const seen = new Set(endpoints.map((item) => `${item.method} ${item.path}`));
+					for (const input of inputs) {
+						const summary = parseOpenApiDocument(input);
+						for (const operation of summary.operations) {
+							const key = `${operation.method} ${operation.path}`;
+							if (seen.has(key)) continue;
+							seen.add(key);
+							endpoints.push({
+								method: operation.method,
+								path: operation.path,
+								description: operation.summary || operation.description || 'OpenAPI operation',
+								auth: 'none'
+							});
+						}
+					}
+				}
+			} catch {
+				// Malformed OpenAPI config should not break the endpoint listing tool.
+			}
+			return endpoints;
+		}
 	},
 	{
 		name: 'list_tags',

@@ -520,6 +520,211 @@ async function main() {
     );
   });
 
+  // 6c. Phase 5: public Docs mode, docs.json manifest, MDX whitelist, snippets, OpenAPI, SEO.
+  await check('Phase 5 public Docs mode + manifest/MDX/OpenAPI/SEO', async () => {
+    const nowIso = new Date().toISOString();
+    void nowIso;
+    await callRemote('pages', 'createPageCommand', {
+      path: 'smoke/mdx-page',
+      title: 'Smoke MDX Components',
+      description: 'Safe MDX component + snippet rendering',
+      icon: '',
+      content: [
+        '# Smoke MDX',
+        '',
+        '<Callout type="warning" title="Smoke Callout">Callout body <script>alert(1)</script></Callout>',
+        '',
+        '<Steps><Step title="First">Step one body</Step></Steps>',
+        '',
+        '<Tabs labels="One,Two"><Tab label="One">Tab one</Tab></Tabs>',
+        '',
+        '<CardGroup><Card title="Safe Card" href="/w/default/smoke/postgresql">Card body</Card><Card title="Bad Card" href="javascript:alert(1)">Bad body</Card></CardGroup>',
+        '',
+        '<Accordion title="Smoke FAQ">Accordion body</Accordion>',
+        '',
+        '{{snippet:smoke-snippet}}'
+      ].join('\n'),
+      tags: [],
+      publishState: 'published',
+      reason: 'Phase 5 smoke MDX fixture'
+    });
+    await callRemote('pages', 'createPageCommand', {
+      path: 'smoke/api',
+      title: 'Smoke API Reference',
+      description: 'OpenAPI rendered API doc',
+      icon: '',
+      content: '# Smoke API Reference\n\nOpenAPI content below.',
+      tags: [],
+      publishState: 'published',
+      reason: 'Phase 5 smoke OpenAPI fixture'
+    });
+    await callRemote('pages', 'createPageCommand', {
+      path: 'smoke/excluded',
+      title: 'Smoke Excluded Page',
+      description: 'Excluded from public docs navigation',
+      icon: '',
+      content: '# Excluded\n\nEXCLUDED_SMOKE_CONTENT',
+      tags: [],
+      publishState: 'published',
+      reason: 'Phase 5 smoke exclude fixture'
+    });
+
+    const smokePool = new Pool({ connectionString: databaseUrl });
+    try {
+      await smokePool.query(
+        `UPDATE pages SET visibility = 'public'
+         WHERE slug = ANY($1::text[])
+           AND workspace_id = (SELECT id FROM workspaces WHERE slug = 'default')`,
+        [['smoke/mdx-page', 'smoke/api', 'smoke/excluded']]
+      );
+    } finally {
+      await smokePool.end();
+    }
+
+    await callRemote('docs', 'saveDocsSnippetCommand', {
+      name: 'smoke-snippet',
+      title: 'Smoke Snippet',
+      content: 'SNIPPET_SMOKE_CONTENT **bold**'
+    });
+
+    const openApiYaml = [
+      'openapi: 3.0.3',
+      'info:',
+      '  title: Smoke API',
+      '  version: 1.0.0',
+      'paths:',
+      '  /smoke-pets:',
+      '    get:',
+      '      summary: List smoke pets',
+      '      responses:',
+      "        '200':",
+      '          description: OK'
+    ].join('\n');
+
+    const savedManifest = await callRemote('docs', 'importDocsManifestCommand', {
+      manifest: {
+        name: 'Smoke Docs Site',
+        branding: {
+          name: 'Smoke Docs Site',
+          logo: '/favicon.svg',
+          colors: { primary: '#123456', accent: '#abcdef' }
+        },
+        theme: { mode: 'light' },
+        navigation: {
+          groups: [
+            {
+              group: 'Smoke Guides',
+              pages: ['smoke/postgresql', 'smoke/mdx-page', 'smoke/excluded']
+            }
+          ]
+        },
+        versions: [
+          { id: 'v1', label: 'v1', default: true },
+          { id: 'v2', label: 'v2' }
+        ],
+        redirects: { 'smoke/old': 'smoke/postgresql' },
+        exclude: ['smoke/excluded'],
+        openapi: {
+          page: 'smoke/api',
+          content: openApiYaml,
+          tryItOut: false
+        }
+      }
+    });
+    assert(savedManifest?.branding?.name === 'Smoke Docs Site', 'docs.json manifest import failed');
+    const exportedManifest = await callRemote('docs', 'exportDocsManifest', undefined);
+    assert(exportedManifest?.name === 'Smoke Docs Site', 'docs.json manifest export mismatch');
+
+    const docsResponse = await fetch(`${base}/w/default/smoke/postgresql`);
+    assert(docsResponse.status === 200, `public docs page expected 200, got ${docsResponse.status}`);
+    const docsHtml = await docsResponse.text();
+    assert(/public/i.test(docsResponse.headers.get('cache-control') || ''), 'public docs page missing cache-control');
+    assert(docsHtml.includes('Smoke Docs Site'), 'public docs page missing manifest branding');
+    assert(docsHtml.includes('Smoke Guides'), 'public docs page missing manifest navigation group');
+    assert(docsHtml.includes('#123456'), 'public docs page missing manifest theme color');
+    assert(docsHtml.includes('rel="canonical"'), 'public docs page missing canonical link');
+    assert(docsHtml.includes('property="og:title"'), 'public docs page missing og:title');
+    assert(docsHtml.includes('property="og:type" content="article"'), 'public docs page missing og:type article');
+    assert(docsHtml.includes('name="twitter:card"'), 'public docs page missing twitter card');
+    for (const internal of ['/_edit', '/_reviews', '/_kanban', '/_notes', '/_rbac', '/_tokens', '/_settings']) {
+      assert(!docsHtml.includes(internal), `public docs page leaked internal route ${internal}`);
+    }
+    const docsAuthResponse = await get('/w/default/smoke/postgresql');
+    assert(docsAuthResponse.status === 200, 'authenticated public docs page expected 200');
+    const docsAuthHtml = await docsAuthResponse.text();
+    assert(!docsAuthHtml.includes('/_edit'), 'authenticated public docs page rendered internal admin action');
+    assert(!docsAuthHtml.includes('/_tokens'), 'authenticated public docs page rendered token admin action');
+
+    const mdxResponse = await fetch(`${base}/w/default/smoke/mdx-page`);
+    assert(mdxResponse.status === 200, `MDX docs page expected 200, got ${mdxResponse.status}`);
+    const mdxHtml = await mdxResponse.text();
+    for (const marker of ['mdx-callout', 'mdx-steps', 'mdx-tabs', 'mdx-card-group', 'mdx-accordion', 'SNIPPET_SMOKE_CONTENT']) {
+      assert(mdxHtml.includes(marker), `MDX docs page missing ${marker}`);
+    }
+    assert(!mdxHtml.includes('<script>alert(1)'), 'MDX docs page leaked raw script tag');
+    assert(!mdxHtml.includes('javascript:alert(1)'), 'MDX docs page leaked javascript: href');
+
+    const apiDocsResponse = await fetch(`${base}/w/default/smoke/api`);
+    assert(apiDocsResponse.status === 200, `OpenAPI docs page expected 200, got ${apiDocsResponse.status}`);
+    const apiDocsHtml = await apiDocsResponse.text();
+    for (const marker of ['Smoke API', '/smoke-pets', 'openapi-operation', 'cURL', 'JavaScript', 'Python']) {
+      assert(apiDocsHtml.includes(marker), `OpenAPI docs page missing ${marker}`);
+    }
+
+    for (const missingPath of [
+      '/w/default/smoke/excluded',
+      '/w/default/smoke/private-page',
+      '/w/default/home',
+      '/w/no-such-workspace/smoke/postgresql'
+    ]) {
+      const response = await fetch(`${base}${missingPath}`);
+      assert(response.status === 404, `${missingPath} expected 404, got ${response.status}`);
+      const text = await response.text();
+      assert(!text.includes('PRIVATE_SMOKE_SECRET'), `${missingPath} leaked private content`);
+      assert(!text.includes('EXCLUDED_SMOKE_CONTENT'), `${missingPath} leaked excluded content`);
+    }
+
+    const redirectPage = await fetch(`${base}/w/default/smoke/old`, { redirect: 'manual' });
+    assert(redirectPage.status === 308, `manifest redirect expected 308, got ${redirectPage.status}`);
+    assert(
+      redirectPage.headers.get('location') === '/w/default/smoke/postgresql',
+      `manifest redirect location mismatch: ${redirectPage.headers.get('location')}`
+    );
+    const redirectMd = await fetch(`${base}/w/default/smoke/old.md`, { redirect: 'manual' });
+    assert(redirectMd.status === 308, `manifest .md redirect expected 308, got ${redirectMd.status}`);
+    assert(
+      redirectMd.headers.get('location') === '/w/default/smoke/postgresql.md',
+      `manifest .md redirect location mismatch: ${redirectMd.headers.get('location')}`
+    );
+
+    const llmsAfterManifest = await (await fetch(`${base}/llms.txt`)).text();
+    assert(!llmsAfterManifest.includes('Smoke Excluded Page'), 'excluded page leaked into llms.txt');
+
+    const sitemap = await fetch(`${base}/sitemap.xml`);
+    assert(sitemap.status === 200, `sitemap expected 200, got ${sitemap.status}`);
+    assert((sitemap.headers.get('content-type') || '').includes('xml'), 'sitemap content-type not xml');
+    const sitemapText = await sitemap.text();
+    assert(sitemapText.includes(`${base}/w/default/smoke/postgresql`), 'sitemap missing absolute public URL');
+    assert(!sitemapText.includes('smoke/excluded'), 'sitemap included excluded page');
+    assert(!sitemapText.includes('smoke/private-page'), 'sitemap included private page');
+    assert(!sitemapText.includes('/_edit'), 'sitemap included internal routes');
+
+    const robots = await fetch(`${base}/robots.txt`);
+    assert(robots.status === 200, `robots.txt expected 200, got ${robots.status}`);
+    const robotsText = await robots.text();
+    assert(robotsText.includes('Sitemap: /sitemap.xml'), 'robots.txt missing sitemap reference');
+    assert(robotsText.includes('Disallow: /_edit'), 'robots.txt missing /_edit disallow');
+
+    const searchIncluded = await fetch(`${base}/w/default/search?q=Smoke%20PostgreSQL`);
+    assert(searchIncluded.status === 200, `public docs search expected 200, got ${searchIncluded.status}`);
+    const searchIncludedText = await searchIncluded.text();
+    assert(searchIncludedText.includes('Smoke PostgreSQL Updated'), 'public docs search missing public result');
+    const searchExcluded = await fetch(`${base}/w/default/search?q=EXCLUDED_SMOKE_CONTENT`);
+    assert(searchExcluded.status === 200, `public docs search excluded expected 200, got ${searchExcluded.status}`);
+    const searchExcludedText = await searchExcluded.text();
+    assert(!searchExcludedText.includes('Smoke Excluded Page'), 'public docs search leaked excluded page');
+  });
+
   // 7. MCP token issue + tools/list + tools/call.
   await check('MCP token + tools/list + tools/call', async () => {
     const issued = await callRemote('mcp', 'createMcpTokenCommand', {
@@ -596,7 +801,7 @@ async function main() {
     assert(navTreeText.includes('smoke/postgresql'), 'MCP list_nav_tree missing smoke page');
 
     const apiEndpointsText = await callTool(6, 'list_api_endpoints', {});
-    for (const endpointPath of ['/llms.txt', '/llms-full.txt', '/skill.md', '/_mcp']) {
+    for (const endpointPath of ['/llms.txt', '/llms-full.txt', '/skill.md', '/_mcp', '/sitemap.xml', '/smoke-pets']) {
       assert(apiEndpointsText.includes(endpointPath), `MCP list_api_endpoints missing ${endpointPath}`);
     }
   });

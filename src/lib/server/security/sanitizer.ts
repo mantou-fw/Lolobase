@@ -62,6 +62,9 @@ const ALLOWED_ATTRIBUTES: sanitizeHtml.IOptions['allowedAttributes'] = {
 		'data-kanban-board-id',
 		'data-note-id'
 	],
+	table: ['class'],
+	details: ['class', 'open'],
+	summary: ['class'],
 	h1: ['id'],
 	h2: ['id'],
 	h3: ['id'],
@@ -79,7 +82,14 @@ const ALLOWED_ATTRIBUTES: sanitizeHtml.IOptions['allowedAttributes'] = {
 	g: ['fill', 'stroke', 'transform']
 };
 
-export function sanitizeRenderedHtml(dirtyHtml: string): string {
+export interface SanitizeRenderedHtmlOptions {
+	publicDocs?: boolean;
+}
+
+export function sanitizeRenderedHtml(
+	dirtyHtml: string,
+	options: SanitizeRenderedHtmlOptions = {}
+): string {
 	return sanitizeHtml(dirtyHtml, {
 		parser: {
 			lowerCaseAttributeNames: false
@@ -105,7 +115,10 @@ export function sanitizeRenderedHtml(dirtyHtml: string): string {
 		},
 		transformTags: {
 			a: (tagName, attribs) => {
-				const href = attribs.href ?? '';
+				const href = (attribs.href ?? '').trim();
+				if (options.publicDocs && /^\/(?:_|%5F)/i.test(href)) {
+					return { tagName: 'span', attribs: {} };
+				}
 				const isExternal = /^https?:\/\//i.test(href);
 				if (!isExternal) return { tagName, attribs };
 				return {

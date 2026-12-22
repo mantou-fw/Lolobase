@@ -49,6 +49,7 @@ export interface CreatePageRecordInput {
 	/** Optional reason stored with the automatically-created v1 version. */
 	reason?: string;
 	visibility?: PageVisibility;
+	frontmatter?: PageFrontmatter;
 }
 
 export interface UpdatePageRecordInput {
@@ -68,6 +69,7 @@ export interface UpdatePageRecordInput {
 	reason?: string;
 	versionNumber?: number;
 	visibility?: PageVisibility;
+	frontmatter?: PageFrontmatter;
 }
 
 function toDate(value: string | Date): Date {
@@ -271,8 +273,17 @@ export interface PublicPageRecord {
 	path: string;
 	title: string;
 	description: string;
+	icon: string;
 	content: string;
 	updatedAt: string;
+	/** Safe OpenAPI source reference extracted from page frontmatter (optional). */
+	openapi: string | null;
+}
+
+export interface PublicPageWithWorkspace extends PublicPageRecord {
+	workspaceSlug: string;
+	workspaceName: string;
+	docsManifest: unknown;
 }
 
 /**
@@ -290,8 +301,10 @@ export async function listPublicPages(
 			path: pages.slug,
 			title: pages.title,
 			description: pages.description,
+			icon: pages.icon,
 			content: pages.content,
-			updatedAt: pages.updatedAt
+			updatedAt: pages.updatedAt,
+			openapi: sql<string | null>`${pages.frontmatter} ->> 'openapi'`
 		})
 		.from(pages)
 		.where(
@@ -307,8 +320,10 @@ export async function listPublicPages(
 		path: row.path,
 		title: row.title,
 		description: row.description ?? '',
+		icon: row.icon ?? '',
 		content: row.content ?? '',
-		updatedAt: row.updatedAt.toISOString()
+		updatedAt: row.updatedAt.toISOString(),
+		openapi: row.openapi ?? null
 	}));
 }
 
@@ -328,8 +343,10 @@ export async function findPublicPageByPath(
 			path: pages.slug,
 			title: pages.title,
 			description: pages.description,
+			icon: pages.icon,
 			content: pages.content,
-			updatedAt: pages.updatedAt
+			updatedAt: pages.updatedAt,
+			openapi: sql<string | null>`${pages.frontmatter} ->> 'openapi'`
 		})
 		.from(pages)
 		.where(
@@ -347,9 +364,50 @@ export async function findPublicPageByPath(
 		path: row.path,
 		title: row.title,
 		description: row.description ?? '',
+		icon: row.icon ?? '',
 		content: row.content ?? '',
-		updatedAt: row.updatedAt.toISOString()
+		updatedAt: row.updatedAt.toISOString(),
+		openapi: row.openapi ?? null
 	};
+}
+
+/**
+ * Cross-workspace public documentation catalog used for sitemap generation.
+ * Still restricted to visibility=public, status=published rows and safe fields.
+ */
+export async function listAllPublicPagesWithWorkspace(): Promise<PublicPageWithWorkspace[]> {
+	const db = await getDb();
+	const rows = await db
+		.select({
+			workspaceSlug: workspaces.slug,
+			workspaceName: workspaces.name,
+			docsManifest: workspaces.docsManifest,
+			id: pages.id,
+			path: pages.slug,
+			title: pages.title,
+			description: pages.description,
+			icon: pages.icon,
+			content: pages.content,
+			updatedAt: pages.updatedAt,
+			openapi: sql<string | null>`${pages.frontmatter} ->> 'openapi'`
+		})
+		.from(pages)
+		.innerJoin(workspaces, eq(pages.workspaceId, workspaces.id))
+		.where(and(eq(pages.visibility, 'public'), eq(pages.status, 'published')))
+		.orderBy(asc(workspaces.slug), asc(pages.slug));
+	return rows.map((row) => ({
+		workspaceSlug: row.workspaceSlug,
+		workspaceName: row.workspaceName,
+		docsManifest: row.docsManifest,
+		id: row.id,
+		path: row.path,
+		title: row.title,
+		description: row.description ?? '',
+		icon: row.icon ?? '',
+		content: row.content ?? '',
+		updatedAt: row.updatedAt.toISOString(),
+		openapi: row.openapi ?? null
+	}));
 }
 
 export async function countPagesByWorkspace(): Promise<Map<string, number>> {
@@ -402,7 +460,7 @@ export async function insertPage(input: CreatePageRecordInput): Promise<PageRow>
 				content: input.content,
 				status: input.publishState,
 				visibility: input.visibility ?? 'workspace',
-				frontmatter: { tags: normalizedTags },
+				frontmatter: { ...input.frontmatter, tags: normalizedTags },
 				createdAt: now,
 				updatedAt: now
 			})
@@ -477,6 +535,7 @@ export async function updatePageRecordTx(
 			: {};
 	const mergedFrontmatter: PageFrontmatter = {
 		...existingFrontmatter,
+		...input.frontmatter,
 		tags: normalizedTags
 	};
 

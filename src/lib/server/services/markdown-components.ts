@@ -1,0 +1,353 @@
+﻿import { randomUUID } from 'node:crypto';
+
+export interface MdxRenderContext {
+	snippets: Record<string, string>;
+	depth: number;
+	stack: string[];
+	renderInner: (
+		markdown: string,
+		snippets: Record<string, string>,
+		stack: string[],
+		depth: number
+	) => string;
+}
+
+export interface MdxProcessResult {
+	markdown: string;
+	tokens: Map<string, string>;
+}
+
+const CODE_SEGMENT_RE = /(```[\s\S]*?```|`[^`\n]+`)/g;
+const ALLOWED_TAGS = new Set([
+	'Callout',
+	'Steps',
+	'Step',
+	'Tabs',
+	'Tab',
+	'CodeGroup',
+	'CardGroup',
+	'Card',
+	'Accordion',
+	'AccordionItem',
+	'Snippet'
+]);
+
+function escapeHtmlAttr(value: string): string {
+	return value
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+		.replace(/"/g, '&quot;')
+		.replace(/'/g, '&#39;');
+}
+
+function escapeText(value: string): string {
+	return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function parseAttributes(raw: string): Record<string, string> {
+	const attrs: Record<string, string> = {};
+	const re = /([A-Za-z_][\w-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
+	for (const match of raw.matchAll(re)) {
+		const key = match[1]!.toLowerCase();
+		const value = match[2] ?? match[3] ?? match[4] ?? '';
+		if (
+			key.startsWith('on') ||
+			key === 'style' ||
+			key === 'srcdoc' ||
+			key === 'formaction' ||
+			key === 'dangerouslysetinnerhtml'
+		) {
+			continue;
+		}
+		if (value.length <= 2000) attrs[key] = value;
+	}
+	return attrs;
+}
+
+interface ScannedTag {
+	start: number;
+	end: number;
+	name: string;
+	closing: boolean;
+	selfClosing: boolean;
+	attrsRaw: string;
+	raw: string;
+}
+
+function scanTag(text: string, index: number): ScannedTag | null {
+	if (text[index] !== '<') return null;
+	let cursor = index + 1;
+	let closing = false;
+	if (text[cursor] === '/') {
+		closing = true;
+		cursor += 1;
+	}
+	const first = text[cursor];
+	if (!first || !/[A-Z]/.test(first)) return null;
+	const nameStart = cursor;
+	while (cursor < text.length && /[A-Za-z0-9]/.test(text[cursor]!)) cursor += 1;
+	const name = text.slice(nameStart, cursor);
+	let quote: string | null = null;
+	const attrStart = cursor;
+	while (cursor < text.length) {
+		const ch = text[cursor]!;
+		if (quote) {
+			if (ch === quote) quote = null;
+			cursor += 1;
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+			cursor += 1;
+			continue;
+		}
+		if (ch === '>') {
+			const attrsRaw = text.slice(attrStart, cursor);
+			const selfClosing = /\/\s*$/.test(attrsRaw) && !closing;
+			return {
+				start: index,
+				end: cursor + 1,
+				name,
+				closing,
+				selfClosing,
+				attrsRaw: selfClosing ? attrsRaw.replace(/\/\s*$/, '') : attrsRaw,
+				raw: text.slice(index, cursor + 1)
+			};
+		}
+		cursor += 1;
+	}
+	return null;
+}
+
+function findMatchingCloseTag(
+	text: string,
+	fromIndex: number,
+	tagName: string
+): { innerEnd: number; closeEnd: number } | null {
+	let depth = 1;
+	let cursor = fromIndex;
+	while (cursor < text.length) {
+		const next = text.indexOf('<', cursor);
+		if (next < 0) return null;
+		const tag = scanTag(text, next);
+		if (!tag) {
+			cursor = next + 1;
+			continue;
+		}
+		if (tag.name === tagName) {
+			if (tag.closing) {
+				depth -= 1;
+				if (depth === 0) return { innerEnd: tag.start, closeEnd: tag.end };
+			} else if (!tag.selfClosing) {
+				depth += 1;
+			}
+		}
+		cursor = tag.end;
+	}
+	return null;
+}
+
+function isSafeHref(raw: string): boolean {
+	const href = raw.trim();
+	if (!href || /[\u0000-\u001f\u007f\\]/.test(href)) return false;
+	if (href.startsWith('#')) return true;
+	if (href.startsWith('/') && !href.startsWith('//')) return true;
+	if (/^https?:\/\//i.test(href)) {
+		try {
+			const url = new URL(href);
+			return url.protocol === 'http:' || url.protocol === 'https:';
+		} catch {
+			return false;
+		}
+	}
+	return !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(href);
+}
+
+function sanitizeCalloutType(raw: string | undefined): string {
+	const value = (raw ?? 'info').trim().toLowerCase();
+	return ['info', 'note', 'tip', 'success', 'warning', 'danger'].includes(value)
+		? value
+		: 'info';
+}
+
+export function processMdxComponents(rawMarkdown: string, initial: MdxRenderContext): MdxProcessResult {
+	const tokens = new Map<string, string>();
+	const makePlaceholder = (html: string): string => {
+		const key = `mdx${randomUUID().replaceAll('-', '')}`;
+		tokens.set(key, html);
+		return `\n\n<div data-mdx-placeholder="${key}"></div>\n\n`;
+	};
+
+	const context: MdxRenderContext = { ...initial };
+
+	const renderSnippet = (nameRaw: string): string => {
+		const name = nameRaw.trim();
+		if (!name || !/^[A-Za-z0-9_\-/]+$/.test(name)) {
+			return makePlaceholder(`<p class="mdx-snippet-missing">Missing snippet</p>`);
+		}
+		if (context.depth >= 3 || context.stack.includes(name)) {
+			return makePlaceholder(`<p class="mdx-snippet-missing">Snippet cycle: ${escapeText(name)}</p>`);
+		}
+		const content = context.snippets[name];
+		if (content === undefined) {
+			return makePlaceholder(`<p class="mdx-snippet-missing">Missing snippet: ${escapeText(name)}</p>`);
+		}
+		const stack = [...context.stack, name];
+		const html = context.renderInner(content, context.snippets, stack, context.depth + 1);
+		return makePlaceholder(html);
+	};
+
+	const renderComponent = (
+		tag: ScannedTag,
+		innerMarkdown: string | null
+	): string => {
+		const attrs = parseAttributes(tag.attrsRaw);
+		const innerHtml =
+			innerMarkdown === null
+				? ''
+				: context.renderInner(innerMarkdown, context.snippets, context.stack, context.depth);
+		const title = attrs.title ?? attrs.label ?? '';
+		const icon = attrs.icon ?? '';
+
+		if (tag.name === 'Snippet') {
+			const name = attrs.name ?? attrs.snippet ?? attrs.src ?? '';
+			if (!name) return makePlaceholder('<p class="mdx-snippet-missing">Missing snippet</p>');
+			return renderSnippet(name);
+		}
+
+		try {
+			switch (tag.name) {
+				case 'Callout': {
+					const type = sanitizeCalloutType(attrs.type ?? attrs.variant);
+					const parts = [`<div class="mdx-callout mdx-callout-${type}" role="note">`];
+					if (title || icon) {
+						parts.push(
+							`<div class="mdx-callout-title">${icon ? `<span class="mdx-callout-icon">${escapeText(icon)}</span>` : ''}${escapeText(title)}</div>`
+						);
+					}
+					parts.push(`<div class="mdx-callout-body">${innerHtml}</div></div>`);
+					return makePlaceholder(parts.join(''));
+				}
+				case 'Steps':
+					return makePlaceholder(`<div class="mdx-steps">${innerHtml}</div>`);
+				case 'Step': {
+					const heading = title ? `<div class="mdx-step-title">${escapeText(title)}</div>` : '';
+					return makePlaceholder(`<div class="mdx-step">${heading}${innerHtml}</div>`);
+				}
+				case 'Tabs': {
+					const labels = (attrs.labels ?? attrs.tabs ?? '')
+						.split(',')
+						.map((item) => item.trim())
+						.filter(Boolean);
+					const nav =
+						labels.length > 0
+							? `<div class="mdx-tabs-labels">${labels
+									.map((label) => `<span class="mdx-tab-label">${escapeText(label)}</span>`)
+									.join('')}</div>`
+							: '';
+					return makePlaceholder(`<div class="mdx-tabs">${nav}${innerHtml}</div>`);
+				}
+				case 'Tab': {
+					const label = title || 'Tab';
+					return makePlaceholder(
+						`<div class="mdx-tab"><div class="mdx-tab-label">${escapeText(label)}</div><div class="mdx-tab-content">${innerHtml}</div></div>`
+					);
+				}
+				case 'CodeGroup': {
+					const heading = title ? `<div class="mdx-code-group-title">${escapeText(title)}</div>` : '';
+					return makePlaceholder(`<div class="mdx-code-group">${heading}${innerHtml}</div>`);
+				}
+				case 'CardGroup':
+					return makePlaceholder(`<div class="mdx-card-group">${innerHtml}</div>`);
+				case 'Card': {
+					const hrefRaw = attrs.href ?? attrs.url ?? '';
+					const href = hrefRaw && isSafeHref(hrefRaw) ? hrefRaw.trim() : '';
+					const head = [
+						icon ? `<span class="mdx-card-icon">${escapeText(icon)}</span>` : '',
+						title ? `<div class="mdx-card-title">${escapeText(title)}</div>` : ''
+					].join('');
+					const body = innerHtml;
+					const content = `${head}${body ? `<div class="mdx-card-body">${body}</div>` : ''}`;
+					if (href) {
+						const external = /^https?:\/\//i.test(href);
+						return makePlaceholder(
+							`<a class="mdx-card" href="${escapeHtmlAttr(href)}"${external ? ' target="_blank" rel="noopener noreferrer"' : ''}>${content}</a>`
+						);
+					}
+					return makePlaceholder(`<div class="mdx-card">${content}</div>`);
+				}
+				case 'Accordion':
+				case 'AccordionItem': {
+					const summary = title || attrs.summary || 'Details';
+					const open = /\bopen\b/i.test(attrs.open ?? '') || attrs.open === 'true';
+					return makePlaceholder(
+						`<details class="mdx-accordion"${open ? ' open' : ''}><summary>${escapeText(summary)}</summary><div class="mdx-accordion-body">${innerHtml}</div></details>`
+					);
+				}
+				default:
+					return makePlaceholder(escapeText(tag.raw));
+			}
+		} catch {
+			return makePlaceholder(escapeText(tag.raw));
+		}
+	};
+
+	const processText = (text: string): string => {
+		// Inline snippet placeholders: {{snippet:name}}
+		let prepared = text.replace(/\{\{\s*snippet\s*:\s*([A-Za-z0-9_\-/]+)\s*\}\}/gi, (_m, name: string) => renderSnippet(name));
+		let output = '';
+		let cursor = 0;
+		while (cursor < prepared.length) {
+			const next = prepared.indexOf('<', cursor);
+			if (next < 0) {
+				output += prepared.slice(cursor);
+				break;
+			}
+			output += prepared.slice(cursor, next);
+			const tag = scanTag(prepared, next);
+			if (!tag) {
+				output += '<';
+				cursor = next + 1;
+				continue;
+			}
+			if (tag.name === 'Snippet' && !tag.closing) {
+				output += renderComponent(tag, null);
+				cursor = tag.end;
+				continue;
+			}
+			if (tag.closing) {
+				output += context.depth === 0 ? escapeText(tag.raw) : escapeText(tag.raw);
+				cursor = tag.end;
+				continue;
+			}
+			if (!ALLOWED_TAGS.has(tag.name)) {
+				// Unknown MDX/JSX component: fall back to literal text.
+				output += escapeText(tag.raw);
+				cursor = tag.end;
+				continue;
+			}
+			if (tag.selfClosing) {
+				output += renderComponent(tag, '');
+				cursor = tag.end;
+				continue;
+			}
+			const match = findMatchingCloseTag(prepared, tag.end, tag.name);
+			if (!match) {
+				output += escapeText(tag.raw);
+				cursor = tag.end;
+				continue;
+			}
+			const inner = prepared.slice(tag.end, match.innerEnd);
+			output += renderComponent(tag, inner);
+			cursor = match.closeEnd;
+		}
+		return output;
+	};
+
+	const parts = rawMarkdown.split(CODE_SEGMENT_RE);
+	const rendered = parts
+		.map((part, index) => (index % 2 === 1 ? part : processText(part)))
+		.join('');
+	return { markdown: rendered, tokens };
+}

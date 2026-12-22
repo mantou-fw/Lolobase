@@ -377,12 +377,14 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 4: agent-ready public docs and MCP
 		expect(await otherRaw.text()).toContain('OTHER_GUIDE_CONTENT');
 	});
 
-	it('allows unauthenticated access to public docs paths in hooks without opening /w pages', async () => {
+	it('allows unauthenticated access to public docs paths in hooks while protecting internal routes', async () => {
 		for (const pathname of [
 			'/llms.txt',
 			'/llms-full.txt',
 			'/skill.md',
-			'/w/default/docs/public-guide.md'
+			'/sitemap.xml',
+			'/w/default/docs/public-guide.md',
+			'/w/default/docs/public-guide'
 		]) {
 			const event = {
 				url: new URL(pathname, 'http://localhost:3000'),
@@ -399,17 +401,19 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 4: agent-ready public docs and MCP
 			} as never);
 			expect(resolved).toBe(true);
 		}
-		const protectedEvent = {
-			url: new URL('/w/default/docs/public-guide', 'http://localhost:3000'),
-			cookies: { get: () => undefined },
-			locals: { user: null, role: null, workspaceSlug: null }
-		};
-		await expect(
-			handle({
-				event: protectedEvent as never,
-				resolve: async () => new Response('ok')
-			} as never)
-		).rejects.toMatchObject({ status: 303 });
+		for (const protectedPath of ['/home', '/_edit/home', '/_tokens', '/_rbac']) {
+			const protectedEvent = {
+				url: new URL(protectedPath, 'http://localhost:3000'),
+				cookies: { get: () => undefined },
+				locals: { user: null, role: null, workspaceSlug: null }
+			};
+			await expect(
+				handle({
+					event: protectedEvent as never,
+					resolve: async () => new Response('ok')
+				} as never)
+			).rejects.toMatchObject({ status: 303 });
+		}
 	});
 
 	it('new MCP tools enforce token workspace, visibility, and pageRules policy', async () => {

@@ -44,6 +44,8 @@ export interface PageFrontmatter {
 	[key: string]: unknown;
 	icon?: string;
 	aliases?: string[];
+	/** Optional OpenAPI manifest source key/content for public docs rendering. */
+	openapi?: string;
 }
 
 export interface PageRuleJson {
@@ -85,6 +87,8 @@ export const workspaces = pgTable(
 		showDraftsInSidebar: boolean('show_drafts_in_sidebar').notNull().default(true),
 		requireApprovalForEdits: boolean('require_approval_for_edits').notNull().default(false),
 		isDefault: boolean('is_default').notNull().default(false),
+		/** Validated public docs manifest (docs.json content) for this workspace. */
+		docsManifest: jsonb('docs_manifest').$type<Record<string, unknown>>().notNull().default({}),
 		createdAt: timestampWithTimezone('created_at').notNull().defaultNow(),
 		updatedAt: timestampWithTimezone('updated_at').notNull().defaultNow()
 	},

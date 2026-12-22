@@ -1,7 +1,7 @@
 export const MCP_AGENT_GUIDE_URI = 'wiki://_guide/agent-instructions';
 
 export interface AgentApiEndpoint {
-	method: 'GET' | 'POST' | 'OPTIONS';
+	method: string;
 	path: string;
 	description: string;
 	auth: 'none' | 'bearer';
@@ -27,6 +27,13 @@ export const AGENT_API_ENDPOINTS: AgentApiEndpoint[] = [
 		method: 'GET',
 		path: '/skill.md',
 		description: 'Agent skill document describing product capabilities, public documentation endpoints, and MCP usage.',
+		auth: 'none'
+	},
+	{
+		method: 'GET',
+		path: '/sitemap.xml',
+		description:
+			'Dynamic XML sitemap of public, published, non-excluded documentation pages across workspaces.',
 		auth: 'none'
 	},
 	{

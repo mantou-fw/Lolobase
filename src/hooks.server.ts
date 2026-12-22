@@ -11,6 +11,7 @@ const PUBLIC_EXACT_PATHS = new Set([
 	'/llms.txt',
 	'/llms-full.txt',
 	'/skill.md',
+	'/sitemap.xml',
 	'/robots.txt',
 	'/favicon.svg'
 ]);
@@ -19,10 +20,9 @@ const PUBLIC_PREFIXES = ['/_auth/', '/_mcp/', '/_app/', '/_api/'];
 function isPublicPath(pathname: string): boolean {
 	const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
 	if (PUBLIC_EXACT_PATHS.has(normalized)) return true;
-	// Public raw Markdown docs live under /w/<workspace>/<path>.md. Other /w/
-	// routes remain protected. Non-public/invalid .md paths reach the handler
-	// and receive a uniform 404 without leaking existence.
-	if (normalized.startsWith('/w/') && normalized.endsWith('.md')) return true;
+	// Public Docs mode lives under /w/<workspace>. It exposes only public,
+	// published, non-excluded pages and returns a uniform 404 otherwise.
+	if (normalized === '/w' || normalized.startsWith('/w/')) return true;
 	return PUBLIC_PREFIXES.some((prefix) => pathname.startsWith(prefix));
 }
 

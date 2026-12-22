@@ -20,12 +20,13 @@ function toInternalPagePath(rawTarget: string): string | null {
 	return normalized;
 }
 
-function replaceWikiLinksInPlainText(segment: string): string {
+function replaceWikiLinksInPlainText(segment: string, basePrefix = ''): string {
 	return segment.replace(WIKI_LINK_RE, (full, rawTarget: string, customLabel?: string) => {
 		const normalized = toInternalPagePath(rawTarget);
 		if (!normalized) return full;
 		const label = customLabel?.trim() || rawTarget.trim();
-		return `[${label}](/${normalized})`;
+		const prefix = basePrefix.replace(/\/+$/, '');
+		return `[${label}](${prefix}/${normalized})`;
 	});
 }
 
@@ -48,9 +49,11 @@ export function extractInternalLinks(markdown: string): string[] {
 	return [...targets];
 }
 
-export function rewriteWikiLinksToMarkdown(markdown: string): string {
+export function rewriteWikiLinksToMarkdown(markdown: string, basePrefix = ''): string {
 	const parts = markdown.split(CODE_SEGMENT_RE);
 	return parts
-		.map((part, index) => (index % 2 === 1 ? part : replaceWikiLinksInPlainText(part)))
+		.map((part, index) =>
+			index % 2 === 1 ? part : replaceWikiLinksInPlainText(part, basePrefix)
+		)
 		.join('');
 }

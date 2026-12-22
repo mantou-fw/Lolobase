@@ -9,10 +9,26 @@ import {
 	normalizeKrokiType,
 	renderKatexHtml
 } from './diagram.service.js';
+import { processMdxComponents } from './markdown-components.js';
 
 export interface RenderedMarkdown {
 	html: string;
 	toc: PageTocItem[];
+}
+
+export interface RenderMarkdownOptions {
+	/** Reusable snippet map keyed by snippet name (content is markdown and sanitized). */
+	snippets?: Record<string, string>;
+	/** Public docs rendering: wiki links point to /w/<workspace>/<path> and internal embeds fall back to code. */
+	publicDocs?: boolean;
+	workspaceSlug?: string;
+}
+
+interface RenderState {
+	toc: PageTocItem[];
+	slugCounts: Map<string, number>;
+	depth: number;
+	stack: string[];
 }
 
 const CODE_FENCE_OR_INLINE_RE = /(```[\s\S]*?```|`[^`\n]+`)/g;
@@ -68,7 +84,11 @@ function parseEmbedUuid(raw: string, legacyPrefixes: string[]): string | null {
 	return isValidUuid(normalized) ? normalized : null;
 }
 
-function renderSpecialCodeBlock(langRaw: string | undefined, text: string): string | null {
+function renderSpecialCodeBlock(
+	langRaw: string | undefined,
+	text: string,
+	publicDocs = false
+): string | null {
 	const lang = (langRaw ?? '').trim().toLowerCase();
 	if (!lang) return null;
 
@@ -80,6 +100,9 @@ function renderSpecialCodeBlock(langRaw: string | undefined, text: string): stri
 	if (lang === 'katex' || lang === 'math' || lang === 'latex') {
 		return `<div class="wiki-katex-display my-4 overflow-x-auto">${renderKatexHtml(text, true)}</div>\n`;
 	}
+
+	// Public docs do not hydrate internal drawing/note/kanban/Excalidraw tools.
+	if (publicDocs && ['excalidraw', 'kanban', 'note'].includes(lang)) return null;
 
 	if (lang === 'excalidraw') {
 		const trimmed = text.trim();
@@ -118,9 +141,13 @@ function renderSpecialCodeBlock(langRaw: string | undefined, text: string): stri
 	return null;
 }
 
-export function renderMarkdownDocument(rawMarkdown: string): RenderedMarkdown {
-	const toc: PageTocItem[] = [];
-	const slugCounts = new Map<string, number>();
+function renderMarkdownHtml(
+	rawMarkdown: string,
+	options: RenderMarkdownOptions,
+	state: RenderState
+): string {
+	const toc = state.toc;
+	const slugCounts = state.slugCounts;
 	const renderer = new Renderer();
 
 	renderer.heading = function ({ tokens, depth }) {
@@ -136,7 +163,7 @@ export function renderMarkdownDocument(rawMarkdown: string): RenderedMarkdown {
 	};
 
 	renderer.code = function ({ text, lang }) {
-		const special = renderSpecialCodeBlock(lang, text);
+		const special = renderSpecialCodeBlock(lang, text, Boolean(options.publicDocs));
 		if (special) return special;
 		const langClass = lang ? ` class="language-${escapeHtml(lang.trim())}"` : '';
 		return `<pre><code${langClass}>${escapeHtml(text)}</code></pre>\n`;
@@ -148,10 +175,53 @@ export function renderMarkdownDocument(rawMarkdown: string): RenderedMarkdown {
 		renderer
 	});
 
-	const withLinks = rewriteWikiLinksToMarkdown(rawMarkdown);
+	const workspacePrefix =
+		options.publicDocs && options.workspaceSlug
+			? `/w/${encodeURIComponent(options.workspaceSlug)}`
+			: '';
+	const withLinks = rewriteWikiLinksToMarkdown(rawMarkdown, workspacePrefix);
 	const withMath = preprocessInlineMath(withLinks);
-	const rawHtml = marked.parse(withMath) as string;
-	const html = sanitizeRenderedHtml(rawHtml);
+	const processed = processMdxComponents(withMath, {
+		snippets: options.snippets ?? {},
+		depth: state.depth,
+		stack: state.stack,
+		renderInner: (innerMarkdown, snippets, stack, depth) =>
+			renderMarkdownHtml(
+				innerMarkdown,
+				{ ...options, snippets },
+				{ ...state, depth, stack }
+			)
+	});
+	const rawHtml = marked.parse(processed.markdown) as string;
+	const withComponents = rawHtml.replace(
+		/<div\s+data-mdx-placeholder="([^"]+)"\s*><\/div>/g,
+		(full, key: string) => processed.tokens.get(key) ?? full
+	);
+	return sanitizeRenderedHtml(withComponents, { publicDocs: Boolean(options.publicDocs) });
+}
 
+export function renderMarkdownDocument(
+	rawMarkdown: string,
+	options: RenderMarkdownOptions = {}
+): RenderedMarkdown {
+	const toc: PageTocItem[] = [];
+	const html = renderMarkdownHtml(rawMarkdown, options, {
+		toc,
+		slugCounts: new Map<string, number>(),
+		depth: 0,
+		stack: []
+	});
 	return { html, toc };
+}
+
+export function renderPublicMarkdownDocument(
+	rawMarkdown: string,
+	workspaceSlug: string,
+	snippets: Record<string, string> = {}
+): RenderedMarkdown {
+	return renderMarkdownDocument(rawMarkdown, {
+		publicDocs: true,
+		workspaceSlug,
+		snippets
+	});
 }

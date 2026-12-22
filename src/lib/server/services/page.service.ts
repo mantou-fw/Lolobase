@@ -23,6 +23,7 @@ import {
 } from '../repositories/page.repo.js';
 import { readWorkspaceSettings } from '../repositories/settings.repo.js';
 import { listVersionsByPageId } from '../repositories/version.repo.js';
+import { getWorkspaceDocsSnippetMap } from './docs-snippet.service.js';
 import { renderMarkdownDocument } from './markdown.service.js';
 
 async function hydratePageDetail(row: PageRow, role?: RbacRole | null): Promise<PageDetail> {

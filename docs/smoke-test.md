@@ -19,8 +19,9 @@ pnpm smoke
 - Stops the dev server, deletes temporary upload files, and resets `lolobase_test` to the seeded baseline via `src/lib/server/db/phase1-live.spec.ts`.
 - Prints a per-check PASS/FAIL summary and exits non-zero on any failure.
 - Exercises the Phase 4 public agent-ready endpoints (`/llms.txt`, `/llms-full.txt?workspace=default`, `/skill.md`, `/w/default/<page>.md`) unauthenticated with cache/content-type/404-leak assertions, plus the new MCP navigation tools.
+- Exercises Phase 5 public Docs mode: `docs.json` manifest import/export, manifest navigation/versions/redirects/exclude/theming, safe MDX components + reusable snippets, OpenAPI rendering, SEO/OG meta, `sitemap.xml`, `robots.txt`, and uniform 404s.
 
-Last local run result: **10/10 checks passed** (automated evidence below).
+Last local run result: **11/11 checks passed** (automated evidence below).
 
 ### Automated result matrix (actual `pnpm smoke` output)
 
@@ -33,7 +34,8 @@ Last local run result: **10/10 checks passed** (automated evidence below).
 | 5. Asset multipart upload + download headers | PASS — PNG multipart upload → `201`; download → `200` with `Content-Security-Policy: default-src 'none'; sandbox`, `X-Content-Type-Options: nosniff`, safe `inline` disposition, byte-for-byte match; SVG upload → `400` |
 | 6. Backup export | PASS — `GET /_api/backup` → `200`, `formatVersion=3`, `workspaceSlug=default`, includes smoke page, no password/secret fields |
 | 6b. Agent-ready public docs endpoints | PASS - unauthenticated `/llms.txt` -> `200` with public cache headers and canonical `.md` URLs; `/llms-full.txt?workspace=default` -> `200` with public content only; `/skill.md` -> `200` `text/markdown`; public `/w/default/smoke/postgresql.md` -> `200` `text/markdown`; private/workspace-only/missing/unknown-workspace `.md` -> uniform `404` with no leaked content |
-| 7. MCP token + tools/list + tools/call | PASS - `createMcpTokenCommand` issues `wkb_...`; anonymous `/_mcp` -> `401`; Bearer `tools/list` -> `200` includes `get_agent_guide`, `list_pages`, `get_page`, `search_docs`, `get_page_by_slug`, `list_nav_tree`, `list_api_endpoints`; `get_page`/`search_docs`/`get_page_by_slug`/`list_nav_tree`/`list_api_endpoints` calls return expected policy-filtered data |
+| 6c. Phase 5 public Docs mode + manifest/MDX/OpenAPI/SEO | PASS - public `/w/default/smoke/postgresql` renders manifest branding/nav/theme, canonical + OG/Twitter meta, public cache header, no internal admin links; manifest import/export remote commands work; MDX components + snippet render while script/`javascript:` payloads are stripped; OpenAPI page renders operation + cURL/JS/Python; excluded/private/workspace/unknown pages return uniform `404`; redirects return `308` (HTML + `.md`); `/sitemap.xml` absolute public URLs exclude private/excluded/internal; `robots.txt` disallows `_edit` and points to sitemap |
+| 7. MCP token + tools/list + tools/call | PASS - `createMcpTokenCommand` issues `wkb_...`; anonymous `/_mcp` -> `401`; Bearer `tools/list` -> `200` includes `get_agent_guide`, `list_pages`, `get_page`, `search_docs`, `get_page_by_slug`, `list_nav_tree`, `list_api_endpoints`; `get_page`/`search_docs`/`get_page_by_slug`/`list_nav_tree`/`list_api_endpoints` calls return expected policy-filtered data, including manifest OpenAPI endpoints (`/smoke-pets`) and `/sitemap.xml` |
 | 8. Core UI route reachability | PASS — authenticated `/`, `/home`, `/_auth?mode=signup`, `/_draw`, `/_kanban`, `/_reviews`, `/_tokens`, `/_settings` → `200` |
 | 9. Final sign-out | PASS — cookie cleared and `/home` → `303` |
 
@@ -71,6 +73,8 @@ pnpm dev --port 5173
 #   - Download /_settings backup JSON
 #   - Create a short-lived token in /_tokens and call /_mcp from an external client
 #   - Check unauthenticated public docs: /llms.txt, /llms-full.txt?workspace=default, /skill.md, and a public page's /w/default/<path>.md; private/workspace pages must 404
+#   - Open a public docs page /w/default/<path> and verify clean docs layout, canonical/OG meta, sitemap.xml, robots.txt, manifest import/export + redirects/exclude/theming
+#   - Verify MDX Callout/Steps/Tabs/CardGroup/Accordion + snippet rendering, and an OpenAPI docs page (schema tables + cURL/JS/Python examples)
 
 # 2) Credential hygiene when testing manually:
 #   - Use environment variables or your password manager; never paste real tokens into docs/commits.
