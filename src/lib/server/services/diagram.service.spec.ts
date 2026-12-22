@@ -4,7 +4,7 @@ import { GET as getKrokiSvg } from '../../../routes/_api/diagrams/kroki/[type]/[
 
 describe('Kroki server-side SVG sanitizer and route', () => {
 	it('removes dangerous SVG elements, attributes, SMIL and CSS payloads', () => {
-		const payload = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" onload="alert(1)">
+		const payload = `<svg xmlns="http://www.w3.org/2000/svg" id="diagram" viewBox="0 0 100 100" onload="alert(1)">
 			<script>alert(1)</script>
 			<script/>
 			<foreignObject><div><img src="x" onerror="alert(2)" /></div></foreignObject>
@@ -21,7 +21,15 @@ describe('Kroki server-side SVG sanitizer and route', () => {
 			<rect id="bad-url" width="1" height="1" fill="url(https://evil.example/x.svg)" />
 			<style>
 				#diagram rect { fill: #ECECFF; stroke: #9370DB; stroke-width: 1px; }
-				#label text { fill: #333333; color: #333333; }
+				#diagram #label text { fill: #333333; color: #333333; }
+				#diagram .node > path { fill: #112233; }
+				#diagram rect[data-look="neo"] { stroke: #445566 !important; }
+				#diagram [id$="-arrowhead"] path { fill: #778899; }
+				body { display: none; }
+				html { opacity: 0.25; }
+				* { fill: red; }
+				:root { --host-color: red; }
+				#host-id { display: none; }
 				@import url(https://evil.example/style.css);
 				#evil { fill: url(http://evil.example); background: url(https://evil.example); }
 				#expr { fill: expression(alert(1)); behavior: url(x.htc); -moz-binding: url(y.xml); }
@@ -69,7 +77,77 @@ describe('Kroki server-side SVG sanitizer and route', () => {
 		expect(sanitized).toContain('fill: #ECECFF');
 		expect(sanitized).toContain('stroke: #9370DB');
 		expect(sanitized).toContain('fill: #333333');
+		expect(sanitized).toContain('fill: #112233');
+		expect(sanitized).toContain('stroke: #445566 !important');
+		expect(sanitized).toContain('fill: #778899');
+		expect(sanitized).not.toContain('#host-id');
+		expect(sanitized).not.toContain('body {');
+		expect(sanitized).not.toContain('html {');
+		expect(sanitized).not.toContain('* {');
+		expect(sanitized).not.toContain(':root');
+		expect(sanitized).toMatch(/id="kroki-svg-[0-9a-f]{16}"/);
+		expect(sanitized).not.toContain('id="diagram"');
 		expect(sanitized).not.toContain('#bad-entity');
+	});
+
+	it('preserves camelCase gradients/clips/filters/markers with scoped CSS attributes', () => {
+		const payload = `<svg xmlns="http://www.w3.org/2000/svg" id="plantuml-root" viewBox="0 0 100 100">
+			<defs>
+				<linearGradient id="lg" gradientUnits="userSpaceOnUse" gradientTransform="rotate(45)" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fff" /></linearGradient>
+				<radialGradient id="rg" gradientUnits="objectBoundingBox" spreadMethod="pad"><stop offset="1" stop-color="#000" /></radialGradient>
+				<clipPath id="cp" clipPathUnits="userSpaceOnUse"><rect x="0" y="0" width="50" height="50" /></clipPath>
+				<marker id="mk" markerUnits="userSpaceOnUse" markerWidth="6" markerHeight="6" refX="3" refY="3" orient="auto"><path d="M0 0 L6 3 L0 6 z" /></marker>
+				<filter id="fl" filterUnits="userSpaceOnUse"><feDropShadow dx="1" dy="2" stdDeviation="2" flood-color="#000000" /></filter>
+				<pattern id="pt" patternUnits="userSpaceOnUse" patternTransform="rotate(10)" width="4" height="4" />
+			</defs>
+			<style>
+				#plantuml-root .node > path { fill: #112233; }
+				svg text { fill: #445566; }
+				#plantuml-root [id$="-arrowhead"] path { fill: #778899; }
+				body { display: none; }
+			</style>
+			<rect width="100" height="100" fill="url(#lg)" filter="url(#fl)" clip-path="url(#cp)" />
+			<text x="10" y="20">Label</text>
+			<use href="https://evil.example/x.svg#a" />
+		</svg>`;
+
+		const sanitized = sanitizeKrokiSvg(payload);
+		for (const expected of [
+			'<linearGradient',
+			'<radialGradient',
+			'<clipPath',
+			'<marker',
+			'<filter',
+			'<feDropShadow',
+			'<pattern',
+			'gradientUnits="userSpaceOnUse"',
+			'gradientTransform="rotate(45)"',
+			'spreadMethod="pad"',
+			'clipPathUnits="userSpaceOnUse"',
+			'markerUnits="userSpaceOnUse"',
+			'markerWidth="6"',
+			'markerHeight="6"',
+			'refX="3"',
+			'refY="3"',
+			'patternUnits="userSpaceOnUse"',
+			'patternTransform="rotate(10)"',
+			'filterUnits="userSpaceOnUse"',
+			'stdDeviation="2"',
+			'flood-color="#000000"',
+			'fill="url(#lg)"',
+			'filter="url(#fl)"',
+			'clip-path="url(#cp)"'
+		]) {
+			expect(sanitized, expected).toContain(expected);
+		}
+		expect(sanitized).not.toContain('<use');
+		expect(sanitized).not.toContain('evil.example');
+		const rootId = /<svg[^>]*\bid="([^"]+)"/.exec(sanitized)?.[1] ?? '';
+		expect(rootId).toMatch(/^kroki-svg-[0-9a-f]{16}$/);
+		expect(sanitized).toContain(`#${rootId} .node > path`);
+		expect(sanitized).toContain(`#${rootId} text`);
+		expect(sanitized).toContain(`#${rootId} [id$="-arrowhead"] path`);
+		expect(sanitized).not.toContain('body {');
 	});
 
 	it('rejects invalid SVG roots and oversized renderer responses', async () => {
@@ -114,7 +192,7 @@ describe('Kroki server-side SVG sanitizer and route', () => {
 				getClientAddress: () => string;
 			}) => Promise<Response>;
 			const response = await handler({
-				params: { type: 'graphviz', payload: 'abc123' },
+				params: { type: 'graphviz', payload: 'ok123' },
 				getClientAddress: () => '198.51.100.1'
 			});
 			expect(response.status).toBe(200);
@@ -127,18 +205,29 @@ describe('Kroki server-side SVG sanitizer and route', () => {
 			expect(body).toContain('<svg');
 			expect(body).not.toContain('<script');
 			expect(body).not.toContain('alert(1)');
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+			const cachedResponse = await handler({
+				params: { type: 'graphviz', payload: 'ok123' },
+				getClientAddress: () => '198.51.100.3'
+			});
+			expect(cachedResponse.status).toBe(200);
+			expect(await cachedResponse.text()).toBe(body);
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
 		} finally {
 			fetchSpy.mockRestore();
 		}
 
-		const failSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
+		const failSpy = vi
+			.spyOn(globalThis, 'fetch')
+			.mockRejectedValue(new Error('secret-upstream-detail'));
 		try {
 			const handler = getKrokiSvg as unknown as (event: {
 				params: { type: string; payload: string };
 				getClientAddress: () => string;
 			}) => Promise<Response>;
 			const response = await handler({
-				params: { type: 'graphviz', payload: 'abc123' },
+				params: { type: 'graphviz', payload: 'fail456' },
 				getClientAddress: () => '198.51.100.2'
 			});
 			expect(response.status).toBe(200);
@@ -147,9 +236,44 @@ describe('Kroki server-side SVG sanitizer and route', () => {
 			expect(response.headers.get('cache-control')).toBe('no-store');
 			const body = await response.text();
 			expect(body).toContain('unavailable');
+			expect(body).not.toContain('secret-upstream-detail');
 			expect(body).not.toContain('<script');
 		} finally {
 			failSpy.mockRestore();
+		}
+	});
+
+	it('rate limits with plain headers and no SVG Content-Disposition', async () => {
+		const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+			new Response('<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1" /></svg>', {
+				status: 200,
+				headers: { 'content-type': 'image/svg+xml' }
+			})
+		);
+		try {
+			const handler = getKrokiSvg as unknown as (event: {
+				params: { type: string; payload: string };
+				getClientAddress: () => string;
+			}) => Promise<Response>;
+			for (let index = 0; index < 60; index += 1) {
+				const response = await handler({
+					params: { type: 'graphviz', payload: 'rate789' },
+					getClientAddress: () => '198.51.100.250'
+				});
+				expect(response.status).toBe(200);
+			}
+			const limited = await handler({
+				params: { type: 'graphviz', payload: 'rate789' },
+				getClientAddress: () => '198.51.100.250'
+			});
+			expect(limited.status).toBe(429);
+			expect(limited.headers.get('content-type')).toContain('text/plain');
+			expect(limited.headers.get('content-disposition')).toBeNull();
+			expect(limited.headers.get('cache-control')).toBe('no-store');
+			expect(limited.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
+			expect(limited.headers.get('retry-after')).toBe('60');
+		} finally {
+			fetchSpy.mockRestore();
 		}
 	});
 });

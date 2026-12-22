@@ -115,19 +115,31 @@ const PUBLIC_ASSET_PATH_RE =
 	/^\/_api\/assets\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const PUBLIC_KROKI_PATH_RE = /^\/_api\/diagrams\/kroki\/[a-z0-9-]+\/[A-Za-z0-9_\-=]+$/;
 
-function isHttpSchemeUrl(raw: string): boolean {
+function isWellFormedHttpSchemeUrl(raw: string): boolean {
 	return /^https?:\/\//i.test(raw);
 }
 
+function hasHttpScheme(raw: string): boolean {
+	return /^https?:/i.test(raw);
+}
+
 function hasNonHttpScheme(raw: string): boolean {
-	return /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw) && !isHttpSchemeUrl(raw);
+	return /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw) && !hasHttpScheme(raw);
+}
+
+export function isMalformedHttpSchemeUrl(raw: string): boolean {
+	const trimmed = raw.trim();
+	return hasHttpScheme(trimmed) && !isWellFormedHttpSchemeUrl(trimmed);
 }
 
 function normalizePublicPath(raw: string): string | null {
 	const trimmed = raw.trim();
 	if (!trimmed) return null;
 	if (hasNonHttpScheme(trimmed)) return null;
-	if (!isHttpSchemeUrl(trimmed) && (trimmed.startsWith('//') || trimmed.startsWith('\\'))) {
+	// Malformed single-slash/colon HTTP(S) forms such as https:/_edit must not
+	// be treated as non-HTTP schemes and kept clickable; fail closed instead.
+	if (hasHttpScheme(trimmed) && !isWellFormedHttpSchemeUrl(trimmed)) return null;
+	if (!hasHttpScheme(trimmed) && (trimmed.startsWith('//') || trimmed.startsWith('\\'))) {
 		return null;
 	}
 	// Reject raw path separators/backslashes and control bytes rather than
@@ -135,9 +147,7 @@ function normalizePublicPath(raw: string): string | null {
 	if (trimmed.includes('\\') || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
 	let pathname = '';
 	try {
-		pathname = isHttpSchemeUrl(trimmed)
-			? new URL(trimmed).pathname
-			: new URL(trimmed, 'https://public.invalid').pathname;
+		pathname = new URL(trimmed, 'https://public.invalid').pathname;
 	} catch {
 		return null;
 	}
@@ -174,11 +184,135 @@ function isAllowedPublicInternalPath(pathname: string): boolean {
 	return PUBLIC_ASSET_PATH_RE.test(pathname) || PUBLIC_KROKI_PATH_RE.test(pathname);
 }
 
-function getPublicAssetId(raw: string): string | null {
-	const normalized = normalizePublicPath(raw);
-	if (!normalized) return null;
-	const match = PUBLIC_ASSET_PATH_RE.exec(normalized);
-	return match ? normalized.slice('/_api/assets/'.length) : null;
+function normalizeSiteOrigin(raw?: string): string {
+	if (!raw?.trim()) return '';
+	try {
+		const parsed = new URL(raw.trim());
+		if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+		return parsed.origin;
+	} catch {
+		return '';
+	}
+}
+
+function isLocalReferenceUrl(raw: string, siteOrigin?: string): boolean {
+	const trimmed = raw.trim();
+	if (!trimmed || hasNonHttpScheme(trimmed)) return false;
+	if (hasHttpScheme(trimmed)) {
+		if (!isWellFormedHttpSchemeUrl(trimmed)) return false;
+		const origin = normalizeSiteOrigin(siteOrigin);
+		if (!origin) return false;
+		try {
+			return new URL(trimmed).origin === origin;
+		} catch {
+			return false;
+		}
+	}
+	return trimmed.startsWith('/') && !trimmed.startsWith('//');
+}
+
+export interface PublicAssetReference {
+	assetId: string;
+	suffix: string;
+}
+
+/** Parse a root-relative or same-origin absolute public asset URL, preserving query/hash. */
+export function parsePublicAssetReference(
+	raw: string,
+	options: { siteOrigin?: string } = {}
+): PublicAssetReference | null {
+	const trimmed = raw.trim();
+	if (!trimmed || hasNonHttpScheme(trimmed)) return null;
+	const normalizedPath = normalizePublicPath(trimmed);
+	if (!normalizedPath) return null;
+	const match = PUBLIC_ASSET_PATH_RE.exec(normalizedPath);
+	if (!match) return null;
+	const assetId = normalizedPath.slice('/_api/assets/'.length);
+	let suffix = '';
+	if (hasHttpScheme(trimmed)) {
+		if (!isLocalReferenceUrl(trimmed, options.siteOrigin)) return null;
+		try {
+			const parsed = new URL(trimmed);
+			suffix = `${parsed.search}${parsed.hash}`;
+		} catch {
+			return null;
+		}
+	} else {
+		if (!isLocalReferenceUrl(trimmed, options.siteOrigin)) return null;
+		try {
+			const parsed = new URL(trimmed, 'https://public.invalid');
+			suffix = `${parsed.search}${parsed.hash}`;
+		} catch {
+			return null;
+		}
+	}
+	if (/[\u0000-\u001f\u007f]/.test(suffix)) return null;
+	return { assetId, suffix };
+}
+
+export function buildPublicAssetPath(
+	workspaceSlug: string,
+	assetId: string,
+	suffix = ''
+): string {
+	return `/w/${encodeURIComponent(workspaceSlug)}/_assets/${assetId}${suffix}`;
+}
+
+function decodeHtmlEntitiesOnce(value: string): string {
+	return value
+		.replace(/&#(x?)([0-9a-f]+);/gi, (match, hex: string, digits: string) => {
+			const code = Number.parseInt(digits, hex ? 16 : 10);
+			return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+				? String.fromCodePoint(code)
+				: match;
+		})
+		.replace(/&amp;/gi, '&')
+		.replace(/&quot;/gi, '"')
+		.replace(/&apos;/gi, "'")
+		.replace(/&lt;/gi, '<')
+		.replace(/&gt;/gi, '>');
+}
+
+const REWRITTEN_ASSET_PATH_RE =
+	/^\/w\/([^/]+)\/_assets\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+
+/** Extract only genuinely rendered <img src>/<a href> public asset references. */
+export function extractPublicAssetIdsFromRenderedHtml(
+	html: string,
+	workspaceSlug: string,
+	siteOrigin?: string
+): Set<string> {
+	const ids = new Set<string>();
+	for (const tagMatch of html.matchAll(/<(img|a)\b[^>]*>/gi)) {
+		const tagName = tagMatch[1]!.toLowerCase();
+		const attrRe =
+			tagName === 'img'
+				? /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi
+				: /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
+		for (const attrMatch of tagMatch[0].matchAll(attrRe)) {
+			const raw = decodeHtmlEntitiesOnce(
+				attrMatch[1] ?? attrMatch[2] ?? attrMatch[3] ?? ''
+			);
+			const direct = parsePublicAssetReference(raw, { siteOrigin });
+			if (direct) {
+				ids.add(direct.assetId);
+				continue;
+			}
+			if (!isLocalReferenceUrl(raw, siteOrigin)) continue;
+			const normalizedPath = normalizePublicPath(raw);
+			if (!normalizedPath) continue;
+			const rewritten = REWRITTEN_ASSET_PATH_RE.exec(normalizedPath);
+			if (!rewritten) continue;
+			let segmentWorkspace = '';
+			try {
+				segmentWorkspace = decodeURIComponent(rewritten[1]!);
+			} catch {
+				continue;
+			}
+			if (segmentWorkspace === workspaceSlug) ids.add(rewritten[2]!);
+		}
+	}
+	return ids;
 }
 
 /**
@@ -202,17 +336,24 @@ export function isBlockedInternalPublicPath(raw: string): boolean {
 export interface SanitizeRenderedHtmlOptions {
 	publicDocs?: boolean;
 	workspaceSlug?: string;
+	siteOrigin?: string;
 }
 
 export function sanitizeRenderedHtml(
 	dirtyHtml: string,
 	options: SanitizeRenderedHtmlOptions = {}
 ): string {
-	const rewritePublicAsset = (raw: string): string | null => {
-		if (!options.publicDocs || !options.workspaceSlug) return null;
-		const assetId = getPublicAssetId(raw);
-		if (!assetId) return null;
-		return `/w/${encodeURIComponent(options.workspaceSlug)}/_assets/${assetId}`;
+	const rewritePublicAsset = (
+		raw: string
+	): { matched: boolean; rewritten: string | null } => {
+		if (!options.publicDocs) return { matched: false, rewritten: null };
+		const reference = parsePublicAssetReference(raw, { siteOrigin: options.siteOrigin });
+		if (!reference) return { matched: false, rewritten: null };
+		if (!options.workspaceSlug) return { matched: true, rewritten: null };
+		return {
+			matched: true,
+			rewritten: buildPublicAssetPath(options.workspaceSlug, reference.assetId, reference.suffix)
+		};
 	};
 	return sanitizeHtml(dirtyHtml, {
 		parser: {
@@ -245,16 +386,17 @@ export function sanitizeRenderedHtml(
 			a: (tagName, attribs) => {
 				const href = (attribs.href ?? '').trim();
 				const publicAsset = rewritePublicAsset(href);
-				if (publicAsset) {
+				if (publicAsset.matched) {
+					if (!publicAsset.rewritten) return { tagName: 'span', attribs: {} };
 					return {
 						tagName,
 						attribs: {
 							...attribs,
-							href: publicAsset
+							href: publicAsset.rewritten
 						}
 					};
 				}
-				if (options.publicDocs && isBlockedInternalPublicPath(href)) {
+				if (isMalformedHttpSchemeUrl(href) || (options.publicDocs && isBlockedInternalPublicPath(href))) {
 					return { tagName: 'span', attribs: {} };
 				}
 				const isExternal = /^https?:\/\//i.test(href);
@@ -271,16 +413,25 @@ export function sanitizeRenderedHtml(
 			img: (tagName, attribs) => {
 				const src = (attribs.src ?? '').trim();
 				const publicAsset = rewritePublicAsset(src);
-				if (publicAsset) {
+				if (publicAsset.matched) {
+					if (!publicAsset.rewritten) {
+						return {
+							tagName,
+							attribs: attribs.alt ? { alt: attribs.alt } : {}
+						};
+					}
 					return {
 						tagName,
 						attribs: {
 							...attribs,
-							src: publicAsset
+							src: publicAsset.rewritten
 						}
 					};
 				}
-				if (options.publicDocs && isBlockedInternalPublicPath(src)) {
+				if (
+					isMalformedHttpSchemeUrl(src) ||
+					(options.publicDocs && isBlockedInternalPublicPath(src))
+				) {
 					return {
 						tagName,
 						attribs: attribs.alt ? { alt: attribs.alt } : {}

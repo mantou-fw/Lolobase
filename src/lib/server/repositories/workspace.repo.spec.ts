@@ -11,6 +11,7 @@ import {
 	findWorkspaceBySlug,
 	insertWorkspace,
 	listAllWorkspaces,
+	updateWorkspaceDocsManifest,
 	updateWorkspaceRecord
 } from './workspace.repo.js';
 
@@ -83,6 +84,17 @@ describe.skipIf(!hasTestDatabaseUrl())('workspace.repo (PostgreSQL)', () => {
 		// Deleting an unknown/invalid id is a safe no-op.
 		await deleteWorkspaceById(created.id);
 		await deleteWorkspaceById('not-a-uuid');
+	});
+
+	it('rejects non-object docs manifest update results instead of coercing to {}', async () => {
+		try {
+			await expect(
+				updateWorkspaceDocsManifest('default', [] as unknown as Record<string, unknown>)
+			).rejects.toThrow(/not a JSON object/);
+		} finally {
+			const restored = await updateWorkspaceDocsManifest('default', {});
+			expect(restored).toEqual({});
+		}
 	});
 
 	it('rejects duplicate workspace slugs and invalid update ids', async () => {

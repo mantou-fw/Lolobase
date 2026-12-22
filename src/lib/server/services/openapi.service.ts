@@ -835,7 +835,12 @@ function looksLikeNonCanonicalIpv4(value: string): boolean {
 	if (!lower || lower.includes(':') || lower.includes('%')) return false;
 	if (/^[0-9]+$/.test(lower)) return true;
 	if (/^0x[0-9a-f]+$/.test(lower)) return true;
-	return /^(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){1,3}$/.test(lower);
+	if (/^(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){1,3}$/.test(lower)) return true;
+	// Reject legacy numeric-prefixed host labels and extra trailing segments
+	// such as 127.0.0.1., 127.0.0.1.x or 127.0.0.1.example.
+	if (/^(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){1,4}\.?$/.test(lower)) return true;
+	if (/^(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){3}\./.test(lower)) return true;
+	return false;
 }
 
 export function isPrivateOrReservedAddress(address: string): boolean {

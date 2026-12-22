@@ -1,10 +1,14 @@
 import katex from 'katex';
 import sanitizeHtml from 'sanitize-html';
+import { createHash } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
 import { getServerConfig } from '../config/env.js';
 import {
 	SAFE_SVG_ATTRIBUTES,
+	SAFE_SVG_CAMEL_ATTRIBUTES,
+	SAFE_SVG_CAMEL_TAGS,
 	SAFE_SVG_TAGS,
+	isSafeSvgId,
 	isUnsafeSvgAttributeValue,
 	sanitizeInlineSvgStyle,
 	sanitizeSvgStyleSheet
@@ -60,21 +64,14 @@ export function renderKatexHtml(expression: string, displayMode: boolean): strin
 	});
 }
 
-const ALLOWED_KROKI_SVG_TAGS = [...SAFE_SVG_TAGS];
-const ALLOWED_KROKI_SVG_ATTR_NAMES = [
+const ALLOWED_KROKI_SVG_TAGS = [
 	...new Set([
-		...SAFE_SVG_ATTRIBUTES,
-		'viewBox',
-		'preserveAspectRatio',
-		'markerWidth',
-		'markerHeight',
-		'refX',
-		'refY',
-		'gradientUnits',
-		'gradientTransform',
-		'patternUnits',
-		'spreadMethod'
+		...SAFE_SVG_TAGS,
+		...SAFE_SVG_CAMEL_TAGS.filter((tag) => SAFE_SVG_TAGS.has(tag.toLowerCase()))
 	])
+];
+const ALLOWED_KROKI_SVG_ATTR_NAMES = [
+	...new Set([...SAFE_SVG_ATTRIBUTES, ...SAFE_SVG_CAMEL_ATTRIBUTES])
 ];
 const KROKI_DANGEROUS_NON_TEXT_TAGS = [
 	'script',
@@ -93,6 +90,8 @@ const KROKI_DANGEROUS_NON_TEXT_TAGS = [
 	'set',
 	'use',
 	'image',
+	'feImage',
+	'feimage',
 	'audio',
 	'video',
 	'canvas',
@@ -110,7 +109,7 @@ const KROKI_DANGEROUS_NON_TEXT_TAGS = [
 const KROKI_ALLOWED_ATTRIBUTES: Record<string, string[]> = Object.fromEntries(
 	ALLOWED_KROKI_SVG_TAGS.map((tag) => [tag, ALLOWED_KROKI_SVG_ATTR_NAMES])
 );
-// `style` element is preserved here and its CSS text is filtered separately.
+// `style` element is preserved here and its CSS text is scoped/filtered separately.
 
 function sanitizeKrokiAttribs(rawAttribs: Record<string, string>): Record<string, string> {
 	const sanitized: Record<string, string> = {};
@@ -156,10 +155,29 @@ export function sanitizeKrokiSvg(rawSvg: string): string {
 		nonTextTags: KROKI_DANGEROUS_NON_TEXT_TAGS,
 		transformTags: KROKI_TRANSFORM_TAGS
 	});
-	const withSafeStyles = sanitized.replace(
+	const rootMatch = /^(\s*)(<svg\b[^>]*>)/i.exec(sanitized);
+	if (!rootMatch) return '';
+	const [fullMatch, leadingWhitespace, rootTag] = rootMatch;
+	const rawRootId = /\sid\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(rootTag);
+	const originalId = rawRootId?.[1] ?? rawRootId?.[2] ?? '';
+	const originalScopeId = originalId && isSafeSvgId(originalId) ? originalId : '';
+	const scopeId = `kroki-svg-${createHash('sha256').update(sanitized).digest('hex').slice(0, 16)}`;
+	const withoutId = rootTag.replace(/\sid\s*=\s*(?:"[^"]*"|'[^']*')/i, '');
+	const scopedTag = /\/\s*>$/.test(withoutId)
+		? withoutId.replace(/\/\s*>$/, ` id="${scopeId}" />`)
+		: withoutId.replace(/>$/, ` id="${scopeId}">`);
+	const withRootScope =
+		sanitized.slice(0, rootMatch.index) +
+		leadingWhitespace +
+		scopedTag +
+		sanitized.slice(rootMatch.index + fullMatch.length);
+	const withSafeStyles = withRootScope.replace(
 		/<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi,
 		(_match, css: string) => {
-			const safeCss = sanitizeSvgStyleSheet(css);
+			const safeCss = sanitizeSvgStyleSheet(css, {
+				scopeId,
+				originalScopeId
+			});
 			return safeCss ? `<style>${safeCss}</style>` : '';
 		}
 	);

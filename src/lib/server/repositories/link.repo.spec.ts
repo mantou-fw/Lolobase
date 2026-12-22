@@ -103,6 +103,31 @@ describe.skipIf(!hasTestDatabaseUrl())('link.repo (PostgreSQL)', () => {
 		]);
 	});
 
+	it('returns outbound links in deterministic path order regardless of insertion order', async () => {
+		const sourcePageId = await createPage('order-source', 'Order Source');
+		await createPage('order-z', 'Order Z');
+		await createPage('order-a', 'Order A');
+		await replaceOutboundLinksForPage({
+			workspaceId: ws,
+			sourcePageId,
+			targetPaths: ['order-z', 'order-a']
+		});
+		expect((await findOutboundLinks(sourcePageId, ws)).map((link) => link.path)).toEqual([
+			'order-a',
+			'order-z'
+		]);
+		// Re-insert in reverse order; result must remain deterministic.
+		await replaceOutboundLinksForPage({
+			workspaceId: ws,
+			sourcePageId,
+			targetPaths: ['order-a', 'order-z']
+		});
+		expect((await findOutboundLinks(sourcePageId, ws)).map((link) => link.path)).toEqual([
+			'order-a',
+			'order-z'
+		]);
+	});
+
 	it('reconnects broken links when target pages are created, deleted, and recreated', async () => {
 		const futureId = await createPage('missing/future', 'Future Page');
 		expect((await findOutboundLinks(pageA, ws)).map((link) => link.path)).toEqual([

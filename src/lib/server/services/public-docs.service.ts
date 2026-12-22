@@ -30,6 +30,7 @@ import {
 } from '../repositories/workspace.repo.js';
 import { getWorkspaceDocsSnippetMap } from './docs-snippet.service.js';
 import { renderPublicMarkdownDocument } from './markdown.service.js';
+import { parsePublicAssetReference, buildPublicAssetPath } from '../security/sanitizer.js';
 import { parseAndRenderOpenApiDocument } from './openapi.service.js';
 import type {
 	PublicDocsNavGroup,
@@ -356,7 +357,18 @@ export async function getPublicDocsShell(
 			return { title: tab.title, groups: tabGroups, pages: tabPages };
 		})
 		.filter((tab) => tab.groups.length > 0 || tab.pages.length > 0);
-	const branding = resolveManifestBranding(manifest, workspace.name || workspace.slug);
+	const rawBranding = resolveManifestBranding(manifest, workspace.name || workspace.slug);
+	const rewriteBrandingAsset = (raw: string): string => {
+		if (!raw) return raw;
+		const reference = parsePublicAssetReference(raw, { siteOrigin: getPublicSiteOrigin() });
+		if (!reference) return raw;
+		return buildPublicAssetPath(workspace.slug, reference.assetId, reference.suffix);
+	};
+	const branding: DocsManifestBranding = {
+		...rawBranding,
+		logo: rewriteBrandingAsset(rawBranding.logo),
+		favicon: rewriteBrandingAsset(rawBranding.favicon)
+	};
 	return {
 		workspaceSlug: workspace.slug,
 		branding,
@@ -474,10 +486,11 @@ export async function loadPublicDocsPage(
 	const shell = await getPublicDocsShell(workspace.slug);
 	if (!shell) return null;
 	const snippets = await getWorkspaceDocsSnippetMap(workspace.slug);
-	const rendered = renderPublicMarkdownDocument(page.content, workspace.slug, snippets);
+	const siteOrigin = getPublicSiteOrigin(options.origin);
+	const rendered = renderPublicMarkdownDocument(page.content, workspace.slug, snippets, siteOrigin);
 	const openapi = resolveOpenApiHtmlForPage(page, manifest);
 	const branding = shell.branding;
-	const meta = buildSeoMeta(page, branding, workspace.slug, getPublicSiteOrigin(options.origin));
+	const meta = buildSeoMeta(page, branding, workspace.slug, siteOrigin);
 	return {
 		page: {
 			workspaceSlug: workspace.slug,

@@ -1,10 +1,16 @@
 import {
 	SAFE_SVG_ATTRIBUTES,
 	SAFE_SVG_TAGS,
+	isSafeSvgId,
 	isUnsafeSvgAttributeValue,
 	sanitizeInlineSvgStyle,
 	sanitizeSvgStyleSheet
 } from '../../domain/svg/svg-sanitize-policy.js';
+
+function generateSvgScopeId(): string {
+	const random = Math.random().toString(36).slice(2, 10);
+	return `svg-${Date.now().toString(36)}-${random}`;
+}
 
 function unwrapElement(element: Element): void {
 	const parent = element.parentNode;
@@ -25,6 +31,10 @@ function unwrapElement(element: Element): void {
  * including XML-entity-decoded/whitespace obfuscated forms.
  */
 export function hardenSvgElement(root: Element): void {
+	const originalRootId = root.getAttribute('id')?.trim() ?? '';
+	const originalScopeId = originalRootId && isSafeSvgId(originalRootId) ? originalRootId : '';
+	const scopeId = generateSvgScopeId();
+	root.setAttribute('id', scopeId);
 	const elements = [root, ...root.querySelectorAll('*')];
 	for (const element of elements) {
 		const tag = element.nodeName.toLowerCase();
@@ -38,7 +48,10 @@ export function hardenSvgElement(root: Element): void {
 			continue;
 		}
 		if (tag === 'style') {
-			const sanitizedCss = sanitizeSvgStyleSheet(element.textContent ?? '');
+			const sanitizedCss = sanitizeSvgStyleSheet(element.textContent ?? '', {
+				scopeId,
+				originalScopeId
+			});
 			if (!sanitizedCss) {
 				element.remove();
 				continue;

@@ -22,6 +22,8 @@ export interface RenderMarkdownOptions {
 	/** Public docs rendering: wiki links point to /w/<workspace>/<path> and internal embeds fall back to code. */
 	publicDocs?: boolean;
 	workspaceSlug?: string;
+	/** Canonical public site origin used for same-origin absolute asset rewrites. */
+	siteOrigin?: string;
 }
 
 interface RenderState {
@@ -201,7 +203,8 @@ function renderMarkdownHtml(
 	);
 	return sanitizeRenderedHtml(withComponents, {
 		publicDocs: Boolean(options.publicDocs),
-		workspaceSlug: options.workspaceSlug
+		workspaceSlug: options.workspaceSlug,
+		siteOrigin: options.siteOrigin
 	});
 }
 
@@ -223,11 +226,13 @@ export function renderMarkdownDocument(
 export function renderPublicMarkdownDocument(
 	rawMarkdown: string,
 	workspaceSlug: string,
-	snippets: Record<string, string> = {}
+	snippets: Record<string, string> = {},
+	siteOrigin?: string
 ): RenderedMarkdown {
 	return renderMarkdownDocument(rawMarkdown, {
 		publicDocs: true,
 		workspaceSlug,
+		siteOrigin,
 		snippets
 	});
 }

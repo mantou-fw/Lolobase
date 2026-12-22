@@ -3,15 +3,28 @@ import type { RequestHandler } from './$types';
 
 const RATE_WINDOW_MS = 60_000;
 const MAX_REQUESTS_PER_WINDOW = 60;
+const MAX_RATE_BUCKETS = 500;
+const MAX_CACHE_ENTRIES = 100;
+const CACHE_TTL_MS = 5 * 60_000;
+const MAX_CONCURRENT_FETCHES = 4;
 const rateBuckets = new Map<string, number[]>();
+const responseCache = new Map<string, { svg: string; expiresAt: number }>();
+let activeFetches = 0;
+
+function pruneRateBuckets(now: number): void {
+	for (const [key, hits] of rateBuckets) {
+		if (hits.every((hit) => now - hit >= RATE_WINDOW_MS)) rateBuckets.delete(key);
+	}
+	while (rateBuckets.size > MAX_RATE_BUCKETS) {
+		const oldest = rateBuckets.keys().next().value;
+		if (oldest === undefined) break;
+		rateBuckets.delete(oldest);
+	}
+}
 
 function consumeRateSlot(rawKey: string): boolean {
 	const now = Date.now();
-	if (rateBuckets.size > 200) {
-		for (const [key, hits] of rateBuckets) {
-			if (hits.every((hit) => now - hit >= RATE_WINDOW_MS)) rateBuckets.delete(key);
-		}
-	}
+	pruneRateBuckets(now);
 	const hits = (rateBuckets.get(rawKey) ?? []).filter((hit) => now - hit < RATE_WINDOW_MS);
 	if (hits.length >= MAX_REQUESTS_PER_WINDOW) {
 		rateBuckets.set(rawKey, hits);
@@ -20,6 +33,17 @@ function consumeRateSlot(rawKey: string): boolean {
 	hits.push(now);
 	rateBuckets.set(rawKey, hits);
 	return true;
+}
+
+function pruneResponseCache(now: number): void {
+	for (const [key, entry] of responseCache) {
+		if (entry.expiresAt <= now) responseCache.delete(key);
+	}
+	while (responseCache.size > MAX_CACHE_ENTRIES) {
+		const oldest = responseCache.keys().next().value;
+		if (oldest === undefined) break;
+		responseCache.delete(oldest);
+	}
 }
 
 function createFallbackSvg(diagramType: string, reason: string): string {
@@ -36,12 +60,28 @@ function createFallbackSvg(diagramType: string, reason: string): string {
 	</svg>`;
 }
 
-const SVG_RESPONSE_HEADERS = {
-	'Content-Type': 'image/svg+xml; charset=utf-8',
-	'Content-Disposition': 'inline; filename="diagram.svg"',
+const SVG_RESPONSE_SECURITY_HEADERS = {
 	'Content-Security-Policy': "default-src 'none'; sandbox",
 	'X-Content-Type-Options': 'nosniff'
 };
+
+const SVG_RESPONSE_HEADERS = {
+	...SVG_RESPONSE_SECURITY_HEADERS,
+	'Content-Type': 'image/svg+xml; charset=utf-8',
+	'Content-Disposition': 'inline; filename="diagram.svg"'
+};
+
+function createPlainErrorResponse(message: string, status: number, retryAfter?: string): Response {
+	return new Response(message, {
+		status,
+		headers: {
+			...SVG_RESPONSE_SECURITY_HEADERS,
+			'Content-Type': 'text/plain; charset=utf-8',
+			'Cache-Control': 'no-store',
+			...(retryAfter ? { 'Retry-After': retryAfter } : {})
+		}
+	});
+}
 
 export const GET: RequestHandler = async ({ params, getClientAddress }) => {
 	let clientKey = '';
@@ -51,32 +91,42 @@ export const GET: RequestHandler = async ({ params, getClientAddress }) => {
 		clientKey = '';
 	}
 	if (!consumeRateSlot(clientKey || 'shared')) {
-		return new Response('Too many diagram render requests', {
-			status: 429,
+		return createPlainErrorResponse('Too many diagram render requests', 429, '60');
+	}
+	const cacheKey = `${params.type}:${params.payload}`;
+	const now = Date.now();
+	const cached = responseCache.get(cacheKey);
+	if (cached && cached.expiresAt > now) {
+		return new Response(cached.svg, {
 			headers: {
 				...SVG_RESPONSE_HEADERS,
-				'Content-Type': 'text/plain; charset=utf-8',
-				'Cache-Control': 'no-store',
-				'Retry-After': '60'
+				'Cache-Control': 'public, max-age=86400'
 			}
 		});
 	}
+	if (activeFetches >= MAX_CONCURRENT_FETCHES) {
+		return createPlainErrorResponse('Diagram renderer is busy', 503, '10');
+	}
+	activeFetches += 1;
 	try {
 		const svg = await fetchKrokiSvg(params.type, params.payload);
+		pruneResponseCache(now);
+		responseCache.set(cacheKey, { svg, expiresAt: now + CACHE_TTL_MS });
 		return new Response(svg, {
 			headers: {
 				...SVG_RESPONSE_HEADERS,
 				'Cache-Control': 'public, max-age=86400'
 			}
 		});
-	} catch (err) {
-		const reason = err instanceof Error ? err.message : 'Unable to reach Kroki service';
-		return new Response(createFallbackSvg(params.type, reason), {
+	} catch {
+		return new Response(createFallbackSvg(params.type, 'Diagram renderer unavailable'), {
 			status: 200,
 			headers: {
 				...SVG_RESPONSE_HEADERS,
 				'Cache-Control': 'no-store'
 			}
 		});
+	} finally {
+		activeFetches = Math.max(0, activeFetches - 1);
 	}
 };

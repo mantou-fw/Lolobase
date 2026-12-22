@@ -293,18 +293,30 @@ describe('C-1 SVG/DOM hardening and Mermaid config', () => {
 	});
 
 	it('preserves safe Mermaid style rules/inline styles and unwraps clickable labels', async () => {
-		const payload = `<svg xmlns="http://www.w3.org/2000/svg">
+		const payload = `<svg xmlns="http://www.w3.org/2000/svg" id="diagram">
 			<style>
 				#diagram .node rect, #diagram .node polygon { fill: #ECECFF; stroke: #9370DB; stroke-width: 1px; }
 				#diagram .label text { fill: #333333; color: #333333; font-family: "Trebuchet MS", Arial, sans-serif; }
+				#diagram .node > text { fill: #112233; }
+				#diagram rect[data-look="neo"] { stroke: #445566 !important; }
+				#diagram [id$="-arrowhead"] path { fill: #778899; }
+				#diagram .doneText0 { fill: black!important; }
+				#diagram .safeImportant { fill: #abcdef ! IMPORTANT ; }
+				#diagram .badImportant { fill: red !evil; }
+				body { display: none; }
+				html { opacity: 0.25; }
+				* { fill: red; }
+				:root { --host-color: red; }
+				#host-id { display: none; }
 				@import url(https://evil.example/style.css);
 				#bad { fill: url(https://evil.example/x.svg); background: url(http://evil.example); }
 				#expr { fill: expression(alert(1)); behavior: url(x.htc); -moz-binding: url(y.xml); }
 				#js { fill: javascript:alert(1); stroke: data:image/svg+xml,AAAA; }
 				&lt;/style&gt;&lt;script&gt;alert(99)&lt;/script&gt;
 			</style>
+			<svg style="max-width: 320px; display: block" data-look="neo" />
 			<a href="javascript:alert(1)" onclick="alert(2)"><text class="label" style="fill: #333333; stroke: #9370DB; stroke-width: 1px; background: url(http://evil.example); fill: expression(alert(1));">Click label</text></a>
-			<rect id="safe" width="10" height="10" style="fill: #ECECFF; stroke: #9370DB; opacity: 0.9; position: absolute; filter: url(https://evil.example)" />
+			<rect id="safe" data-look="neo" width="10" height="10" style="fill: #ECECFF; stroke: #9370DB; opacity: 0.9; position: absolute; filter: url(https://evil.example)" />
 			<rect id="unsafe-style" width="1" height="1" style="fill: url(http://evil.example); stroke: javascript:alert(1)" />
 		</svg>`;
 
@@ -313,6 +325,9 @@ describe('C-1 SVG/DOM hardening and Mermaid config', () => {
 			const parsed = new window.DOMParser().parseFromString(payload, 'image/svg+xml');
 			const root = parsed.documentElement;
 			hardenSvgElement(root as unknown as Element);
+			const rootId = root.getAttribute('id') ?? '';
+			expect(rootId).not.toBe('');
+			expect(rootId).not.toBe('diagram');
 
 			expect(root.querySelector('a')).toBeNull();
 			const text = root.querySelector('text.label');
@@ -326,13 +341,28 @@ describe('C-1 SVG/DOM hardening and Mermaid config', () => {
 			expect(safeRect?.getAttribute('style')).toContain('opacity: 0.9');
 			expect(safeRect?.getAttribute('style')).not.toContain('position');
 			expect(safeRect?.getAttribute('style')).not.toContain('filter');
+			expect(safeRect?.getAttribute('data-look')).toBe('neo');
 			expect(root.querySelector('#unsafe-style')?.getAttribute('style')).toBeNull();
+			const nestedSvg = root.querySelector('svg');
+			expect(nestedSvg?.getAttribute('style')).toBe('max-width: 320px; display: block');
 
 			const styleText = root.querySelector('style')?.textContent ?? '';
 			expect(styleText).toContain('fill: #ECECFF');
 			expect(styleText).toContain('stroke: #9370DB');
 			expect(styleText).toContain('fill: #333333');
 			expect(styleText).toContain('font-family: "Trebuchet MS", Arial, sans-serif');
+			expect(styleText).toContain('fill: black !important');
+			expect(styleText).toContain('fill: #abcdef !important');
+			expect(styleText).not.toContain('!evil');
+			expect(styleText).toContain(`#${rootId} .node > text`);
+			expect(styleText).toContain(`#${rootId} rect[data-look="neo"]`);
+			expect(styleText).toContain(`#${rootId} [id$="-arrowhead"] path`);
+			expect(styleText).not.toContain('#diagram');
+			expect(styleText).not.toContain('#host-id');
+			expect(styleText).not.toContain('body {');
+			expect(styleText).not.toContain('html {');
+			expect(styleText).not.toContain('* {');
+			expect(styleText).not.toContain(':root');
 			for (const forbidden of [
 				'@import',
 				'@keyframes',

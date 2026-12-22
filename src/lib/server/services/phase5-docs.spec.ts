@@ -416,21 +416,66 @@ describe('Phase 5 domain: manifest validation + MDX component whitelist + OpenAP
 		expect(publicLinks).not.toContain('/_api/backup');
 		expect(publicLinks).not.toContain('/%5F');
 		expect(publicLinks).not.toContain('docs.example/_edit');
-		expect(publicLinks).toContain(`src="/_api/assets/${assetId}"`);
 		expect(publicLinks).not.toContain('src="/_api/assets/not-a-uuid"');
 		expect(publicLinks).toContain('src="/_api/diagrams/kroki/mermaid/abc_DEF-123"');
-		expect(publicLinks).toContain(`href="/_api/assets/${assetId}"`);
 		expect(publicLinks).toContain('href="https://example.com/safe"');
 		expect(publicLinks).toContain('src="https://example.com/a.png"');
+		// publicDocs without workspaceSlug must fail closed for local asset URLs.
+		expect(publicLinks).not.toContain(`src="/_api/assets/${assetId}"`);
+		expect(publicLinks).not.toContain(`href="/_api/assets/${assetId}"`);
+		expect(publicLinks).not.toContain('alt="public asset" src=');
+		const failClosedEncoded = sanitizeRenderedHtml(
+			`<img src="&#47;_api/assets/${assetId}"><a href="/_%61pi/assets/${assetId}">x</a>`,
+			{ publicDocs: true }
+		);
+		expect(failClosedEncoded).not.toContain('/_api/assets/');
+		expect(failClosedEncoded).not.toContain('/_%61pi/assets/');
+		expect(failClosedEncoded).not.toContain('src=');
+		expect(failClosedEncoded).not.toContain('href=');
 
 		const rewrittenAssets = sanitizeRenderedHtml(
-			`<p><img src="/_api/assets/${assetId}" alt="asset"><a href="/_api/assets/${assetId}">download</a></p>`,
-			{ publicDocs: true, workspaceSlug: 'docs-ws' }
+			[
+				`<p><img src="/_api/assets/${assetId}" alt="asset">`,
+				`<a href="/_api/assets/${assetId}">download</a>`,
+				`<img src="/_api/assets/${assetId}?v=2#frag" alt="query">`,
+				`<a href="https://docs.example/_api/assets/${assetId}?x=1#top">same origin</a>`,
+				`<img src="https://evil.example/_api/assets/${assetId}?v=9" alt="external">`,
+				`<img src="&#47;_api/assets/${assetId}" alt="entity">`,
+				`<img src="/_%61pi/assets/${assetId}" alt="percent"></p>`
+			].join(''),
+			{ publicDocs: true, workspaceSlug: 'docs-ws', siteOrigin: 'https://docs.example' }
 		);
 		expect(rewrittenAssets).toContain(`src="/w/docs-ws/_assets/${assetId}"`);
 		expect(rewrittenAssets).toContain(`href="/w/docs-ws/_assets/${assetId}"`);
-		expect(rewrittenAssets).not.toContain('src="/_api/assets/');
-		expect(rewrittenAssets).not.toContain('href="/_api/assets/');
+		expect(rewrittenAssets).toContain(`src="/w/docs-ws/_assets/${assetId}?v=2#frag"`);
+		expect(rewrittenAssets).toContain(`href="/w/docs-ws/_assets/${assetId}?x=1#top"`);
+		expect(rewrittenAssets).toContain(`src="https://evil.example/_api/assets/${assetId}?v=9"`);
+		expect(rewrittenAssets).not.toContain(`/w/docs-ws/_assets/${assetId}?v=9`);
+		expect(
+			(rewrittenAssets.match(new RegExp(`/w/docs-ws/_assets/${assetId}`, 'g')) ?? []).length
+		).toBe(6);
+
+		for (const href of [
+			'https:/_edit',
+			'http:/_tokens',
+			'https:/./_edit',
+			'https:/%5fedit',
+			'https:/../_edit',
+			'https:_edit',
+			'http:_tokens',
+			'HTTPS:/_edit',
+			' \thttps:/_edit '
+		]) {
+			const malformedScheme = sanitizeRenderedHtml(`<a href="${href.trim()}">bad</a>`, {
+				publicDocs: true,
+				workspaceSlug: 'docs-ws'
+			});
+			expect(malformedScheme, href).not.toContain('href=');
+			expect(malformedScheme, href).not.toContain('_edit');
+			expect(malformedScheme, href).not.toContain('_tokens');
+		}
+		const nonPublicMalformed = sanitizeRenderedHtml('<a href="https:/_edit">bad</a>');
+		expect(nonPublicMalformed).not.toContain('href=');
 
 		const bypassAttempts = sanitizeRenderedHtml(
 			[
@@ -857,6 +902,9 @@ describe('Phase 5 domain: manifest validation + MDX component whitelist + OpenAP
 			'0177.0.0.1',
 			'017700000001',
 			'999.1.1.1',
+			'127.0.0.1.',
+			'127.0.0.1.x',
+			'127.0.0.1.example',
 			'2002:7f00:1::',
 			'2001:0:4136:e378:8000:63bf:80ff:ffff',
 			'fc00::1',
@@ -1094,6 +1142,15 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 	let privateAssetId = '';
 	let excludedAssetId = '';
 	let otherAssetId = '';
+	let snippetAssetId = '';
+	let encodedEntityAssetId = '';
+	let encodedPercentAssetId = '';
+	let queryAssetId = '';
+	let codeMentionAssetId = '';
+	let commentMentionAssetId = '';
+	let proseMentionAssetId = '';
+	let brandAssetId = '';
+	let brandFaviconAssetId = '';
 
 	beforeAll(async () => {
 		await resetTestDatabase();
@@ -1425,12 +1482,59 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 			sizeBytes: publicAssetBytes.length,
 			createdAt: now
 		});
+		const extraAssets = await Promise.all(
+			[
+				'snippet-asset.png',
+				'encoded-entity.png',
+				'encoded-percent.png',
+				'query-asset.png',
+				'code-mention.png',
+				'comment-mention.png',
+				'prose-mention.png',
+				'brand-asset.png',
+				'brand-favicon.png'
+			].map((name) =>
+				insertAsset({
+					workspaceId: 'default',
+					fileName: name,
+					storedName: name,
+					mimeType: 'image/png',
+					kind: 'image',
+					sizeBytes: publicAssetBytes.length,
+					createdAt: now
+				})
+			)
+		);
 		publicAssetId = publicAsset.id;
 		unreferencedAssetId = unreferencedAsset.id;
 		privateAssetId = privateAsset.id;
 		excludedAssetId = excludedAsset.id;
 		otherAssetId = otherAsset.id;
-		for (const name of ['public-asset.png', 'unreferenced.png', 'private.png', 'excluded.png', 'other.png']) {
+		snippetAssetId = extraAssets[0]!.id;
+		encodedEntityAssetId = extraAssets[1]!.id;
+		encodedPercentAssetId = extraAssets[2]!.id;
+		queryAssetId = extraAssets[3]!.id;
+		codeMentionAssetId = extraAssets[4]!.id;
+		commentMentionAssetId = extraAssets[5]!.id;
+		proseMentionAssetId = extraAssets[6]!.id;
+		brandAssetId = extraAssets[7]!.id;
+		brandFaviconAssetId = extraAssets[8]!.id;
+		for (const name of [
+			'public-asset.png',
+			'unreferenced.png',
+			'private.png',
+			'excluded.png',
+			'other.png',
+			'snippet-asset.png',
+			'encoded-entity.png',
+			'encoded-percent.png',
+			'query-asset.png',
+			'code-mention.png',
+			'comment-mention.png',
+			'prose-mention.png',
+			'brand-asset.png',
+			'brand-favicon.png'
+		]) {
 			await writeFile(path.join(assetsTempDir, name), publicAssetBytes);
 		}
 		await insertPage({
@@ -1485,6 +1589,89 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 			description: 'References an asset from another workspace',
 			icon: '',
 			content: `![Other](/_api/assets/${otherAssetId})`,
+			tags: [],
+			publishState: 'published',
+			outboundTargets: [],
+			now,
+			visibility: 'public'
+		});
+		await saveWorkspaceDocsSnippet(
+			{
+				name: 'asset-snippet',
+				title: 'Asset snippet',
+				content: `![Snippet asset](/_api/assets/${snippetAssetId})`
+			},
+			'default'
+		);
+		await insertPage({
+			workspaceId: 'default',
+			path: 'docs/asset-snippet',
+			title: 'Snippet Asset Page',
+			description: 'References an asset through an expanded snippet',
+			icon: '',
+			content: '# Snippet Asset\n\n{{snippet:asset-snippet}}',
+			tags: [],
+			publishState: 'published',
+			outboundTargets: [],
+			now,
+			visibility: 'public'
+		});
+		await insertPage({
+			workspaceId: 'default',
+			path: 'docs/asset-encoded-entity',
+			title: 'Encoded Entity Asset Page',
+			description: 'References an asset through an HTML entity',
+			icon: '',
+			content: `![Encoded entity](&#47;_api/assets/${encodedEntityAssetId})`,
+			tags: [],
+			publishState: 'published',
+			outboundTargets: [],
+			now,
+			visibility: 'public'
+		});
+		await insertPage({
+			workspaceId: 'default',
+			path: 'docs/asset-encoded-percent',
+			title: 'Encoded Percent Asset Page',
+			description: 'References an asset through percent encoding',
+			icon: '',
+			content: `![Encoded percent](/_%61pi/assets/${encodedPercentAssetId})`,
+			tags: [],
+			publishState: 'published',
+			outboundTargets: [],
+			now,
+			visibility: 'public'
+		});
+		await insertPage({
+			workspaceId: 'default',
+			path: 'docs/asset-query',
+			title: 'Query Asset Page',
+			description: 'References an asset with query and hash',
+			icon: '',
+			content: `![Query](/_api/assets/${queryAssetId}?v=2#frag)`,
+			tags: [],
+			publishState: 'published',
+			outboundTargets: [],
+			now,
+			visibility: 'public'
+		});
+		await insertPage({
+			workspaceId: 'default',
+			path: 'docs/asset-mentions',
+			title: 'Asset Mentions Page',
+			description: 'Mentions asset URLs in non-rendered contexts',
+			icon: '',
+			content: [
+				'# Mentions',
+				'',
+				'```',
+				`/_api/assets/${codeMentionAssetId}`,
+				'```',
+				'',
+				`<!-- /_api/assets/${commentMentionAssetId} -->`,
+				'',
+				`Prose mention /_api/assets/${proseMentionAssetId} here.`
+			].join('\n'),
 			tags: [],
 			publishState: 'published',
 			outboundTargets: [],
@@ -1753,6 +1940,56 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 		);
 		try {
 			expect(await readPublicAssetBinary('default', publicAssetId)).toBeNull();
+		} finally {
+			await updateWorkspaceDocsManifest(
+				'default',
+				importedManifest as unknown as Record<string, unknown>
+			);
+		}
+	});
+
+	it('resolves public asset refs from rendered output and ignores non-rendered mentions/branding', async () => {
+		const snippetPage = await loadPublicDocsPage('default', 'docs/asset-snippet');
+		expect(snippetPage?.page?.html).toContain(`src="/w/default/_assets/${snippetAssetId}"`);
+		expect(await readPublicAssetBinary('default', snippetAssetId)).not.toBeNull();
+
+		for (const [path, assetId] of [
+			['docs/asset-encoded-entity', encodedEntityAssetId],
+			['docs/asset-encoded-percent', encodedPercentAssetId],
+			['docs/asset-query', queryAssetId]
+		] as const) {
+			const rendered = await loadPublicDocsPage('default', path);
+			expect(rendered?.page?.html, path).toContain(`/w/default/_assets/${assetId}`);
+			expect(await readPublicAssetBinary('default', assetId), path).not.toBeNull();
+		}
+		const queryPage = await loadPublicDocsPage('default', 'docs/asset-query');
+		expect(queryPage?.page?.html).toContain(
+			`src="/w/default/_assets/${queryAssetId}?v=2#frag"`
+		);
+
+		for (const hiddenId of [codeMentionAssetId, commentMentionAssetId, proseMentionAssetId]) {
+			expect(await readPublicAssetBinary('default', hiddenId), hiddenId).toBeNull();
+		}
+
+		try {
+			const brandedManifest = {
+				...importedManifest,
+				branding: {
+					...(importedManifest.branding ?? {}),
+					name: 'Acme Docs',
+					logo: `/_api/assets/${brandAssetId}`,
+					favicon: `/_api/assets/${brandFaviconAssetId}`
+				}
+			};
+			await updateWorkspaceDocsManifest(
+				'default',
+				brandedManifest as unknown as Record<string, unknown>
+			);
+			const shell = await getPublicDocsShell('default');
+			expect(shell?.branding.logo).toBe(`/w/default/_assets/${brandAssetId}`);
+			expect(shell?.branding.favicon).toBe(`/w/default/_assets/${brandFaviconAssetId}`);
+			expect(await readPublicAssetBinary('default', brandAssetId)).not.toBeNull();
+			expect(await readPublicAssetBinary('default', brandFaviconAssetId)).not.toBeNull();
 		} finally {
 			await updateWorkspaceDocsManifest(
 				'default',

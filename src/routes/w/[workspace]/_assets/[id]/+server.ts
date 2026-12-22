@@ -2,8 +2,10 @@ import { buildAssetResponseMetadata } from '#lib/server/security/asset-response.
 import { readPublicAssetBinary } from '#lib/server/services/public-asset.service.js';
 import type { RequestHandler } from './$types';
 
-export const GET: RequestHandler = async ({ params }) => {
-	const asset = await readPublicAssetBinary(params.workspace, params.id);
+export const GET: RequestHandler = async ({ params, url }) => {
+	const asset = await readPublicAssetBinary(params.workspace, params.id, {
+		requestOrigin: url?.origin
+	});
 	if (!asset) {
 		return new Response(null, {
 			status: 404,
