@@ -30,7 +30,7 @@
 			<EmptyState
 				icon={Image}
 				title="No assets uploaded yet"
-				description="Drop an image or document above to store it locally and index it in SurrealDB."
+				description="Drop an image or document above to store it locally and index it in PostgreSQL."
 			/>
 		{:else}
 			<div class="grid gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">

@@ -3,6 +3,9 @@
 	"version": "0.0.1",
 	"private": true,
 	"type": "module",
+	"engines": {
+		"node": ">=22.15"
+	},
 	"imports": {
 		"#lib": "./src/lib/index.js",
 		"#lib/*": "./src/lib/*"
@@ -17,6 +20,10 @@
 		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
 		"test:unit": "vitest",
 		"test": "npm run test:unit -- --run",
+		"docs:check": "node --experimental-strip-types scripts/check-docs.ts",
+		"docs:reindex": "node --experimental-strip-types scripts/reindex-docs.ts",
+		"github:sync-reset": "node --experimental-strip-types scripts/github-sync-state.ts",
+		"smoke": "node scripts/smoke-test.mjs",
 		"deploy:proxmox": "powershell -ExecutionPolicy Bypass -File scripts/deploy-proxmox.ps1",
 		"infra:plan": "terraform -chdir=infra/terraform plan",
 		"infra:apply": "terraform -chdir=infra/terraform apply"
@@ -31,9 +38,13 @@
 		"@tailwindcss/vite": "^4.3.5",
 		"@types/katex": "^0.16.8",
 		"@types/node": "^26",
+		"@types/pg": "^8.23.1",
 		"@types/sanitize-html": "^2.16.2",
 		"bits-ui": "^2.24.0",
 		"cn": "^0.5.2",
+		"devalue": "6.0.4",
+		"drizzle-kit": "^0.31.11",
+		"happy-dom": "^21.0.4",
 		"shadcn-svelte": "^1.8.2",
 		"svelte": "^5.57.3",
 		"svelte-check": "^4.7.8",
@@ -47,14 +58,17 @@
 	},
 	"dependencies": {
 		"@lucide/svelte": "^1.88.0",
-		"@surrealdb/node": "^3.2.0",
-		"@surrealdb/node-native": "^4.0.2",
+		"drizzle-orm": "^0.45.4",
+		"entities": "^9.0.0",
+		"htmlparser2": "^12.0.0",
 		"katex": "^0.19.1",
 		"marked": "^18.4.0",
+		"mdast-util-from-markdown": "^2.1.0",
 		"mermaid": "^12.4.1",
 		"mode-watcher": "^1.1.0",
+		"pg": "^8.23.1",
 		"sanitize-html": "^2.18.2",
-		"surrealdb": "^2.2.2",
+		"yaml": "^2.9.1",
 		"zod": "^4.6.7"
 	}
 }

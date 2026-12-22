@@ -43,7 +43,7 @@
 		{ href: '/_tags', label: 'Tags', icon: Tags },
 		{ href: '/_graph', label: 'Knowledge Graph', icon: Network },
 		{ href: '/_draw', label: 'Canvas / Excalidraw', icon: PenTool },
-		{ href: '/_approvals', label: 'Approvals', icon: GitPullRequest, showPendingBadge: true }
+		{ href: '/_reviews', label: 'Approvals', icon: GitPullRequest, showPendingBadge: true }
 	] as const;
 
 	function isNavActive(href: string): boolean {

@@ -1,13 +1,77 @@
 export const MCP_AGENT_GUIDE_URI = 'wiki://_guide/agent-instructions';
 
+export interface AgentApiEndpoint {
+	method: string;
+	path: string;
+	description: string;
+	auth: string;
+}
+
+/** Public, agent-ready HTTP endpoints exposed by Lolobase. */
+export const AGENT_API_ENDPOINTS: AgentApiEndpoint[] = [
+	{
+		method: 'GET',
+		path: '/llms.txt',
+		description:
+			'Markdown link index of public wiki pages (title, canonical .md URL, description). Optional ?workspace=<slug> (default: default workspace).',
+		auth: 'none'
+	},
+	{
+		method: 'GET',
+		path: '/llms-full.txt',
+		description:
+			'Merged full Markdown documentation for all public pages in one workspace. Supports ?workspace=<slug> (default: default workspace).',
+		auth: 'none'
+	},
+	{
+		method: 'GET',
+		path: '/skill.md',
+		description: 'Agent skill document describing product capabilities, public documentation endpoints, and MCP usage.',
+		auth: 'none'
+	},
+	{
+		method: 'GET',
+		path: '/sitemap.xml',
+		description:
+			'Dynamic XML sitemap of public, published, non-excluded documentation pages across workspaces.',
+		auth: 'none'
+	},
+	{
+		method: 'GET',
+		path: '/w/{workspace}/{path}.md',
+		description: 'Raw Markdown for a single visibility=public page; private, workspace-only, or missing pages return 404.',
+		auth: 'none'
+	},
+	{
+		method: 'POST',
+		path: '/_mcp',
+		description: 'Streamable HTTP MCP JSON-RPC 2.0 endpoint (Bearer wkb_... token, workspace- and RBAC-scoped).',
+		auth: 'bearer'
+	},
+	{
+		method: 'GET',
+		path: '/_mcp',
+		description: 'Authenticated MCP server metadata and token scope summary.',
+		auth: 'bearer'
+	},
+	{
+		method: 'OPTIONS',
+		path: '/_mcp',
+		description: 'CORS preflight for MCP clients.',
+		auth: 'none'
+	}
+];
+
 export const MCP_SERVER_INSTRUCTIONS = [
-	'You are connected to a local Wiki KB (SvelteKit + embedded SurrealDB) via Streamable HTTP MCP.',
+	'You are connected to a local Wiki KB (SvelteKit + PostgreSQL) via Streamable HTTP MCP.',
 	'Always inspect existing pages first (`list_pages`, `search_pages`, `get_knowledge_graph`) before creating or updating content to avoid duplicate paths and to link related articles.',
 	'Page paths MUST be lowercase slash-separated slugs without a leading slash (e.g. "architecture/auth-flow", "guides/deployment").',
 	'Connect related pages in the Obsidian-style Knowledge Graph using `[[path/to/page]]` or `[[path/to/page|Display Title]]` wikilinks.',
 	'Supported rich Markdown blocks: Mermaid (```mermaid), KaTeX math ($...$ / $$...$$), PlantUML (```plantuml), Kroki diagrams (```graphviz, ```d2, ```erd, ```kroki:<type>), Excalidraw embeds (```excalidraw), Kanban embeds (```kanban), and Note embeds (```note).',
 	'Workspace also supports lightweight Notes (`list_notes`, `create_note`, `update_note`) and multi-board Kanban task tracking (`list_kanban_boards`, `get_kanban_board`, `create_kanban_task`, `move_kanban_task`).',
-	'When modifying sensitive or review-gated pages (or if your token lacks `pages:write`), use `submit_edit_proposal` so a human reviewer can approve your diff in /_approvals.',
+	'When modifying sensitive or review-gated pages (or if your token lacks `pages:write`), use `submit_edit_proposal` so a human reviewer can approve your diff in /_reviews.',
+	'Use `search_docs`, `get_page_by_slug`, `list_nav_tree`, and `list_api_endpoints` for fast, policy-filtered documentation discovery and agent-ready endpoint discovery.',
+	'Public unauthenticated documentation is also available at /llms.txt, /llms-full.txt?workspace=<slug>, /skill.md, and /w/<workspace>/<path>.md (visibility=public pages only).',
 	'Call `get_agent_guide` or read resource `wiki://_guide/agent-instructions` for the complete authoring playbook.'
 ].join('\n');
 
@@ -117,7 +181,7 @@ export const MCP_PROMPTS: McpPromptDefinition[] = [
 						'Follow this workflow:',
 						`1. Call \`get_page\` with path "${args.path || 'home'}" and \`get_page_comments\` to see existing context and open review notes.`,
 						'2. Preserve existing valid `[[wikilinks]]`, tags, and diagrams unless the goal specifically changes them.',
-						'3. Submit the revision via `submit_edit_proposal` with a concise `changeSummary` so reviewers can approve the diff in /_approvals.'
+						'3. Submit the revision via `submit_edit_proposal` with a concise `changeSummary` so reviewers can approve the diff in /_reviews.'
 					].join('\n')
 				}
 			}
@@ -142,26 +206,26 @@ Endpoint: \`${endpointUrl}\` (Streamable HTTP JSON-RPC 2.0, Bearer token auth).
 3. **Check Graph & Tags**: Call \`get_knowledge_graph\` and \`list_tags\` to reuse canonical tags and link related articles.
 4. **Respect Review Policy**:
    - Use \`create_page\` / \`update_page\` for direct edits when your token holds \`mcp:write\` + \`pages:write\`.
-   - Use \`submit_edit_proposal\` (requires \`mcp:write\` + \`approvals:submit\`) when proposing changes for human review in \`/_approvals\`.
+   - Use \`submit_edit_proposal\` (requires \`mcp:write\` + \`approvals:submit\`) when proposing changes for human review in \`/_reviews\`.
    - Use \`add_comment\` (supports optional \`selectedText\` for inline annotations) to leave feedback without modifying page content.
 
 ## 2. Path & Structure Conventions
 
 - Paths MUST be lowercase, slash-separated slugs with **no leading slash** and **no file extension**:
-  - Good: \`architecture/surrealdb\`, \`guides/proxmox-deploy\`, \`runbooks/incident-response\`
+  - Good: \`architecture/postgresql\`, \`guides/proxmox-deploy\`, \`runbooks/incident-response\`
   - Bad: \`/Guides/Deploy.md\`, \`my page\`
 - Always include:
   - Concise \`title\`
   - Short 1-sentence \`description\` (shown in search & listings)
-  - 2–5 lowercase \`tags\` (e.g. \`["architecture", "surrealdb", "mcp"]\`)
+  - 2–5 lowercase \`tags\` (e.g. \`["architecture", "postgresql", "mcp"]\`)
   - Clear H2/H3 Markdown headings (automatically powers the right-hand Table of Contents)
 
 ## 3. Connecting the Knowledge Graph (\`[[wikilinks]]\`)
 
-The Wiki KB automatically indexes \`[[...]]\` links into SurrealDB \`links_to\` graph edges for \`/_graph\`:
+The Wiki KB automatically indexes \`[[...]]\` links into PostgreSQL \`page_links\` rows for \`/_graph\`:
 
-- Link by exact path: \`[[architecture/surrealdb]]\`
-- Link with custom label: \`[[architecture/surrealdb|SurrealDB Storage Architecture]]\`
+- Link by exact path: \`[[architecture/postgresql]]\`
+- Link with custom label: \`[[architecture/postgresql|PostgreSQL Storage Architecture]]\`
 - Whenever creating a new page, link at least 1–2 related existing pages (e.g. inline or in a \`## Related Pages\` section) so it does not become an orphan node.
 
 ## 4. Rich Diagrams, Math & Canvas Syntax
@@ -173,12 +237,12 @@ The Wiki KB automatically indexes \`[[...]]\` links into SurrealDB \`links_to\` 
 | **PlantUML** | \`\`\`plantuml ... \`\`\` |
 | **Kroki** | \`\`\`graphviz\`, \`\`\`d2\`, \`\`\`erd\`, or \`\`\`kroki:<diagram-type>\` |
 | **Excalidraw Embed** | \`\`\`excalidraw\` containing a saved drawing ID |
-| **Kanban Board Embed** | \`\`\`kanban\` containing a \`kanban_board:...\` ID |
-| **Note Embed** | \`\`\`note\` containing a \`note:...\` ID |
+| **Kanban Board Embed** | \`\`\`kanban\` containing a Kanban board UUID |
+| **Note Embed** | \`\`\`note\` containing a note UUID |
 
 ## 5. Available MCP Tools Reference
 
-- **Read**: \`get_agent_guide\`, \`list_pages\`, \`search_pages\`, \`get_page\`, \`list_tags\`, \`get_knowledge_graph\`, \`get_page_comments\`, \`list_notes\`, \`get_note\`, \`list_kanban_boards\`, \`get_kanban_board\`
+- **Read**: \`get_agent_guide\`, \`list_pages\`, \`search_pages\`, \`get_page\`, \`search_docs\`, \`get_page_by_slug\`, \`list_nav_tree\`, \`list_api_endpoints\`, \`list_tags\`, \`get_knowledge_graph\`, \`get_page_comments\`, \`list_notes\`, \`get_note\`, \`list_kanban_boards\`, \`get_kanban_board\`
 - **Write**: \`create_page\`, \`update_page\`, \`add_comment\`, \`submit_edit_proposal\`, \`create_note\`, \`update_note\`, \`delete_note\`, \`create_kanban_task\`, \`update_kanban_task\`, \`move_kanban_task\`, \`delete_kanban_task\`
 - **Resources**: \`wiki://<workspace>/<path>\` and \`wiki://_guide/agent-instructions\`
 - **Prompts**: \`write_wiki_page\`, \`link_knowledge_graph\`, \`propose_page_update\`

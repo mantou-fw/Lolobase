@@ -29,6 +29,13 @@ import { createTask } from './kanban.service.js';
 import { renderMarkdownDocument } from './markdown.service.js';
 import { createPage } from './page.service.js';
 
+function isUniqueViolation(error: unknown): boolean {
+	if (!error || typeof error !== 'object') return false;
+	const candidate = error as { code?: string; cause?: unknown };
+	if (candidate.code === '23505') return true;
+	return candidate.cause ? isUniqueViolation(candidate.cause) : false;
+}
+
 function toNoteDetail(row: NoteRow): NoteDetail {
 	const summary = toNoteSummary(row);
 	const checklist = parseMarkdownChecklists(row.content);
@@ -75,7 +82,7 @@ export async function getNoteDetail(
 	noteId: string,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<NoteDetail | null> {
-	const row = await findNoteById(noteId);
+	const row = await findNoteById(noteId, workspaceId);
 	if (!row || row.workspaceId !== workspaceId) return null;
 	return toNoteDetail(row);
 }
@@ -115,45 +122,56 @@ export async function openOrCreateDailyNote(
 		return { note: toNoteDetail(existing), created: false };
 	}
 
-	const created = await insertNote({
-		workspaceId,
-		title: buildDailyNoteTitle(dailyDate),
-		content: buildDailyNoteTemplate(dailyDate),
-		tags: ['daily'],
-		color: 'sky',
-		isPinned: false,
-		isArchived: false,
-		isDaily: true,
-		dailyDate,
-		linkedPagePath: '',
-		authorId: actor.id,
-		authorName: actor.name,
-		now: new Date().toISOString()
-	});
+	try {
+		const created = await insertNote({
+			workspaceId,
+			title: buildDailyNoteTitle(dailyDate),
+			content: buildDailyNoteTemplate(dailyDate),
+			tags: ['daily'],
+			color: 'sky',
+			isPinned: false,
+			isArchived: false,
+			isDaily: true,
+			dailyDate,
+			linkedPagePath: '',
+			authorId: actor.id,
+			authorName: actor.name,
+			now: new Date().toISOString()
+		});
 
-	return { note: toNoteDetail(created), created: true };
+		return { note: toNoteDetail(created), created: true };
+	} catch (error) {
+		if (isUniqueViolation(error)) {
+			const raced = await findDailyNoteByDate(dailyDate, workspaceId);
+			if (raced) return { note: toNoteDetail(raced), created: false };
+		}
+		throw error;
+	}
 }
 
 export async function updateNote(
 	input: UpdateNoteInput,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<NoteDetail> {
-	const existing = await findNoteById(input.id);
+	const existing = await findNoteById(input.id, workspaceId);
 	if (!existing || existing.workspaceId !== workspaceId) {
 		throw new Error('Note not found in active workspace');
 	}
 
-	const updated = await updateNoteRecord({
-		id: existing.id,
-		title: input.title.trim() || 'Untitled Note',
-		content: input.content,
-		tags: input.tags,
-		color: input.color,
-		isPinned: input.isPinned ?? existing.isPinned,
-		isArchived: input.isArchived ?? existing.isArchived,
-		linkedPagePath: input.linkedPagePath,
-		now: new Date().toISOString()
-	});
+	const updated = await updateNoteRecord(
+		{
+			id: existing.id,
+			title: input.title.trim() || 'Untitled Note',
+			content: input.content,
+			tags: input.tags,
+			color: input.color,
+			isPinned: input.isPinned ?? existing.isPinned,
+			isArchived: input.isArchived ?? existing.isArchived,
+			linkedPagePath: input.linkedPagePath,
+			now: new Date().toISOString()
+		},
+		workspaceId
+	);
 	return toNoteDetail(updated);
 }
 
@@ -162,22 +180,25 @@ export async function toggleNotePin(
 	isPinned: boolean,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<NoteDetail> {
-	const existing = await findNoteById(noteId);
+	const existing = await findNoteById(noteId, workspaceId);
 	if (!existing || existing.workspaceId !== workspaceId) {
 		throw new Error('Note not found in active workspace');
 	}
 
-	const updated = await updateNoteRecord({
-		id: existing.id,
-		title: existing.title,
-		content: existing.content,
-		tags: existing.tags,
-		color: existing.color,
-		isPinned,
-		isArchived: existing.isArchived,
-		linkedPagePath: existing.linkedPagePath,
-		now: new Date().toISOString()
-	});
+	const updated = await updateNoteRecord(
+		{
+			id: existing.id,
+			title: existing.title,
+			content: existing.content,
+			tags: existing.tags,
+			color: existing.color,
+			isPinned,
+			isArchived: existing.isArchived,
+			linkedPagePath: existing.linkedPagePath,
+			now: new Date().toISOString()
+		},
+		workspaceId
+	);
 	return toNoteDetail(updated);
 }
 
@@ -186,22 +207,25 @@ export async function toggleNoteArchive(
 	isArchived: boolean,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<NoteDetail> {
-	const existing = await findNoteById(noteId);
+	const existing = await findNoteById(noteId, workspaceId);
 	if (!existing || existing.workspaceId !== workspaceId) {
 		throw new Error('Note not found in active workspace');
 	}
 
-	const updated = await updateNoteRecord({
-		id: existing.id,
-		title: existing.title,
-		content: existing.content,
-		tags: existing.tags,
-		color: existing.color,
-		isPinned: isArchived ? false : existing.isPinned,
-		isArchived,
-		linkedPagePath: existing.linkedPagePath,
-		now: new Date().toISOString()
-	});
+	const updated = await updateNoteRecord(
+		{
+			id: existing.id,
+			title: existing.title,
+			content: existing.content,
+			tags: existing.tags,
+			color: existing.color,
+			isPinned: isArchived ? false : existing.isPinned,
+			isArchived,
+			linkedPagePath: existing.linkedPagePath,
+			now: new Date().toISOString()
+		},
+		workspaceId
+	);
 	return toNoteDetail(updated);
 }
 
@@ -210,23 +234,26 @@ export async function toggleNoteChecklistItem(
 	lineIndex: number,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<NoteDetail> {
-	const existing = await findNoteById(noteId);
+	const existing = await findNoteById(noteId, workspaceId);
 	if (!existing || existing.workspaceId !== workspaceId) {
 		throw new Error('Note not found in active workspace');
 	}
 
 	const nextContent = toggleChecklistItemAtLine(existing.content, lineIndex);
-	const updated = await updateNoteRecord({
-		id: existing.id,
-		title: existing.title,
-		content: nextContent,
-		tags: existing.tags,
-		color: existing.color,
-		isPinned: existing.isPinned,
-		isArchived: existing.isArchived,
-		linkedPagePath: existing.linkedPagePath,
-		now: new Date().toISOString()
-	});
+	const updated = await updateNoteRecord(
+		{
+			id: existing.id,
+			title: existing.title,
+			content: nextContent,
+			tags: existing.tags,
+			color: existing.color,
+			isPinned: existing.isPinned,
+			isArchived: existing.isArchived,
+			linkedPagePath: existing.linkedPagePath,
+			now: new Date().toISOString()
+		},
+		workspaceId
+	);
 	return toNoteDetail(updated);
 }
 
@@ -234,11 +261,11 @@ export async function deleteNote(
 	noteId: string,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<{ deletedId: string }> {
-	const existing = await findNoteById(noteId);
+	const existing = await findNoteById(noteId, workspaceId);
 	if (!existing || existing.workspaceId !== workspaceId) {
 		throw new Error('Note not found in active workspace');
 	}
-	await deleteNoteById(existing.id);
+	await deleteNoteById(existing.id, workspaceId);
 	return { deletedId: existing.id };
 }
 
@@ -246,7 +273,7 @@ export async function promoteNoteToWikiPage(
 	input: PromoteNoteToPageInput,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<{ page: PageDetail; note: NoteDetail }> {
-	const existing = await findNoteById(input.noteId);
+	const existing = await findNoteById(input.noteId, workspaceId);
 	if (!existing || existing.workspaceId !== workspaceId) {
 		throw new Error('Note not found in active workspace');
 	}
@@ -265,17 +292,20 @@ export async function promoteNoteToWikiPage(
 		workspaceId
 	);
 
-	const updated = await updateNoteRecord({
-		id: existing.id,
-		title: existing.title,
-		content: existing.content,
-		tags: existing.tags,
-		color: existing.color,
-		isPinned: existing.isPinned,
-		isArchived: existing.isArchived,
-		linkedPagePath: page.path,
-		now: new Date().toISOString()
-	});
+	const updated = await updateNoteRecord(
+		{
+			id: existing.id,
+			title: existing.title,
+			content: existing.content,
+			tags: existing.tags,
+			color: existing.color,
+			isPinned: existing.isPinned,
+			isArchived: existing.isArchived,
+			linkedPagePath: page.path,
+			now: new Date().toISOString()
+		},
+		workspaceId
+	);
 
 	return { page, note: toNoteDetail(updated) };
 }
@@ -285,7 +315,7 @@ export async function extractNoteToKanbanTask(
 	actorName: string,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<KanbanTask> {
-	const existing = await findNoteById(input.noteId);
+	const existing = await findNoteById(input.noteId, workspaceId);
 	if (!existing || existing.workspaceId !== workspaceId) {
 		throw new Error('Note not found in active workspace');
 	}

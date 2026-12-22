@@ -3,6 +3,7 @@ import { createMcpTokenSchema, mcpTokenIdSchema } from '#lib/domain/mcp/mcp.sche
 import { hasPermission } from '#lib/domain/rbac/rbac.policy.js';
 import { listPublicToolCatalog } from '#lib/server/mcp/tools.js';
 import { assertPermission } from '#lib/server/security/auth-guard.js';
+import { resolveActiveWorkspaceSlug } from '#lib/server/security/workspace-context.js';
 import {
 	createMcpToken,
 	deleteMcpToken,
@@ -13,7 +14,8 @@ import {
 export const fetchMcpTokens = query(async () => {
 	const actor = await assertPermission('mcp:use');
 	const includeAll = hasPermission(actor.rbacRole, 'rbac:manage');
-	return listMcpTokens(actor.id, includeAll);
+	const workspace = await resolveActiveWorkspaceSlug();
+	return listMcpTokens(actor.id, includeAll, workspace);
 });
 
 export const fetchMcpToolCatalog = query(async () => {
@@ -30,14 +32,16 @@ export const createMcpTokenCommand = command(createMcpTokenSchema, async (input)
 
 export const revokeMcpTokenCommand = command(mcpTokenIdSchema, async ({ id }) => {
 	const actor = await assertPermission('mcp:use');
-	const updated = await revokeMcpToken(id, actor);
+	const workspace = await resolveActiveWorkspaceSlug();
+	const updated = await revokeMcpToken(id, actor, workspace);
 	await fetchMcpTokens().refresh();
 	return updated;
 });
 
 export const deleteMcpTokenCommand = command(mcpTokenIdSchema, async ({ id }) => {
 	const actor = await assertPermission('mcp:use');
-	const result = await deleteMcpToken(id, actor);
+	const workspace = await resolveActiveWorkspaceSlug();
+	const result = await deleteMcpToken(id, actor, workspace);
 	await fetchMcpTokens().refresh();
 	return result;
 });

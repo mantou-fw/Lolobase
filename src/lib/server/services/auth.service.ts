@@ -1,13 +1,14 @@
 import type { SignInInput, SignUpInput } from '../../domain/auth/auth.schema.js';
 import type { PublicUser, UserRole } from '../../domain/auth/auth.types.js';
+import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { findRoleBySlug } from '../repositories/rbac.repo.js';
 import {
 	authenticateNativeToken,
 	countUsers,
 	findPublicUserByEmail,
 	listPublicUsers,
+	registerNativeUser,
 	signinNativeUser,
-	signupNativeUser,
 	updateUserRoleRecord,
 	type NativeAuthResult
 } from '../repositories/user.repo.js';
@@ -32,14 +33,10 @@ export async function registerUser(input: SignUpInput): Promise<NativeAuthResult
 		throw new Error('An account with this email already exists');
 	}
 
-	const existingCount = await countUsers();
-	const role: UserRole = existingCount === 0 ? 'admin' : 'editor';
-
-	return signupNativeUser({
+	return registerNativeUser({
 		email: input.email,
 		name: input.name,
 		password: input.password,
-		role,
 		avatarColor: pickAvatarColor(input.email)
 	});
 }
@@ -61,10 +58,14 @@ export async function listAllUsers(): Promise<PublicUser[]> {
 	return listPublicUsers();
 }
 
-export async function changeUserRole(userId: string, role: UserRole): Promise<PublicUser> {
-	const targetRole = await findRoleBySlug(role);
+export async function changeUserRole(
+	userId: string,
+	role: UserRole,
+	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG
+): Promise<PublicUser> {
+	const targetRole = await findRoleBySlug(role, workspaceSlug);
 	if (!targetRole) {
 		throw new Error(`Role "${role}" does not exist`);
 	}
-	return updateUserRoleRecord(userId, targetRole.slug);
+	return updateUserRoleRecord(userId, targetRole.slug, workspaceSlug);
 }

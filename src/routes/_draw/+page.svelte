@@ -202,7 +202,7 @@
 		<Dialog.Header>
 			<Dialog.Title>New Drawing Canvas</Dialog.Title>
 			<Dialog.Description>
-				Saved in Excalidraw v2 JSON format inside your local SurrealDB workspace.
+				Saved in Excalidraw v2 JSON format inside your local PostgreSQL workspace.
 			</Dialog.Description>
 		</Dialog.Header>
 		<form onsubmit={handleCreate} class="space-y-4">

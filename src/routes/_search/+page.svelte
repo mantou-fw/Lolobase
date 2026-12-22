@@ -41,7 +41,7 @@
 	<div class="space-y-1">
 		<h1 class="text-2xl font-bold tracking-tight">Search Workspace</h1>
 		<p class="text-sm text-muted-foreground">
-			Hybrid SurrealDB BM25 full-text + fuzzy search across Wiki Pages, Notes, and Kanban Tasks
+			Hybrid PostgreSQL full-text + trigram + fuzzy search across Wiki Pages, Notes, and Kanban Tasks
 		</p>
 	</div>
 

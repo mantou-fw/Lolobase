@@ -1,7 +1,9 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import {
+		Copy,
 		Download,
+		ExternalLink,
 		FolderInput,
 		GitPullRequest,
 		History,
@@ -22,8 +24,10 @@
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
 	import type { PageDetail } from '#lib/domain/page/page.types.js';
+	import { buildMarkdownDownloadName, encodePagePathForUrl } from '#lib/domain/page/page-markdown.js';
 	import { canAccessPage, hasPermission } from '#lib/domain/rbac/rbac.policy.js';
 	import { fetchAuthSession } from '#lib/remote/auth.remote.js';
+	import { recordPageCopyCommand } from '#lib/remote/analytics.remote.js';
 	import {
 		deletePageCommand,
 		fetchPageByPath,
@@ -42,6 +46,10 @@
 	let deleteOpen = $state(false);
 	let targetPath = $state('');
 	let isBusy = $state(false);
+	let copiedMarkdown = $state(false);
+	let rawMarkdownUrl = $derived(
+		`/w/${encodeURIComponent(page.workspaceSlug)}/${encodePagePathForUrl(page.path)}.md`
+	);
 
 	function openMoveDialog() {
 		targetPath = page.path;
@@ -105,12 +113,33 @@
 		}
 	}
 
+	async function handleCopyMarkdown() {
+		try {
+			if (!navigator.clipboard?.writeText) {
+				throw new Error('Clipboard is not available in this browser');
+			}
+			await navigator.clipboard.writeText(page.content);
+			copiedMarkdown = true;
+			toast.success('Copied page Markdown to clipboard');
+			void recordPageCopyCommand({ pagePath: page.path }).catch(() => undefined);
+			setTimeout(() => {
+				copiedMarkdown = false;
+			}, 1800);
+		} catch (err) {
+			toast.error(err instanceof Error ? err.message : 'Unable to copy Markdown');
+		}
+	}
+
+	function handleOpenRawMarkdown() {
+		window.open(rawMarkdownUrl, '_blank', 'noopener,noreferrer');
+	}
+
 	function handleExportMarkdown() {
 		const blob = new Blob([page.content], { type: 'text/markdown;charset=utf-8' });
 		const url = URL.createObjectURL(blob);
 		const anchor = document.createElement('a');
 		anchor.href = url;
-		anchor.download = `${page.path.replace(/\//g, '-')}.md`;
+		anchor.download = buildMarkdownDownloadName(page.path);
 		anchor.click();
 		URL.revokeObjectURL(url);
 	}
@@ -174,6 +203,20 @@
 						Move / Rename path
 					</DropdownMenu.Item>
 				{/if}
+
+				<DropdownMenu.Item onclick={handleCopyMarkdown}>
+					{#if copiedMarkdown}
+						<Copy class="mr-2 size-4 text-emerald-600" />
+						Markdown copied
+					{:else}
+						<Copy class="mr-2 size-4" />
+						Copy as Markdown
+					{/if}
+				</DropdownMenu.Item>
+				<DropdownMenu.Item onclick={handleOpenRawMarkdown}>
+					<ExternalLink class="mr-2 size-4" />
+					Open raw .md
+				</DropdownMenu.Item>
 
 				<DropdownMenu.Item onclick={handleExportMarkdown}>
 					<Download class="mr-2 size-4" />

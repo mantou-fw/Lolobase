@@ -166,3 +166,66 @@
 .katex * {
 	border-color: currentColor;
 }
+
+/* Phase 5: safe MDX components & OpenAPI rendering */
+.mdx-callout {
+	@apply my-5 rounded-lg border px-4 py-3;
+	border-color: color-mix(in srgb, var(--docs-primary, #4f46e5) 35%, transparent);
+	background: color-mix(in srgb, var(--docs-primary, #4f46e5) 7%, transparent);
+}
+.mdx-callout-warning { border-color: #f59e0b80; background: #f59e0b14; }
+.mdx-callout-danger { border-color: #ef444480; background: #ef444414; }
+.mdx-callout-success { border-color: #10b98180; background: #10b98114; }
+.mdx-callout-tip { border-color: #06b6d480; background: #06b6d414; }
+.mdx-callout-title { @apply mb-1 flex items-center gap-1.5 text-sm font-semibold; }
+.mdx-callout-body > :first-child { margin-top: 0; }
+.mdx-callout-body > :last-child { margin-bottom: 0; }
+.mdx-steps { @apply my-5 space-y-4 border-l border-border pl-4; }
+.mdx-step { @apply relative; }
+.mdx-step-title { @apply mb-1 text-sm font-semibold; }
+.mdx-tabs { @apply my-5 rounded-lg border border-border p-3; }
+.mdx-tabs-labels { @apply mb-3 flex flex-wrap gap-1.5; }
+.mdx-tab-label {
+	@apply rounded-md border border-border bg-muted/50 px-2 py-1 text-xs font-medium;
+}
+.mdx-tab { @apply my-3 first:mt-0 last:mb-0; }
+.mdx-tab-content > :first-child { margin-top: 0; }
+.mdx-tab-content > :last-child { margin-bottom: 0; }
+.mdx-code-group { @apply my-5 space-y-2; }
+.mdx-code-group-title { @apply text-xs font-semibold uppercase tracking-wide text-muted-foreground; }
+.mdx-card-group { @apply my-5 grid gap-3 sm:grid-cols-2; }
+.mdx-card {
+	@apply block rounded-lg border border-border bg-card p-4 no-underline transition-colors hover:border-primary/50 hover:bg-muted/30;
+	color: inherit;
+}
+.mdx-card-icon { @apply mb-1 block text-xl leading-none; }
+.mdx-card-title { @apply text-sm font-semibold text-foreground; }
+.mdx-card-body { @apply mt-1 text-xs text-muted-foreground; }
+.mdx-card-body > p { @apply my-0; }
+.mdx-accordion { @apply my-3 rounded-lg border border-border bg-card px-3 py-2; }
+.mdx-accordion > summary { @apply cursor-pointer text-sm font-medium; }
+.mdx-accordion-body { @apply mt-2 text-sm; }
+.mdx-snippet-missing { @apply my-2 text-xs italic text-muted-foreground; }
+.openapi-document { @apply space-y-5 text-sm; }
+.openapi-version { @apply rounded bg-muted px-1.5 py-0.5 font-mono text-xs font-normal text-muted-foreground; }
+.openapi-servers code { @apply rounded bg-muted px-1 py-0.5 text-xs; }
+.openapi-group { @apply space-y-4; }
+.openapi-operation { @apply rounded-lg border border-border bg-card p-4; }
+.openapi-operation-header { @apply flex flex-wrap items-center gap-2; }
+.openapi-method { @apply rounded bg-primary px-2 py-0.5 font-mono text-[11px] font-bold text-primary-foreground; }
+.openapi-path { @apply font-mono text-xs; }
+.openapi-summary { @apply mt-2 font-medium text-foreground; }
+.openapi-operation-description { @apply mt-1 text-xs text-muted-foreground; }
+.openapi-operation h4 { @apply mt-4 text-xs font-semibold uppercase tracking-wide text-muted-foreground; }
+.openapi-schema { @apply mt-2 space-y-1; }
+.openapi-type { @apply rounded bg-muted px-1.5 py-0.5 font-mono text-xs; }
+.openapi-enum { @apply text-xs text-muted-foreground; }
+.openapi-schema-table, .openapi-params { @apply mt-2 w-full border-collapse text-xs; }
+.openapi-schema-table th, .openapi-schema-table td, .openapi-params th, .openapi-params td { @apply border border-border px-2 py-1 text-left align-top; }
+.openapi-schema-table th, .openapi-params th { @apply bg-muted/50 font-semibold; }
+.openapi-responses { @apply mt-2 space-y-2; }
+.openapi-status code { @apply rounded bg-muted px-1.5 py-0.5 font-mono text-xs; }
+.openapi-examples { @apply mt-4 space-y-2; }
+.openapi-example-label { @apply mb-1 text-xs font-semibold text-muted-foreground; }
+.openapi-example pre { @apply overflow-x-auto rounded-lg border border-border bg-muted/50 p-3 text-xs; }
+.openapi-nested { @apply mt-1; }

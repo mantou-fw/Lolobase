@@ -3,7 +3,7 @@ import { extractInternalLinks } from '../../domain/page/page-links.js';
 import { buildPageTree } from '../../domain/page/page-tree.js';
 import type { CreatePageInput, UpdatePageInput } from '../../domain/page/page.schema.js';
 import type { PageDetail, PageSummary, TreeNode } from '../../domain/page/page.types.js';
-import { canAccessPage } from '../../domain/rbac/rbac.policy.js';
+import { canViewPage } from '../../domain/page/page-access.js';
 import type { RbacRole } from '../../domain/rbac/rbac.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { deleteCommentsByPageId } from '../repositories/comment.repo.js';
@@ -13,6 +13,7 @@ import {
 	deletePageById,
 	findAllPages,
 	findPageByPath,
+	findPagesByPaths,
 	insertPage,
 	setPageLockedFlag,
 	setPagePinnedFlag,
@@ -21,30 +22,36 @@ import {
 	type PageRow
 } from '../repositories/page.repo.js';
 import { readWorkspaceSettings } from '../repositories/settings.repo.js';
-import {
-	deleteVersionsByPageId,
-	getNextVersionNumber,
-	insertPageVersion,
-	listVersionsByPageId
-} from '../repositories/version.repo.js';
-import {
-	reconnectInboundLinksToPath,
-	removeAllLinksForPage,
-	syncOutboundLinksForPage
-} from './link.service.js';
+import { listVersionsByPageId } from '../repositories/version.repo.js';
+import { getWorkspaceDocsSnippetMap } from './docs-snippet.service.js';
 import { renderMarkdownDocument } from './markdown.service.js';
 
-async function hydratePageDetail(row: PageRow): Promise<PageDetail> {
-	const rendered = renderMarkdownDocument(row.content);
+async function hydratePageDetail(row: PageRow, role?: RbacRole | null): Promise<PageDetail> {
 	const reading = estimateReadingTime(row.content);
-	const [versions, outboundLinks, backlinks] = await Promise.all([
-		listVersionsByPageId(row.id),
-		findOutboundLinks(row.id),
-		findBacklinks(row.id)
+	const [versions, rawOutboundLinks, rawBacklinks, snippets] = await Promise.all([
+		listVersionsByPageId(row.id, row.workspaceId),
+		findOutboundLinks(row.id, row.workspaceId),
+		findBacklinks(row.id, row.workspaceId),
+		getWorkspaceDocsSnippetMap(row.workspaceId)
 	]);
+	const rendered = renderMarkdownDocument(row.content, { snippets });
+
+	let outboundLinks = rawOutboundLinks;
+	let backlinks = rawBacklinks;
+	if (role) {
+		const allRefs = [...rawOutboundLinks, ...rawBacklinks];
+		const refPaths = [...new Set(allRefs.map((ref) => ref.path))];
+		const refRows = await findPagesByPaths(refPaths, row.workspaceId);
+		const accessiblePaths = new Set(
+			refRows.filter((refRow) => canViewPage(role, refRow)).map((refRow) => refRow.path)
+		);
+		outboundLinks = rawOutboundLinks.filter((ref) => accessiblePaths.has(ref.path));
+		backlinks = rawBacklinks.filter((ref) => accessiblePaths.has(ref.path));
+	}
 
 	return {
 		...toPageSummary(row),
+		workspaceSlug: row.workspaceId,
 		content: row.content,
 		renderedHtml: rendered.html,
 		toc: rendered.toc,
@@ -58,26 +65,30 @@ async function hydratePageDetail(row: PageRow): Promise<PageDetail> {
 
 export async function getPageDetailByPath(
 	pagePath: string,
-	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole | null
 ): Promise<PageDetail | null> {
 	const row = await findPageByPath(pagePath, workspaceId);
 	if (!row) return null;
-	return hydratePageDetail(row);
+	if (!canViewPage(role, row)) return null;
+	return hydratePageDetail(row, role);
 }
 
 export async function getHomePageDetail(
-	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole | null
 ): Promise<{ workspaceSlug: string; homePath: string; page: PageDetail | null }> {
 	const settings = await readWorkspaceSettings(workspaceId);
-	const page = await getPageDetailByPath(settings.homePath, workspaceId);
+	const page = await getPageDetailByPath(settings.homePath, workspaceId, role);
 	return { workspaceSlug: workspaceId, homePath: settings.homePath, page };
 }
 
 export async function listPageSummaries(
-	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole | null
 ): Promise<PageSummary[]> {
 	const rows = await findAllPages(workspaceId);
-	return rows.map(toPageSummary);
+	return rows.filter((row) => canViewPage(role, row)).map(toPageSummary);
 }
 
 export async function getSidebarTree(
@@ -92,9 +103,7 @@ export async function getSidebarTree(
 	let visible = settings.showDraftsInSidebar
 		? rows
 		: rows.filter((row) => row.publishState === 'published');
-	if (role) {
-		visible = visible.filter((row) => canAccessPage(role, 'pages:read', row.path));
-	}
+	visible = visible.filter((row) => canViewPage(role, row));
 	return buildPageTree(visible.map(toPageSummary), folders);
 }
 
@@ -119,25 +128,10 @@ export async function createPage(
 		tags: input.tags,
 		publishState: input.publishState,
 		outboundTargets,
-		now
+		now,
+		reason: input.reason || 'Initial version'
 	});
 
-	await insertPageVersion({
-		workspaceId,
-		pageId: created.id,
-		versionNumber: 1,
-		action: 'created',
-		path: created.path,
-		title: created.title,
-		description: created.description,
-		content: created.content,
-		tags: created.tags,
-		reason: input.reason || 'Initial version',
-		createdAt: now
-	});
-
-	await syncOutboundLinksForPage(created.id, outboundTargets, workspaceId);
-	await reconnectInboundLinksToPath(created.id, created.path, workspaceId);
 	return hydratePageDetail(created);
 }
 
@@ -164,6 +158,7 @@ export async function updatePage(
 	const now = new Date().toISOString();
 	const outboundTargets = extractInternalLinks(input.content);
 	const updated = await updatePageRecord({
+		workspaceId,
 		id: existing.id,
 		path: input.path,
 		title: input.title,
@@ -173,28 +168,11 @@ export async function updatePage(
 		tags: input.tags,
 		publishState: input.publishState,
 		outboundTargets,
-		now
-	});
-
-	const nextVersion = await getNextVersionNumber(updated.id);
-	await insertPageVersion({
-		workspaceId,
-		pageId: updated.id,
-		versionNumber: nextVersion,
+		now,
 		action: isMoved ? 'moved' : 'updated',
-		path: updated.path,
-		title: updated.title,
-		description: updated.description,
-		content: updated.content,
-		tags: updated.tags,
-		reason: input.reason || (isMoved ? `Moved from ${input.currentPath}` : 'Updated content'),
-		createdAt: now
+		reason: input.reason || (isMoved ? `Moved from ${input.currentPath}` : 'Updated content')
 	});
 
-	await syncOutboundLinksForPage(updated.id, outboundTargets, workspaceId);
-	if (isMoved) {
-		await reconnectInboundLinksToPath(updated.id, updated.path, workspaceId);
-	}
 	return hydratePageDetail(updated);
 }
 
@@ -230,7 +208,7 @@ export async function togglePagePinned(
 ): Promise<PageSummary> {
 	const existing = await findPageByPath(pagePath, workspaceId);
 	if (!existing) throw new Error(`Page not found at "${pagePath}"`);
-	const updated = await setPagePinnedFlag(existing.id, isPinned);
+	const updated = await setPagePinnedFlag(existing.id, isPinned, workspaceId);
 	return toPageSummary(updated);
 }
 
@@ -241,7 +219,7 @@ export async function togglePageLocked(
 ): Promise<PageSummary> {
 	const existing = await findPageByPath(pagePath, workspaceId);
 	if (!existing) throw new Error(`Page not found at "${pagePath}"`);
-	const updated = await setPageLockedFlag(existing.id, isLocked);
+	const updated = await setPageLockedFlag(existing.id, isLocked, workspaceId);
 	return toPageSummary(updated);
 }
 
@@ -253,9 +231,9 @@ export async function deletePage(
 	if (!existing) throw new Error(`Page not found at "${pagePath}"`);
 	if (existing.isLocked) throw new Error('Unlock the page before deleting it');
 
-	await removeAllLinksForPage(existing.id);
-	await deleteCommentsByPageId(existing.id);
-	await deleteVersionsByPageId(existing.id);
-	await deletePageById(existing.id);
+	// PG cascades outbound links, versions, tags; inbound links become broken
+	// via page_links.target_page_id ON DELETE SET NULL.
+	await deleteCommentsByPageId(existing.id, workspaceId);
+	await deletePageById(existing.id, workspaceId);
 	return { deletedPath: pagePath };
 }

@@ -1,4 +1,4 @@
-import { Image, KeyRound, Layers, Settings, Shield } from '@lucide/svelte';
+import { ChartColumn, Image, KeyRound, Layers, Settings, Shield } from '@lucide/svelte';
 import type { Component } from 'svelte';
 import { hasPermission } from '#lib/domain/rbac/rbac.policy.js';
 import type { Permission, RbacRole } from '#lib/domain/rbac/rbac.types.js';
@@ -39,6 +39,13 @@ export const ADMIN_NAV_ITEMS: AdminNavItem[] = [
 		description: 'Issue expiring MCP access tokens and client configs',
 		icon: KeyRound,
 		requiredPermission: 'mcp:use'
+	},
+	{
+		href: '/_analytics',
+		label: 'Docs Analytics',
+		description: 'Search gaps, Markdown copies, MCP tool usage, and Reader handoffs',
+		icon: ChartColumn,
+		requiredPermission: 'workspaces:manage'
 	},
 	{
 		href: '/_rbac',

@@ -1,9 +1,11 @@
+import { and, desc, eq, sql } from 'drizzle-orm';
 import { buildNoteExcerpt, parseMarkdownChecklists } from '../../domain/note/note-checklist.js';
 import { NOTE_COLORS, type NoteColor, type NoteSummary } from '../../domain/note/note.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
-import { getDb } from '../db/bootstrap.js';
-import { runQuery } from '../db/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/record-id.js';
+import { isValidUuid } from '../db/record-id.js';
+import { notes, pages, type NoteRow as NoteTableRow } from '../db/schema.js';
+import type { WorkspaceExecutor } from './workspace-scope.js';
+import { findWorkspaceScope, openWorkspaceScope } from './workspace-scope.js';
 
 export interface NoteRow {
 	id: string;
@@ -23,46 +25,61 @@ export interface NoteRow {
 	updatedAt: string;
 }
 
-interface RawNoteRecord {
-	id: unknown;
-	workspace_id?: string;
-	title?: string;
-	content?: string;
-	tags?: string[];
-	color?: string;
-	is_pinned?: boolean;
-	is_archived?: boolean;
-	is_daily?: boolean;
-	daily_date?: string;
-	linked_page_path?: string;
-	author_id?: string;
-	author_name?: string;
-	created_at?: unknown;
-	updated_at?: unknown;
+function toNullableUuid(value: string | null | undefined): string | null {
+	return value && isValidUuid(value) ? value : null;
 }
 
 function toNoteColor(raw: string | undefined): NoteColor {
 	return NOTE_COLORS.includes(raw as NoteColor) ? (raw as NoteColor) : 'default';
 }
 
-function mapRawToNoteRow(raw: RawNoteRecord): NoteRow {
+function mapRowToNoteRow(
+	row: NoteTableRow,
+	workspaceSlug: string,
+	linkedPagePath: string | null
+): NoteRow {
 	return {
-		id: toIdString(raw.id),
-		workspaceId: raw.workspace_id || DEFAULT_WORKSPACE_SLUG,
-		title: raw.title ?? '',
-		content: raw.content ?? '',
-		tags: Array.isArray(raw.tags) ? raw.tags.map(String) : [],
-		color: toNoteColor(raw.color),
-		isPinned: Boolean(raw.is_pinned),
-		isArchived: Boolean(raw.is_archived),
-		isDaily: Boolean(raw.is_daily),
-		dailyDate: raw.daily_date ?? '',
-		linkedPagePath: raw.linked_page_path ?? '',
-		authorId: raw.author_id ?? '',
-		authorName: raw.author_name || 'Local Author',
-		createdAt: toIsoString(raw.created_at),
-		updatedAt: toIsoString(raw.updated_at)
+		id: row.id,
+		workspaceId: workspaceSlug,
+		title: row.title ?? '',
+		content: row.content ?? '',
+		tags: Array.isArray(row.tags) ? row.tags.filter((t): t is string => typeof t === 'string') : [],
+		color: toNoteColor(row.color),
+		isPinned: row.isPinned,
+		isArchived: row.isArchived,
+		isDaily: row.isDaily,
+		dailyDate: row.dailyDate ?? '',
+		linkedPagePath: linkedPagePath ?? '',
+		authorId: row.authorId ?? '',
+		authorName: row.authorName || 'Local Author',
+		createdAt: row.createdAt.toISOString(),
+		updatedAt: row.updatedAt.toISOString()
 	};
+}
+
+function selectNoteRows(executor: WorkspaceExecutor, where: ReturnType<typeof and> | ReturnType<typeof eq>) {
+	return executor
+		.select({ note: notes, linkedPagePath: pages.slug })
+		.from(notes)
+		.leftJoin(
+			pages,
+			and(eq(notes.linkedPageId, pages.id), eq(notes.workspaceId, pages.workspaceId))
+		)
+		.where(where);
+}
+
+async function resolveLinkedPageId(
+	executor: WorkspaceExecutor,
+	workspaceId: string,
+	linkedPagePath: string
+): Promise<string | null> {
+	if (!linkedPagePath) return null;
+	const [page] = await executor
+		.select({ id: pages.id })
+		.from(pages)
+		.where(and(eq(pages.workspaceId, workspaceId), eq(pages.slug, linkedPagePath)))
+		.limit(1);
+	return page?.id ?? null;
 }
 
 export function toNoteSummary(row: NoteRow): NoteSummary {
@@ -91,36 +108,47 @@ export function toNoteSummary(row: NoteRow): NoteSummary {
 export async function findAllNotes(
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<NoteRow[]> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawNoteRecord[]]>(
-		db,
-		'SELECT * FROM note WHERE workspace_id = $ws ORDER BY is_pinned DESC, updated_at DESC;',
-		{ ws: workspaceId }
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return [];
+	const rows = await selectNoteRows(db, eq(notes.workspaceId, wsUuid)).orderBy(
+		desc(notes.isPinned),
+		desc(notes.updatedAt)
 	);
-	return (rows ?? []).map(mapRawToNoteRow);
+	return rows.map((row) => mapRowToNoteRow(row.note, workspaceId, row.linkedPagePath));
 }
 
-export async function findNoteById(noteId: string): Promise<NoteRow | null> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawNoteRecord[]]>(db, 'SELECT * FROM $id LIMIT 1;', {
-		id: toRecordId(noteId)
-	});
-	const first = rows?.[0];
-	return first ? mapRawToNoteRow(first) : null;
+export async function findNoteById(
+	noteId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<NoteRow | null> {
+	if (!isValidUuid(noteId)) return null;
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return null;
+	const rows = await selectNoteRows(
+		db,
+		and(eq(notes.workspaceId, wsUuid), eq(notes.id, noteId))
+	).limit(1);
+	const row = rows[0];
+	return row ? mapRowToNoteRow(row.note, workspaceId, row.linkedPagePath) : null;
 }
 
 export async function findDailyNoteByDate(
 	dailyDate: string,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<NoteRow | null> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawNoteRecord[]]>(
+	if (!dailyDate) return null;
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return null;
+	const rows = await selectNoteRows(
 		db,
-		'SELECT * FROM note WHERE workspace_id = $ws AND is_daily = true AND daily_date = $dailyDate LIMIT 1;',
-		{ ws: workspaceId, dailyDate }
-	);
-	const first = rows?.[0];
-	return first ? mapRawToNoteRow(first) : null;
+		and(
+			eq(notes.workspaceId, wsUuid),
+			eq(notes.isDaily, true),
+			eq(notes.dailyDate, dailyDate)
+		)
+	).limit(1);
+	const row = rows[0];
+	return row ? mapRowToNoteRow(row.note, workspaceId, row.linkedPagePath) : null;
 }
 
 export async function insertNote(input: {
@@ -138,87 +166,85 @@ export async function insertNote(input: {
 	authorName: string;
 	now: string;
 }): Promise<NoteRow> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawNoteRecord[]]>(
-		db,
-		`CREATE note SET
-			workspace_id = $workspaceId,
-			title = $title,
-			content = $content,
-			tags = $tags,
-			color = $color,
-			is_pinned = $isPinned,
-			is_archived = $isArchived,
-			is_daily = $isDaily,
-			daily_date = $dailyDate,
-			linked_page_path = $linkedPagePath,
-			author_id = $authorId,
-			author_name = $authorName,
-			created_at = $now,
-			updated_at = $now
-		RETURN AFTER;`,
-		{ ...input }
-	);
-	const created = rows?.[0];
-	if (!created) throw new Error('Failed to create note');
-	return mapRawToNoteRow(created);
-}
-
-export async function updateNoteRecord(input: {
-	id: string;
-	title: string;
-	content: string;
-	tags: string[];
-	color: NoteColor;
-	isPinned: boolean;
-	isArchived: boolean;
-	linkedPagePath: string;
-	now: string;
-}): Promise<NoteRow> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawNoteRecord[]]>(
-		db,
-		`UPDATE $id SET
-			title = $title,
-			content = $content,
-			tags = $tags,
-			color = $color,
-			is_pinned = $isPinned,
-			is_archived = $isArchived,
-			linked_page_path = $linkedPagePath,
-			updated_at = $now
-		RETURN AFTER;`,
-		{
-			id: toRecordId(input.id),
+	const { db, workspaceId: wsUuid } = await openWorkspaceScope(input.workspaceId);
+	const linkedPageId = await resolveLinkedPageId(db, wsUuid, input.linkedPagePath);
+	const now = new Date(input.now);
+	const [created] = await db
+		.insert(notes)
+		.values({
+			workspaceId: wsUuid,
 			title: input.title,
 			content: input.content,
-			tags: input.tags,
-			color: input.color,
+			tags: [...new Set(input.tags.map((tag) => tag.toLowerCase()))],
+			color: toNoteColor(input.color),
 			isPinned: input.isPinned,
 			isArchived: input.isArchived,
-			linkedPagePath: input.linkedPagePath,
-			now: input.now
-		}
-	);
-	const updated = rows?.[0];
-	if (!updated) throw new Error('Note not found');
-	return mapRawToNoteRow(updated);
+			isDaily: input.isDaily,
+			dailyDate: input.dailyDate || null,
+			linkedPageId,
+			authorId: toNullableUuid(input.authorId),
+			authorName: input.authorName,
+			createdAt: now,
+			updatedAt: now
+		})
+		.returning();
+	if (!created) throw new Error('Failed to create note');
+	const row = await findNoteById(created.id, input.workspaceId);
+	if (!row) throw new Error('Failed to create note');
+	return row;
 }
 
-export async function deleteNoteById(noteId: string): Promise<void> {
-	const db = await getDb();
-	await runQuery(db, 'DELETE $id;', { id: toRecordId(noteId) });
+export async function updateNoteRecord(
+	input: {
+		id: string;
+		title: string;
+		content: string;
+		tags: string[];
+		color: NoteColor;
+		isPinned: boolean;
+		isArchived: boolean;
+		linkedPagePath: string;
+		now: string;
+	},
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<NoteRow> {
+	if (!isValidUuid(input.id)) throw new Error('Note not found');
+	const { db, workspaceId: wsUuid } = await openWorkspaceScope(workspaceId);
+	const linkedPageId = await resolveLinkedPageId(db, wsUuid, input.linkedPagePath);
+	const [updated] = await db
+		.update(notes)
+		.set({
+			title: input.title,
+			content: input.content,
+			tags: [...new Set(input.tags.map((tag) => tag.toLowerCase()))],
+			color: toNoteColor(input.color),
+			isPinned: input.isPinned,
+			isArchived: input.isArchived,
+			linkedPageId,
+			updatedAt: new Date(input.now)
+		})
+		.where(and(eq(notes.workspaceId, wsUuid), eq(notes.id, input.id)))
+		.returning({ id: notes.id });
+	if (!updated) throw new Error('Note not found');
+	const row = await findNoteById(input.id, workspaceId);
+	if (!row) throw new Error('Note not found');
+	return row;
+}
+
+export async function deleteNoteById(
+	noteId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<void> {
+	if (!isValidUuid(noteId)) return;
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return;
+	await db.delete(notes).where(and(eq(notes.workspaceId, wsUuid), eq(notes.id, noteId)));
 }
 
 export async function deleteNotesByWorkspace(workspaceId: string): Promise<void> {
-	const db = await getDb();
-	await runQuery(db, 'DELETE note WHERE workspace_id = $ws;', { ws: workspaceId });
-}
-
-interface RawNoteBm25Hit {
-	id: unknown;
-	title_score?: number;
-	content_score?: number;
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return;
+	await db.delete(notes).where(eq(notes.workspaceId, wsUuid));
 }
 
 export async function searchNotesFullTextBm25(
@@ -230,30 +256,45 @@ export async function searchNotesFullTextBm25(
 	if (cleaned.length < 2) return scoreMap;
 
 	try {
-		const db = await getDb();
-		const [rows] = await runQuery<[RawNoteBm25Hit[]]>(
-			db,
-			`SELECT
-				id,
-				search::score(0) AS title_score,
-				search::score(1) AS content_score
-			FROM note
-			WHERE workspace_id = $ws
-				AND (title @0@ $q OR content @1@ $q);`,
-			{ ws: workspaceId, q: cleaned }
-		);
-
-		for (const row of rows ?? []) {
-			const id = toIdString(row.id);
-			const weighted =
-				(Number(row.title_score) || 0) * 3.0 + (Number(row.content_score) || 0) * 1.2;
-			if (weighted > 0) {
-				scoreMap.set(id, weighted);
-			}
+		const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+		if (!wsUuid) return scoreMap;
+		const likePattern = `%${cleaned.replace(/[\\%_]/g, '\\$&')}%`;
+		const searchVector = sql`to_tsvector('simple', coalesce(${notes.title}, '') || ' ' || coalesce(${notes.content}, ''))`;
+		const webTsQuery = sql`websearch_to_tsquery('simple', ${cleaned})`;
+		const plainTsQuery = sql`plainto_tsquery('simple', ${cleaned})`;
+		const rows = await db
+			.select({
+				id: notes.id,
+				score: sql<number>`(
+					greatest(
+						ts_rank(${searchVector}, ${webTsQuery}),
+						ts_rank(${searchVector}, ${plainTsQuery})
+					) * 20.0
+					+ similarity(${notes.title}, ${cleaned}) * 8.0
+					+ similarity(${notes.content}, ${cleaned}) * 3.0
+					+ CASE WHEN ${notes.title} ILIKE ${likePattern} THEN 6.0 ELSE 0.0 END
+					+ CASE WHEN ${notes.content} ILIKE ${likePattern} THEN 2.0 ELSE 0.0 END
+				)::float8`
+			})
+			.from(notes)
+			.where(
+				and(
+					eq(notes.workspaceId, wsUuid),
+					sql`(
+						${searchVector} @@ ${webTsQuery}
+						OR ${searchVector} @@ ${plainTsQuery}
+						OR ${notes.title} ILIKE ${likePattern}
+						OR ${notes.content} ILIKE ${likePattern}
+						OR ${notes.title} % ${cleaned}
+					)`
+				)
+			);
+		for (const row of rows) {
+			const score = Number(row.score);
+			if (Number.isFinite(score) && score > 0) scoreMap.set(row.id, score);
 		}
 	} catch {
-		// Fall back cleanly to hybrid fuzzy scorer
+		// Fall back cleanly to hybrid fuzzy scorer.
 	}
-
 	return scoreMap;
 }

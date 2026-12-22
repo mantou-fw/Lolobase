@@ -7,9 +7,6 @@ export default defineConfig({
 	server: {
 		host: '127.0.0.1'
 	},
-	ssr: {
-		external: ['@surrealdb/node', '@surrealdb/node-native']
-	},
 	plugins: [
 		tailwindcss(),
 		sveltekit({
@@ -24,6 +21,8 @@ export default defineConfig({
 	],
 	test: {
 		expect: { requireAssertions: true },
+		// PostgreSQL-backed repository specs share one test database and reset it between files.
+		fileParallelism: false,
 		projects: [
 			{
 				extends: './vite.config.ts',

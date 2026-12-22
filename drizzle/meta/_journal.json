@@ -1,0 +1,76 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1797905359181,
+      "tag": "0000_init_lolobase_postgres",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797906503387,
+      "tag": "0001_p0b_page_links_and_search_vector",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797907477940,
+      "tag": "0002_p1_kanban_columns_key_fractional_rank",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797911237115,
+      "tag": "0003_qa_batch_a_constraints",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797915536855,
+      "tag": "0004_m3_workspace_docs_manifest",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1797928439497,
+      "tag": "0005_phase6a_approval_source_metadata",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797929776800,
+      "tag": "0006_phase6b_reader_analytics",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797932475874,
+      "tag": "0007_phase6_qa_m1_sync_state",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797934828241,
+      "tag": "0008_phase6_qa6_sync_delivery_state",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797937343211,
+      "tag": "0009_phase6_qa7_sync_fencing",
+      "breakpoints": true
+    }
+  ]
+}

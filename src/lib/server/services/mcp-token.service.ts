@@ -4,6 +4,7 @@ import { computeExpirationIso, type CreateMcpTokenInput } from '../../domain/mcp
 import type { McpCreatedTokenResult, McpTokenSummary } from '../../domain/mcp/mcp.types.js';
 import { hasPermission } from '../../domain/rbac/rbac.policy.js';
 import type { RbacRole } from '../../domain/rbac/rbac.types.js';
+import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import {
 	deleteMcpTokenById,
 	findMcpTokenByHash,
@@ -15,9 +16,9 @@ import {
 	toPublicMcpToken,
 	touchMcpTokenLastUsed
 } from '../repositories/mcp-token.repo.js';
+import { findUserWorkspaceMembership } from '../repositories/membership.repo.js';
 import { findPublicUserById } from '../repositories/user.repo.js';
 import { findWorkspaceBySlug } from '../repositories/workspace.repo.js';
-import { resolveRoleBySlug } from './rbac.service.js';
 
 export interface McpActorInput {
 	id: string;
@@ -70,6 +71,14 @@ export async function createMcpToken(
 		throw new Error(`Workspace "${input.workspaceId}" does not exist`);
 	}
 
+	const membership = await findUserWorkspaceMembership(actor.id, workspace.slug);
+	if (!membership) {
+		throw new Error(`You do not have access to workspace "${workspace.slug}"`);
+	}
+	if (!hasPermission(membership.role, 'mcp:use')) {
+		throw new Error(`Missing required permission in workspace "${workspace.slug}": mcp:use`);
+	}
+
 	const plaintextToken = generatePlaintextMcpToken();
 	const tokenHash = hashMcpToken(plaintextToken);
 	const keyPrefix = plaintextToken.slice(0, 8);
@@ -98,43 +107,46 @@ export async function createMcpToken(
 
 export async function listMcpTokens(
 	userId: string,
-	includeAllForAdmin = false
+	includeAllForAdmin = false,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<McpTokenSummary[]> {
 	const rows = includeAllForAdmin
-		? await listAllMcpTokens()
-		: await listMcpTokensByUser(userId);
+		? await listAllMcpTokens(workspaceId)
+		: await listMcpTokensByUser(userId, workspaceId);
 	return rows.map(toPublicMcpToken);
 }
 
 export async function revokeMcpToken(
 	tokenId: string,
-	actor: McpActorInput
+	actor: McpActorInput,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<McpTokenSummary> {
-	const existing = await findMcpTokenById(tokenId);
+	const existing = await findMcpTokenById(tokenId, workspaceId);
 	if (!existing) throw new Error('Token not found');
 
-	const isAdmin = actor.role === 'admin' || hasPermission(actor.rbacRole, 'rbac:manage');
+	const isAdmin = hasPermission(actor.rbacRole, 'rbac:manage');
 	if (!isAdmin && existing.ownerId !== actor.id) {
 		throw new Error('You can only revoke your own tokens');
 	}
 
-	const updated = await revokeMcpTokenById(existing.id);
+	const updated = await revokeMcpTokenById(existing.id, existing.workspaceId);
 	return toPublicMcpToken(updated);
 }
 
 export async function deleteMcpToken(
 	tokenId: string,
-	actor: McpActorInput
+	actor: McpActorInput,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<{ deletedId: string }> {
-	const existing = await findMcpTokenById(tokenId);
+	const existing = await findMcpTokenById(tokenId, workspaceId);
 	if (!existing) throw new Error('Token not found');
 
-	const isAdmin = actor.role === 'admin' || hasPermission(actor.rbacRole, 'rbac:manage');
+	const isAdmin = hasPermission(actor.rbacRole, 'rbac:manage');
 	if (!isAdmin && existing.ownerId !== actor.id) {
 		throw new Error('You can only delete your own tokens');
 	}
 
-	await deleteMcpTokenById(existing.id);
+	await deleteMcpTokenById(existing.id, existing.workspaceId);
 	return { deletedId: existing.id };
 }
 
@@ -172,12 +184,22 @@ export async function authenticateMcpBearerToken(
 		return { ok: false, status: 401, message: 'Token owner account no longer exists' };
 	}
 
-	const role = await resolveRoleBySlug(user.role);
+	// Token execution is bound to the token's workspace and requires the owner
+	// to still hold a membership with mcp:use there.
+	const membership = await findUserWorkspaceMembership(row.ownerId, row.workspaceId);
+	if (!membership) {
+		return {
+			ok: false,
+			status: 403,
+			message: 'Token owner is no longer a member of the token workspace'
+		};
+	}
+	const role = membership.role;
 	if (!hasPermission(role, 'mcp:use')) {
 		return { ok: false, status: 403, message: 'Token owner lacks mcp:use permission' };
 	}
 
-	await touchMcpTokenLastUsed(row.id);
+	await touchMcpTokenLastUsed(row.id, row.workspaceId);
 
 	return {
 		ok: true,

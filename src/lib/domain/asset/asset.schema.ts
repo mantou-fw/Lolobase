@@ -2,12 +2,23 @@ import { z } from 'zod';
 
 export const MAX_ASSET_BYTES = 15 * 1024 * 1024;
 
-export const ALLOWED_ASSET_MIME_PREFIXES = [
-	'image/',
+export const ALLOWED_ASSET_MIME_TYPES = [
+	'image/png',
+	'image/jpeg',
+	'image/gif',
+	'image/webp',
 	'application/pdf',
 	'text/plain',
 	'text/markdown',
 	'application/json'
+] as const;
+
+export const SAFE_INLINE_ASSET_MIME_TYPES = [
+	'image/png',
+	'image/jpeg',
+	'image/gif',
+	'image/webp',
+	'application/pdf'
 ] as const;
 
 export const deleteAssetSchema = z.object({
@@ -26,6 +37,29 @@ export function classifyAssetKind(mimeType: string): 'image' | 'document' | 'oth
 	return 'other';
 }
 
+export function normalizeAssetMime(mimeType: string): string {
+	return (mimeType || '').split(';')[0]!.trim().toLowerCase();
+}
+
+export function isSvgAsset(mimeType: string, fileName = ''): boolean {
+	const normalized = normalizeAssetMime(mimeType);
+	const lowerName = fileName.trim().toLowerCase();
+	return (
+		normalized === 'image/svg+xml' ||
+		normalized.includes('svg') ||
+		lowerName.endsWith('.svg') ||
+		lowerName.endsWith('.svgz')
+	);
+}
+
 export function isAllowedAssetMime(mimeType: string): boolean {
-	return ALLOWED_ASSET_MIME_PREFIXES.some((prefix) => mimeType.startsWith(prefix));
+	const normalized = normalizeAssetMime(mimeType);
+	if (!normalized || normalized.includes('svg')) return false;
+	return (ALLOWED_ASSET_MIME_TYPES as readonly string[]).includes(normalized);
+}
+
+export function isSafeInlineAssetMime(mimeType: string): boolean {
+	return (SAFE_INLINE_ASSET_MIME_TYPES as readonly string[]).includes(
+		normalizeAssetMime(mimeType)
+	);
 }

@@ -1,15 +1,36 @@
 import { redirect } from '@sveltejs/kit';
 import type { Handle } from '@sveltejs/kit/hooks';
-import { SURREAL_AUTH_COOKIE_NAME } from '#lib/server/security/auth-guard.js';
+import { AUTH_COOKIE_NAME } from '#lib/server/security/auth-guard.js';
+import { WORKSPACE_COOKIE_NAME } from '#lib/server/security/workspace-context.js';
 import { verifyNativeAccessToken } from '#lib/server/services/auth.service.js';
-import { resolveRoleBySlug } from '#lib/server/services/rbac.service.js';
+import { PUBLIC_DOCS_HTML_CACHE_CONTROL } from '#lib/server/services/public-docs.service.js';
+import { resolveActiveWorkspaceMembership } from '#lib/server/repositories/membership.repo.js';
 
-const PUBLIC_EXACT_PATHS = new Set(['/_auth', '/_mcp', '/robots.txt', '/favicon.svg']);
-const PUBLIC_PREFIXES = ['/_auth/', '/_mcp/', '/_app/', '/_api/'];
+const PUBLIC_EXACT_PATHS = new Set([
+	'/_auth',
+	'/_mcp',
+	'/llms.txt',
+	'/llms-full.txt',
+	'/skill.md',
+	'/sitemap.xml',
+	'/robots.txt',
+	'/favicon.svg',
+	'/_api/webhooks/github'
+]);
+const PUBLIC_PREFIXES = ['/_auth/', '/_mcp/', '/_app/'];
+const API_PREFIX = '/_api/';
 
 function isPublicPath(pathname: string): boolean {
-	if (PUBLIC_EXACT_PATHS.has(pathname)) return true;
+	const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
+	if (PUBLIC_EXACT_PATHS.has(normalized)) return true;
+	// Public Docs mode lives under /w/<workspace>. It exposes only public,
+	// published, non-excluded pages and returns a uniform 404 otherwise.
+	if (normalized === '/w' || normalized.startsWith('/w/')) return true;
 	return PUBLIC_PREFIXES.some((prefix) => pathname.startsWith(prefix));
+}
+
+function isApiRoute(pathname: string): boolean {
+	return pathname === '/_api' || pathname.startsWith(API_PREFIX);
 }
 
 function buildSafeRedirectTarget(pathname: string, search: string): string {
@@ -19,13 +40,19 @@ function buildSafeRedirectTarget(pathname: string, search: string): string {
 }
 
 export const handle: Handle = async ({ event, resolve }) => {
-	const token = event.cookies.get(SURREAL_AUTH_COOKIE_NAME);
+	const token = event.cookies.get(AUTH_COOKIE_NAME);
 	const user = await verifyNativeAccessToken(token);
+	const rawWorkspaceCookie = event.cookies.get(WORKSPACE_COOKIE_NAME);
+	const membership = user
+		? await resolveActiveWorkspaceMembership(user.id, rawWorkspaceCookie)
+		: null;
 
 	event.locals.user = user;
-	event.locals.role = user ? await resolveRoleBySlug(user.role) : null;
+	// Workspace-scoped membership role is authoritative (never users.role).
+	event.locals.role = membership?.role ?? null;
+	event.locals.workspaceSlug = membership?.workspaceSlug ?? null;
 
-	if (!user && !isPublicPath(event.url.pathname)) {
+	if (!user && !isPublicPath(event.url.pathname) && !isApiRoute(event.url.pathname)) {
 		const target = buildSafeRedirectTarget(event.url.pathname, event.url.search);
 		const query =
 			target === '/'
@@ -34,5 +61,29 @@ export const handle: Handle = async ({ event, resolve }) => {
 		redirect(303, `/_auth?${query}`);
 	}
 
-	return resolve(event);
+	const response = await resolve(event);
+	const pathname = event.url.pathname;
+	const isDocsHtmlRoute =
+		(pathname === '/w' || pathname.startsWith('/w/')) &&
+		!pathname.endsWith('.md') &&
+		!pathname.includes('/_assets/') &&
+		!/\/_api(?:\/|$)/.test(pathname);
+	if (isDocsHtmlRoute) {
+		const headers = new Headers(response.headers);
+		if (event.locals.user) {
+			headers.set('Cache-Control', 'private, no-store');
+			headers.set('Vary', 'Cookie');
+		} else if (response.status >= 300) {
+			headers.set('Cache-Control', 'no-store');
+			headers.set('Vary', 'Cookie');
+		} else if (response.status === 200) {
+			headers.set('Cache-Control', PUBLIC_DOCS_HTML_CACHE_CONTROL);
+		}
+		return new Response(response.body, {
+			status: response.status,
+			statusText: response.statusText,
+			headers
+		});
+	}
+	return response;
 };

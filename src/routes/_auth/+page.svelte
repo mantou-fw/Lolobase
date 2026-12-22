@@ -95,7 +95,7 @@
 					<span>Account & Access</span>
 				</h1>
 				<p class="text-sm text-muted-foreground">
-					Authenticated via SurrealDB native <code class="font-mono text-xs">DEFINE ACCESS account</code>
+					Authenticated via PostgreSQL-backed scrypt sessions and HttpOnly cookie
 				</p>
 			</div>
 
@@ -174,7 +174,7 @@
 								{:else if mode === 'signup'}
 									Sign up to access the knowledge base, or switch to Sign In if you already have an account.
 								{:else}
-									Sign in with your SurrealDB account credentials.
+									Sign in with your Lolobase account credentials.
 								{/if}
 							</Card.Description>
 						</div>

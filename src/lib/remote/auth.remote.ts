@@ -4,12 +4,8 @@ import {
 	signUpSchema,
 	updateUserRoleSchema
 } from '#lib/domain/auth/auth.schema.js';
-import {
-	assertIsAdmin,
-	clearNativeAuthCookie,
-	readAuthSessionState,
-	setNativeAuthCookie
-} from '#lib/server/security/auth-guard.js';
+import { assertIsAdmin, clearNativeAuthCookie, readAuthSessionState, setNativeAuthCookie } from '#lib/server/security/auth-guard.js';
+import { resolveActiveWorkspaceSlug } from '#lib/server/security/workspace-context.js';
 import {
 	changeUserRole,
 	listAllUsers,
@@ -48,7 +44,8 @@ export const signOutUserCommand = command(async () => {
 
 export const updateUserRoleCommand = command(updateUserRoleSchema, async ({ userId, role }) => {
 	await assertIsAdmin();
-	const updated = await changeUserRole(userId, role);
+	const workspace = await resolveActiveWorkspaceSlug();
+	const updated = await changeUserRole(userId, role, workspace);
 	await Promise.all([fetchUsersList().refresh(), fetchAuthSession().refresh()]);
 	return updated;
 });

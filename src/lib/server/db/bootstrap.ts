@@ -1,229 +1,200 @@
-import type { Surreal } from 'surrealdb';
-import { extractInternalLinks } from '../../domain/page/page-links.js';
-import { SYSTEM_ROLE_SEEDS } from '../../domain/rbac/rbac.policy.js';
-import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
-import { getRawDb, isDbBootstrapped, markDbBootstrapped, runQuery } from './client.js';
-import { toIdString, toRecordId } from './record-id.js';
-import { WIKI_SCHEMA_SURQL } from './schema.js';
-import { INITIAL_SEED_PAGES } from './seed-data.js';
+import { migrate } from 'drizzle-orm/node-postgres/migrator';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+	checkConnection,
+	getDb as getDrizzleDb,
+	getPool,
+	type Database
+} from './client.js';
+import { seedDatabase, type SeedSummary } from './seed-data.js';
 
-let bootstrapInFlight: Promise<void> | null = null;
+export const REQUIRED_EXTENSIONS = ['pgcrypto', 'pg_trgm', 'vector'] as const;
 
-async function backfillLegacyWorkspaceIds(db: Surreal): Promise<void> {
-	await runQuery(
-		db,
-		`UPDATE page SET workspace_id = $ws WHERE workspace_id IS NONE OR workspace_id = '';
-		 UPDATE page_version SET workspace_id = $ws WHERE workspace_id IS NONE OR workspace_id = '';
-		 UPDATE asset SET workspace_id = $ws WHERE workspace_id IS NONE OR workspace_id = '';`,
-		{ ws: DEFAULT_WORKSPACE_SLUG }
-	);
+export interface BootstrapOptions {
+	/** Create pgcrypto/pg_trgm/vector extensions before migrating (default: true). */
+	createExtensions?: boolean;
+	/** Apply Drizzle migrations from `migrationsFolder` (default: true). */
+	runMigrations?: boolean;
+	/** Seed default workspace, roles, starter pages, tags, and links (default: true). */
+	runSeed?: boolean;
+	/** Override the migration directory; defaults to PG_MIGRATIONS_DIR or `<cwd>/drizzle`. */
+	migrationsFolder?: string;
 }
 
-async function ensureDefaultWorkspace(db: Surreal): Promise<void> {
-	const [existing] = await runQuery<[Array<{ id: unknown }>]>(
-		db,
-		'SELECT id FROM workspace WHERE slug = $slug LIMIT 1;',
-		{ slug: DEFAULT_WORKSPACE_SLUG }
-	);
-	if (existing && existing.length > 0) return;
-
-	const [legacySettings] = await runQuery<
-		[
-			Array<{
-				site_title?: string;
-				site_description?: string;
-				home_path?: string;
-				show_drafts_in_sidebar?: boolean;
-			}>
-		]
-	>(db, 'SELECT * FROM workspace_settings:default LIMIT 1;');
-
-	const legacy = legacySettings?.[0];
-	const now = new Date().toISOString();
-
-	await runQuery(
-		db,
-		`CREATE workspace SET
-			slug = $slug,
-			name = $name,
-			description = $description,
-			icon = '📚',
-			home_path = $homePath,
-			show_drafts_in_sidebar = $showDrafts,
-			is_default = true,
-			created_at = $now,
-			updated_at = $now;`,
-		{
-			slug: DEFAULT_WORKSPACE_SLUG,
-			name: legacy?.site_title || 'Wiki KB',
-			description: legacy?.site_description || 'Local-first SvelteKit + SurrealDB Knowledge Base',
-			homePath: legacy?.home_path || 'home',
-			showDrafts: legacy?.show_drafts_in_sidebar ?? true,
-			now
-		}
-	);
+export interface BootstrapResult {
+	serverVersion: string;
+	migrationsFolder: string;
+	extensions: string[];
+	seed: SeedSummary | null;
 }
 
-async function seedInitialPagesIfEmpty(db: Surreal): Promise<void> {
-	const [pages] = await runQuery<[Array<{ id: unknown }>]>(
-		db,
-		'SELECT id FROM page WHERE workspace_id = $ws LIMIT 1;',
-		{ ws: DEFAULT_WORKSPACE_SLUG }
-	);
-	if (pages && pages.length > 0) return;
+interface BootstrapSingletonState {
+	bootstrapped: boolean;
+	bootstrapPromise: Promise<BootstrapResult> | null;
+	result: BootstrapResult | null;
+}
 
-	const createdByPath = new Map<string, string>();
-	const now = new Date().toISOString();
+const GLOBAL_BOOTSTRAP_KEY = '__lolobasePgBootstrap';
 
-	for (const seed of INITIAL_SEED_PAGES) {
-		const outboundTargets = extractInternalLinks(seed.content);
-		const [created] = await runQuery<[Array<{ id: unknown }>]>(
-			db,
-			`CREATE page SET
-				workspace_id = $ws,
-				path = $path,
-				title = $title,
-				description = $description,
-				icon = $icon,
-				content = $content,
-				tags = $tags,
-				publish_state = 'published',
-				is_pinned = $isPinned,
-				is_locked = false,
-				outbound_targets = $outboundTargets,
-				created_at = $now,
-				updated_at = $now
-			RETURN AFTER;`,
-			{
-				ws: DEFAULT_WORKSPACE_SLUG,
-				path: seed.path,
-				title: seed.title,
-				description: seed.description,
-				icon: seed.icon,
-				content: seed.content,
-				tags: seed.tags,
-				isPinned: seed.isPinned,
-				outboundTargets,
-				now
-			}
-		);
-
-		const pageId = toIdString(created?.[0]?.id);
-		if (!pageId) continue;
-		createdByPath.set(seed.path, pageId);
-
-		await runQuery(
-			db,
-			`CREATE page_version SET
-				workspace_id = $ws,
-				page_id = $pageId,
-				version_number = 1,
-				action = 'created',
-				path = $path,
-				title = $title,
-				description = $description,
-				content = $content,
-				tags = $tags,
-				reason = 'Initial seed',
-				created_at = $now;`,
-			{
-				ws: DEFAULT_WORKSPACE_SLUG,
-				pageId,
-				path: seed.path,
-				title: seed.title,
-				description: seed.description,
-				content: seed.content,
-				tags: seed.tags,
-				now
-			}
-		);
+function getSingletonState(): BootstrapSingletonState {
+	const store = globalThis as Record<string, unknown>;
+	if (!store[GLOBAL_BOOTSTRAP_KEY]) {
+		store[GLOBAL_BOOTSTRAP_KEY] = {
+			bootstrapped: false,
+			bootstrapPromise: null,
+			result: null
+		} satisfies BootstrapSingletonState;
 	}
+	return store[GLOBAL_BOOTSTRAP_KEY] as BootstrapSingletonState;
+}
 
-	for (const seed of INITIAL_SEED_PAGES) {
-		const fromId = createdByPath.get(seed.path);
-		if (!fromId) continue;
-		const targets = extractInternalLinks(seed.content);
-		for (const targetPath of targets) {
-			const toId = createdByPath.get(targetPath);
-			if (!toId || toId === fromId) continue;
-			await runQuery(db, 'RELATE $from->links_to->$to;', {
-				from: toRecordId(fromId),
-				to: toRecordId(toId)
-			});
-		}
+function resolveMigrationsFolder(override?: string): string {
+	const configured = override?.trim() || process.env.PG_MIGRATIONS_DIR?.trim();
+	return configured
+		? path.resolve(process.cwd(), configured)
+		: path.resolve(process.cwd(), 'drizzle');
+}
+
+function assertMigrationsFolderExists(folder: string): void {
+	const journalPath = path.join(folder, 'meta', '_journal.json');
+	if (!fs.existsSync(journalPath)) {
+		throw new Error(
+			`Drizzle migrations folder not found or missing meta/_journal.json: ${folder}`
+		);
 	}
 }
 
-async function ensureSystemRoles(db: Surreal): Promise<void> {
-	const now = new Date().toISOString();
-	for (const seed of SYSTEM_ROLE_SEEDS) {
-		const [existing] = await runQuery<[Array<{ id: unknown; permissions?: string[] }>]>(
-			db,
-			'SELECT id, permissions FROM rbac_role WHERE slug = $slug LIMIT 1;',
-			{ slug: seed.slug }
-		);
-		if (existing && existing.length > 0) {
-			const currentPerms = Array.isArray(existing[0].permissions) ? existing[0].permissions : [];
-			const backfillCandidates = ['mcp:use', 'notes:write', 'tasks:write'] as const;
-			const missing = backfillCandidates.filter(
-				(perm) => seed.permissions.includes(perm) && !currentPerms.includes(perm)
+async function ensureExtensions(): Promise<string[]> {
+	const pool = getPool();
+	// Avoid requiring superuser/CREATE EXTENSION privileges when a DBA has
+	// already installed the extensions: only attempt creation for missing ones.
+	const existingResult = await pool.query<{ extname: string }>(
+		'SELECT extname FROM pg_extension WHERE extname = ANY($1::text[])',
+		[REQUIRED_EXTENSIONS]
+	);
+	const existing = new Set(existingResult.rows.map((row) => row.extname));
+
+	for (const extension of REQUIRED_EXTENSIONS) {
+		if (existing.has(extension)) continue;
+		try {
+			// Extension names come from a fixed allowlist, not user input.
+			await pool.query(`CREATE EXTENSION IF NOT EXISTS "${extension}"`);
+		} catch (error) {
+			// Handle a concurrent install between the check and CREATE.
+			const recheck = await pool.query<{ extname: string }>(
+				'SELECT extname FROM pg_extension WHERE extname = $1',
+				[extension]
 			);
-			if (missing.length > 0) {
-				await runQuery(
-					db,
-					'UPDATE $id SET permissions = $permissions, updated_at = $now;',
-					{
-						id: existing[0].id,
-						permissions: [...currentPerms, ...missing],
-						now
-					}
-				);
-			}
-			continue;
-		}
+			if (recheck.rows.length > 0) continue;
 
-		await runQuery(
-			db,
-			`CREATE rbac_role SET
-				slug = $slug,
-				name = $name,
-				description = $description,
-				permissions = $permissions,
-				page_rules_json = $pageRulesJson,
-				is_system = $isSystem,
-				created_at = $now,
-				updated_at = $now;`,
-			{
-				slug: seed.slug,
-				name: seed.name,
-				description: seed.description,
-				permissions: seed.permissions,
-				pageRulesJson: JSON.stringify(seed.pageRules),
-				isSystem: seed.isSystem,
-				now
+			const detail = error instanceof Error ? error.message : String(error);
+			throw new Error(
+				`Failed to ensure required PostgreSQL extension "${extension}": ${detail}. ` +
+					`Ask a superuser to run CREATE EXTENSION IF NOT EXISTS "${extension}" ` +
+					`or grant the database role extension creation privileges.`,
+				{ cause: error }
+			);
+		}
+	}
+
+	return [...REQUIRED_EXTENSIONS];
+}
+
+export const BOOTSTRAP_ADVISORY_LOCK_KEY = 20261222;
+
+async function runBootstrap(options: BootstrapOptions): Promise<BootstrapResult> {
+	const lockClient = await getPool().connect();
+	try {
+		// Cross-process advisory lock held on one dedicated connection for the
+		// full migrate + seed sequence; released even on failure.
+		await lockClient.query('SELECT pg_advisory_lock($1::bigint)', [
+			BOOTSTRAP_ADVISORY_LOCK_KEY
+		]);
+		try {
+			const serverVersion = await checkConnection();
+
+			const extensions =
+				options.createExtensions === false ? [] : await ensureExtensions();
+
+			const migrationsFolder = resolveMigrationsFolder(options.migrationsFolder);
+			if (options.runMigrations !== false) {
+				assertMigrationsFolderExists(migrationsFolder);
+				await migrate(getDrizzleDb(), { migrationsFolder });
 			}
-		);
+
+			let seed: SeedSummary | null = null;
+			if (options.runSeed !== false) {
+				seed = await seedDatabase(getDrizzleDb());
+			}
+
+			return {
+				serverVersion,
+				migrationsFolder,
+				extensions,
+				seed
+			};
+		} finally {
+			try {
+				await lockClient.query('SELECT pg_advisory_unlock($1::bigint)', [
+					BOOTSTRAP_ADVISORY_LOCK_KEY
+				]);
+			} catch {
+				// Connection release below also frees the session lock.
+			}
+		}
+	} finally {
+		lockClient.release();
 	}
 }
 
-async function runBootstrap(): Promise<void> {
-	const db = await getRawDb();
-	await runQuery(db, WIKI_SCHEMA_SURQL);
-	await ensureSystemRoles(db);
-	await backfillLegacyWorkspaceIds(db);
-	await ensureDefaultWorkspace(db);
-	await seedInitialPagesIfEmpty(db);
-	markDbBootstrapped(true);
+/**
+ * Verifies PostgreSQL connectivity, creates required extensions, applies Drizzle
+ * migrations, and seeds idempotent baseline data. Concurrent callers share one
+ * in-flight promise; failures clear it so a later call can retry.
+ */
+export async function bootstrapDb(options: BootstrapOptions = {}): Promise<BootstrapResult> {
+	const state = getSingletonState();
+	if (state.bootstrapped && state.result) return state.result;
+	if (state.bootstrapPromise) return state.bootstrapPromise;
+
+	state.bootstrapPromise = runBootstrap(options)
+		.then((result) => {
+			state.bootstrapped = true;
+			state.result = result;
+			return result;
+		})
+		.finally(() => {
+			state.bootstrapPromise = null;
+		});
+
+	return state.bootstrapPromise;
 }
 
-export async function getDb(): Promise<Surreal> {
+export function isDbBootstrapped(): boolean {
+	return getSingletonState().bootstrapped;
+}
+
+export function markDbBootstrapped(value: boolean): void {
+	const state = getSingletonState();
+	state.bootstrapped = value;
+	if (!value) {
+		state.result = null;
+	}
+}
+
+/** Test helper: clears bootstrap memoization without touching the pool. */
+export function resetBootstrapState(): void {
+	const state = getSingletonState();
+	state.bootstrapped = false;
+	state.bootstrapPromise = null;
+	state.result = null;
+}
+
+/** Returns the Drizzle database handle after ensuring bootstrap has run. */
+export async function getDb(): Promise<Database> {
 	if (!isDbBootstrapped()) {
-		if (!bootstrapInFlight) {
-			bootstrapInFlight = runBootstrap().finally(() => {
-				bootstrapInFlight = null;
-			});
-		}
-		await bootstrapInFlight;
+		await bootstrapDb();
 	}
-	return getRawDb();
+	return getDrizzleDb();
 }

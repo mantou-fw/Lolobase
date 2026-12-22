@@ -55,6 +55,20 @@ describe('page-links domain utilities', () => {
 			)
 		).toBe('See [Start](/guides/getting-started) and literal `[[guides/getting-started]]`');
 	});
+
+	it('handles long bracket runs linearly and formatted wiki labels', () => {
+		const huge = '['.repeat(50_000);
+		let started = performance.now();
+		expect(rewriteWikiLinksToMarkdown(huge)).toBe(huge);
+		expect(performance.now() - started).toBeLessThan(200);
+		started = performance.now();
+		expect(extractInternalLinks(huge)).toEqual([]);
+		expect(performance.now() - started).toBeLessThan(200);
+		expect(rewriteWikiLinksToMarkdown('[[missing|**Bold**]]')).toBe(
+			'[**Bold**](/missing)'
+		);
+		expect(extractInternalLinks('[[missing|**Bold**]]')).toEqual(['missing']);
+	});
 });
 
 describe('page-diff domain utilities', () => {

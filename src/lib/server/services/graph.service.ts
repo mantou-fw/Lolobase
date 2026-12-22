@@ -1,21 +1,20 @@
 import type { BrokenLinkItem, GraphNode, KnowledgeGraph } from '../../domain/graph/graph.types.js';
-import { canAccessPage } from '../../domain/rbac/rbac.policy.js';
+import { canViewPage } from '../../domain/page/page-access.js';
 import type { RbacRole } from '../../domain/rbac/rbac.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
-import { listAllGraphEdges } from '../repositories/link.repo.js';
+import { findBrokenLinksByWorkspace, listAllGraphEdges } from '../repositories/link.repo.js';
 import { findAllPages } from '../repositories/page.repo.js';
 
 export async function buildKnowledgeGraph(
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
 	role?: RbacRole | null
 ): Promise<KnowledgeGraph> {
-	const [allPages, allEdges] = await Promise.all([
+	const [allPages, allEdges, brokenRecords] = await Promise.all([
 		findAllPages(workspaceId),
-		listAllGraphEdges(workspaceId)
+		listAllGraphEdges(workspaceId),
+		findBrokenLinksByWorkspace(workspaceId)
 	]);
-	const pages = role
-		? allPages.filter((page) => canAccessPage(role, 'pages:read', page.path))
-		: allPages;
+	const pages = allPages.filter((page) => canViewPage(role, page));
 	const existingPaths = new Set(pages.map((page) => page.path));
 	const edges = allEdges.filter(
 		(edge) => existingPaths.has(edge.sourcePath) && existingPaths.has(edge.targetPath)
@@ -41,17 +40,16 @@ export async function buildKnowledgeGraph(
 		.filter((node) => node.inboundCount === 0 && node.outboundCount === 0)
 		.map((node) => node.path);
 
-	const brokenLinks: BrokenLinkItem[] = [];
-	for (const page of pages) {
-		for (const targetPath of page.outboundTargets) {
-			if (existingPaths.has(targetPath)) continue;
-			brokenLinks.push({
-				sourcePath: page.path,
-				sourceTitle: page.title,
-				targetPath
-			});
-		}
-	}
+	const brokenLinks: BrokenLinkItem[] = brokenRecords
+		.filter(
+			(record) =>
+				existingPaths.has(record.sourcePath) && !existingPaths.has(record.targetPath)
+		)
+		.map((record) => ({
+			sourcePath: record.sourcePath,
+			sourceTitle: record.sourceTitle,
+			targetPath: record.targetPath
+		}));
 
 	return { nodes, edges, orphanPaths, brokenLinks };
 }

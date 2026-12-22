@@ -1,12 +1,15 @@
+import { canViewPage } from '../../domain/page/page-access.js';
 import type { PageSummary } from '../../domain/page/page.types.js';
+import type { RbacRole } from '../../domain/rbac/rbac.types.js';
 import type { TagSummary } from '../../domain/tag/tag.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { findAllPages, replacePageTags, toPageSummary } from '../repositories/page.repo.js';
 
 export async function listTagsWithCounts(
-	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole | null
 ): Promise<TagSummary[]> {
-	const pages = await findAllPages(workspaceId);
+	const pages = (await findAllPages(workspaceId)).filter((page) => canViewPage(role, page));
 	const counts = new Map<string, number>();
 
 	for (const page of pages) {
@@ -22,9 +25,10 @@ export async function listTagsWithCounts(
 
 export async function listPagesByTags(
 	selectedTags: string[],
-	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole | null
 ): Promise<PageSummary[]> {
-	const pages = await findAllPages(workspaceId);
+	const pages = (await findAllPages(workspaceId)).filter((page) => canViewPage(role, page));
 	if (selectedTags.length === 0) return pages.map(toPageSummary);
 
 	const required = selectedTags.map((tag) => tag.toLowerCase());
@@ -48,7 +52,7 @@ export async function renameTagAcrossPages(
 	for (const page of pages) {
 		if (!page.tags.includes(fromTag)) continue;
 		const nextTags = [...new Set(page.tags.map((tag) => (tag === fromTag ? toTag : tag)))];
-		await replacePageTags(page.id, nextTags);
+		await replacePageTags(page.id, nextTags, workspaceId);
 		updatedPages += 1;
 	}
 
@@ -65,7 +69,7 @@ export async function deleteTagAcrossPages(
 	for (const page of pages) {
 		if (!page.tags.includes(tagToRemove)) continue;
 		const nextTags = page.tags.filter((tag) => tag !== tagToRemove);
-		await replacePageTags(page.id, nextTags);
+		await replacePageTags(page.id, nextTags, workspaceId);
 		updatedPages += 1;
 	}
 

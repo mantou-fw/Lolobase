@@ -7,7 +7,7 @@ provider "proxmox" {
 resource "proxmox_virtual_environment_container" "wiki_kb" {
   node_name     = var.proxmox_node
   vm_id         = var.ct_id
-  description   = "Local Wiki KB (SvelteKit + Embedded SurrealDB + MCP)"
+  description   = "Lolobase (SvelteKit + PostgreSQL + MCP)"
   tags          = var.ct_tags
   unprivileged  = true
   start_on_boot = true
@@ -63,11 +63,15 @@ resource "proxmox_virtual_environment_container" "wiki_kb" {
   }
 
   lifecycle {
-    # Prevent accidental destruction or recreation of existing LXC holding SurrealKV data
+    # Prevent accidental destruction or recreation of existing LXC holding PostgreSQL data
     prevent_destroy = true
     ignore_changes = [
       operating_system,
       initialization[0].user_account
     ]
+    precondition {
+      condition     = !var.enforce_encrypted_storage || var.ct_datastore_encrypted
+      error_message = "Encrypted storage is enforced but ct_datastore_encrypted is false. Put the LXC disk on LUKS/encrypted ZFS storage and attest ct_datastore_encrypted = true, or disable enforce_encrypted_storage for non-production labs."
+    }
   }
 }

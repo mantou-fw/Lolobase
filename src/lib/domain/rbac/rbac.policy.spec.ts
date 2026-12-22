@@ -42,7 +42,7 @@ describe('RBAC policy evaluator', () => {
 		});
 
 		expect(canAccessPage(contractor, 'pages:write', 'guides/start')).toBe(true);
-		expect(canAccessPage(contractor, 'pages:write', 'architecture/surrealdb')).toBe(false);
+		expect(canAccessPage(contractor, 'pages:write', 'architecture/postgresql')).toBe(false);
 		expect(canAccessPage(contractor, 'pages:write', 'architecture/public-notes')).toBe(true);
 		// Equal specificity: deny wins over allow
 		expect(canAccessPage(contractor, 'pages:read', 'private/payroll')).toBe(false);

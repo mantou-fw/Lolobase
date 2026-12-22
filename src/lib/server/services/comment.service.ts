@@ -1,3 +1,4 @@
+import { canViewPage } from '../../domain/page/page-access.js';
 import type { CreateCommentInput } from '../../domain/comment/comment.schema.js';
 import type { CommentThread, PageComment } from '../../domain/comment/comment.types.js';
 import { hasPermission } from '../../domain/rbac/rbac.policy.js';
@@ -35,11 +36,12 @@ function groupIntoThreads(comments: PageComment[]): CommentThread[] {
 
 export async function getPageCommentThreads(
 	pagePath: string,
-	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole | null
 ): Promise<CommentThread[]> {
 	const page = await findPageByPath(pagePath, workspaceId);
-	if (!page) return [];
-	const comments = await listCommentsByPageId(page.id);
+	if (!page || !canViewPage(role, page)) return [];
+	const comments = await listCommentsByPageId(page.id, workspaceId);
 	return groupIntoThreads(comments);
 }
 
@@ -56,12 +58,12 @@ export async function addPageComment(
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<PageComment> {
 	const page = await findPageByPath(input.pagePath, workspaceId);
-	if (!page) {
+	if (!page || !canViewPage(actor.rbacRole, page)) {
 		throw new Error(`Page not found at "${input.pagePath}"`);
 	}
 
 	if (input.parentId) {
-		const parent = await findCommentById(input.parentId);
+		const parent = await findCommentById(input.parentId, workspaceId);
 		if (!parent || parent.pageId !== page.id) {
 			throw new Error('Parent comment not found');
 		}
@@ -80,26 +82,36 @@ export async function addPageComment(
 	});
 }
 
+function isCommentModerator(actor: CommentActor): boolean {
+	return actor.role === 'admin' || hasPermission(actor.rbacRole, 'comments:moderate');
+}
+
 export async function toggleCommentResolved(
 	commentId: string,
-	resolved: boolean
+	resolved: boolean,
+	actor: CommentActor,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<PageComment> {
-	return setCommentResolvedFlag(commentId, resolved);
+	const existing = await findCommentById(commentId, workspaceId);
+	if (!existing) throw new Error('Comment not found');
+	if (!isCommentModerator(actor) && existing.authorId !== actor.id) {
+		throw new Error('Only the author or a moderator can resolve this comment');
+	}
+	return setCommentResolvedFlag(commentId, resolved, workspaceId);
 }
 
 export async function removeComment(
 	commentId: string,
-	actor: CommentActor
+	actor: CommentActor,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<{ deletedId: string }> {
-	const existing = await findCommentById(commentId);
+	const existing = await findCommentById(commentId, workspaceId);
 	if (!existing) throw new Error('Comment not found');
 
-	const canModerate =
-		actor.role === 'admin' || hasPermission(actor.rbacRole, 'comments:moderate');
-	if (!canModerate && existing.authorId && existing.authorId !== actor.id) {
+	if (!isCommentModerator(actor) && existing.authorId !== actor.id) {
 		throw new Error('Only the author or a moderator can delete this comment');
 	}
 
-	await deleteCommentAndReplies(existing.id);
+	await deleteCommentAndReplies(existing.id, workspaceId);
 	return { deletedId: existing.id };
 }

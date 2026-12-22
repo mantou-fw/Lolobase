@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { renderExcalidrawSceneToSvg } from '../../domain/drawing/excalidraw-svg.js';
-import { closeDb } from '../db/client.js';
+import { closeTestDatabase, resetTestDatabase } from '../db/test-helpers.js';
 import {
 	getPendingProposalCount,
 	listWorkspaceProposals,
@@ -84,15 +84,13 @@ import {
 	updateWorkspace
 } from './workspace.service.js';
 
-describe('embedded SurrealDB wiki services integration', () => {
+describe('PostgreSQL wiki services integration', () => {
 	beforeAll(async () => {
-		process.env.WIKI_DB_URL = 'mem://';
-		await closeDb();
+		await resetTestDatabase();
 	});
 
 	afterAll(async () => {
-		await closeDb();
-		delete process.env.WIKI_DB_URL;
+		await closeTestDatabase();
 	});
 
 	it('boots with seeded starter KB pages, tree, and graph relations', async () => {
@@ -111,51 +109,51 @@ describe('embedded SurrealDB wiki services integration', () => {
 
 	it('creates, updates, versions, diffs, restores, moves, and deletes pages cleanly', async () => {
 		const created = await createPage({
-			path: 'notes/testing-surreal',
-			title: 'Testing SurrealDB',
+			path: 'notes/testing-postgresql',
+			title: 'Testing PostgreSQL',
 			description: 'Integration test note',
 			icon: '🧪',
 			content: '# Testing\n\nLinks to [[home]] and [[notes/missing-page]].',
-			tags: ['testing', 'surrealdb'],
+			tags: ['testing', 'postgresql'],
 			publishState: 'published',
 			reason: 'Initial test'
 		});
 
-		expect(created.path).toBe('notes/testing-surreal');
+		expect(created.path).toBe('notes/testing-postgresql');
 		expect(created.versionCount).toBe(1);
 		expect(created.outboundLinks.some((ref) => ref.path === 'home')).toBe(true);
 
 		const graphWithBroken = await buildKnowledgeGraph();
 		expect(
 			graphWithBroken.brokenLinks.some(
-				(link) => link.sourcePath === 'notes/testing-surreal' && link.targetPath === 'notes/missing-page'
+				(link) => link.sourcePath === 'notes/testing-postgresql' && link.targetPath === 'notes/missing-page'
 			)
 		).toBe(true);
 
 		const updated = await updatePage({
-			currentPath: 'notes/testing-surreal',
-			path: 'notes/testing-surreal',
-			title: 'Testing SurrealDB v2',
+			currentPath: 'notes/testing-postgresql',
+			path: 'notes/testing-postgresql',
+			title: 'Testing PostgreSQL v2',
 			description: 'Updated description',
 			icon: '🧪',
 			content: '# Testing v2\n\nUpdated body referencing [[home]].',
-			tags: ['testing', 'surrealdb'],
+			tags: ['testing', 'postgresql'],
 			publishState: 'published',
 			reason: 'Refined content'
 		});
 		expect(updated.versionCount).toBe(2);
 
-		const history = await getPageVersionHistory('notes/testing-surreal');
+		const history = await getPageVersionHistory('notes/testing-postgresql');
 		expect(history?.versions.length).toBe(2);
 		const v1 = history?.versions.find((v) => v.versionNumber === 1);
 		expect(v1).toBeDefined();
 
-		const restored = await restorePageVersion('notes/testing-surreal', v1!.id);
+		const restored = await restorePageVersion('notes/testing-postgresql', v1!.id);
 		expect(restored.newVersionNumber).toBe(3);
 
-		const moved = await movePagePath('notes/testing-surreal', 'notes/archived-test');
+		const moved = await movePagePath('notes/testing-postgresql', 'notes/archived-test');
 		expect(moved.path).toBe('notes/archived-test');
-		expect(await getPageDetailByPath('notes/testing-surreal')).toBeNull();
+		expect(await getPageDetailByPath('notes/testing-postgresql')).toBeNull();
 
 		await togglePagePinned('notes/archived-test', true);
 		await togglePageLocked('notes/archived-test', true);
@@ -168,29 +166,29 @@ describe('embedded SurrealDB wiki services integration', () => {
 
 	it('searches pages, manages tags, updates settings, and exports secret-free backups', async () => {
 		const results = await searchPages({
-			query: 'SurrealKV',
+			query: 'PostgreSQL',
 			tags: [],
 			publishState: 'published',
 			limit: 10
 		});
-		expect(results.some((r) => r.path === 'architecture/surrealdb')).toBe(true);
+		expect(results.some((r) => r.path === 'architecture/postgresql')).toBe(true);
 
-		// Hybrid fuzzy typo tolerance + SurrealDB BM25 edge-ngram prefix matching
+		// Hybrid fuzzy typo tolerance + PostgreSQL full-text search ranking
 		const typoResults = await searchPages({
-			query: 'surealkv',
+			query: 'Postgressql',
 			tags: [],
 			publishState: 'published',
 			limit: 10
 		});
-		expect(typoResults.some((r) => r.path === 'architecture/surrealdb')).toBe(true);
+		expect(typoResults.some((r) => r.path === 'architecture/postgresql')).toBe(true);
 
 		const prefixResults = await searchPages({
-			query: 'surre',
+			query: 'Postgre',
 			tags: [],
 			publishState: 'published',
 			limit: 10
 		});
-		expect(prefixResults.some((r) => r.path === 'architecture/surrealdb')).toBe(true);
+		expect(prefixResults.some((r) => r.path === 'architecture/postgresql')).toBe(true);
 
 		await renameTagAcrossPages('workflow', 'getting-started');
 		const tagsAfterRename = await listTagsWithCounts();
@@ -307,7 +305,7 @@ describe('embedded SurrealDB wiki services integration', () => {
 		expect(projectsFinal?.children.some((c) => c.path === 'projects/beta') ?? false).toBe(false);
 	});
 
-	it('authenticates users via SurrealDB native DEFINE ACCESS with Argon2 and roles', async () => {
+	it('authenticates users via PostgreSQL scrypt sessions and roles', async () => {
 		const first = await registerUser({
 			name: 'Alice Admin',
 			email: 'alice@local.kb',
@@ -339,13 +337,14 @@ describe('embedded SurrealDB wiki services integration', () => {
 	});
 
 	it('renders Mermaid, KaTeX, PlantUML, Kroki, and Excalidraw blocks safely', async () => {
+		const embedId = '11111111-1111-4111-8111-111111111111';
 		const md = [
 			'Inline math $E = mc^2$ and block:',
 			'$$\\sqrt{\\pi} = \\frac{1}{2}$$',
 			'```mermaid\nflowchart LR\n  A --> B\n```',
 			'```plantuml\n@startuml\nAlice -> Bob: Hi\n@enduml\n```',
 			'```graphviz\ndigraph G { A -> B }\n```',
-			'```excalidraw\ndrawing:sample123\n```'
+			`\`\`\`excalidraw\ndrawing:${embedId}\n\`\`\``
 		].join('\n\n');
 
 		const rendered = renderMarkdownDocument(md);
@@ -355,7 +354,12 @@ describe('embedded SurrealDB wiki services integration', () => {
 		expect(rendered.html).toContain('/_api/diagrams/kroki/plantuml/');
 		expect(rendered.html).toContain('/_api/diagrams/kroki/graphviz/');
 		expect(rendered.html).not.toMatch(/\/_api\/diagrams\/kroki\/graphviz\/[^"]*=/);
-		expect(rendered.html).toContain('data-drawing-id="drawing:sample123"');
+		// Legacy drawing: prefix is stripped; only a valid UUID is emitted.
+		expect(rendered.html).toContain(`data-drawing-id="${embedId}"`);
+		expect(rendered.html).not.toContain('drawing:sample123');
+
+		const legacyInvalid = renderMarkdownDocument('```excalidraw\ndrawing:sample123\n```');
+		expect(legacyInvalid.html).not.toContain('data-drawing-id="drawing:sample123"');
 
 		const drawing = await createDrawing(
 			{
@@ -405,7 +409,7 @@ describe('embedded SurrealDB wiki services integration', () => {
 			{
 				pagePath: 'home',
 				body: 'Should we clarify this bullet?',
-				quoteText: 'Embedded Local SurrealDB',
+				quoteText: 'PostgreSQL + pgvector',
 				parentId: '',
 				sectionId: ''
 			},
@@ -424,10 +428,10 @@ describe('embedded SurrealDB wiki services integration', () => {
 
 		const threads = await getPageCommentThreads('home');
 		expect(threads.length).toBe(1);
-		expect(threads[0].root.quoteText).toBe('Embedded Local SurrealDB');
+		expect(threads[0].root.quoteText).toBe('PostgreSQL + pgvector');
 		expect(threads[0].replies.length).toBe(1);
 
-		await toggleCommentResolved(annotation.id, true);
+		await toggleCommentResolved(annotation.id, true, admin);
 		const resolvedThreads = await getPageCommentThreads('home');
 		expect(resolvedThreads[0].root.isResolved).toBe(true);
 		await removeComment(annotation.id, admin);
@@ -442,7 +446,7 @@ describe('embedded SurrealDB wiki services integration', () => {
 				content: `${homeBefore!.content}\n\nApproved paragraph.`,
 				tags: homeBefore!.tags,
 				publishState: 'published',
-				reason: 'Clarified SurrealDB details'
+				reason: 'Clarified PostgreSQL details'
 			},
 			actor
 		);
@@ -498,11 +502,11 @@ describe('embedded SurrealDB wiki services integration', () => {
 		expect(filteredTree.some((node) => node.path === 'guides')).toBe(true);
 
 		const filteredSearch = await searchPages(
-			{ query: 'SurrealKV', tags: [], publishState: 'all', limit: 20 },
+			{ query: 'PostgreSQL', tags: [], publishState: 'all', limit: 20 },
 			'default',
 			updated
 		);
-		expect(filteredSearch.some((r) => r.path === 'architecture/surrealdb')).toBe(false);
+		expect(filteredSearch.some((r) => r.path === 'architecture/postgresql')).toBe(false);
 
 		const bob = await loginUser({ email: 'bob@local.kb', password: 'password456' });
 		const reassigned = await changeUserRole(bob.user.id, 'docs-guest');
@@ -706,7 +710,7 @@ describe('embedded SurrealDB wiki services integration', () => {
 		const created = await createNote(
 			{
 				title: 'Release Checklist',
-				content: '# Release\n- [ ] Verify SurrealKV backup\n- [ ] Smoke test Kanban',
+				content: '# Release\n- [ ] Verify PostgreSQL backup\n- [ ] Smoke test Kanban',
 				tags: ['release', 'ops'],
 				color: 'amber',
 				isPinned: false,
@@ -720,7 +724,7 @@ describe('embedded SurrealDB wiki services integration', () => {
 
 		const toggled = await toggleNoteChecklistItem(created.id, 1, 'default');
 		expect(toggled.checklist.completed).toBe(1);
-		expect(toggled.content).toContain('- [x] Verify SurrealKV backup');
+		expect(toggled.content).toContain('- [x] Verify PostgreSQL backup');
 
 		const pinned = await toggleNotePin(created.id, true, 'default');
 		expect(pinned.isPinned).toBe(true);
@@ -847,7 +851,7 @@ describe('embedded SurrealDB wiki services integration', () => {
 		// Move t2 to Doing column at index 0
 		const moved = await moveTask({ id: t2.id, targetColumnId: 'doing', targetIndex: 0 }, 'default');
 		expect(moved.tasks.find((t) => t.id === t2.id)?.columnId).toBe('doing');
-		expect(moved.tasks.find((t) => t.id === t1.id)?.position).toBe(0);
+		expect(moved.tasks.find((t) => t.id === t1.id)?.position).toBe(1000);
 
 		// Update task details
 		const updatedTask = await updateTask(
@@ -889,11 +893,12 @@ describe('embedded SurrealDB wiki services integration', () => {
 		expect(boardDetail?.tasks.every((t) => t.columnId === 'todo')).toBe(true);
 
 		// Verify Markdown ```kanban and ```note embed blocks survive HTML sanitization
+		const noteEmbedId = '33333333-3333-4333-8333-333333333333';
 		const renderedEmbed = renderMarkdownDocument(
-			`\`\`\`kanban\n${board.id}\n\`\`\`\n\n\`\`\`note\nnote:demo123\n\`\`\``
+			`\`\`\`kanban\n${board.id}\n\`\`\`\n\n\`\`\`note\n${noteEmbedId}\n\`\`\``
 		);
 		expect(renderedEmbed.html).toContain(`data-kanban-board-id="${board.id}"`);
-		expect(renderedEmbed.html).toContain('data-note-id="note:demo123"');
+		expect(renderedEmbed.html).toContain(`data-note-id="${noteEmbedId}"`);
 
 		// Verify unified search finds tasks and notes alongside pages
 		const quickNote = await createNote(

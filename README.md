@@ -1,46 +1,71 @@
 # Lolobase
 
-> **A local-first, fullstack personal & team Wiki Knowledge Base built with SvelteKit, embedded SurrealDB (SurrealKV), shadcn-svelte, Hybrid BM25 + Fuzzy Search, RBAC, and a built-in Streamable HTTP MCP server for AI agents.**
+> **A local-first, fullstack personal & team Wiki Knowledge Base built with SvelteKit, PostgreSQL (Drizzle ORM + pg_trgm + pgvector), shadcn-svelte, hybrid full-text/trigram/fuzzy search, RBAC, and a built-in Streamable HTTP MCP server for AI agents.**
 
 ![SvelteKit](https://img.shields.io/badge/SvelteKit-3-ff3e00?logo=svelte&logoColor=white)
 ![Svelte](https://img.shields.io/badge/Svelte-5_Async_%2B_Remote_Functions-ff3e00?logo=svelte&logoColor=white)
-![SurrealDB](https://img.shields.io/badge/SurrealDB-Embedded_SurrealKV-ff00a0)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17_%2B_pgvector-4169e1?logo=postgresql&logoColor=white)
 ![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-v4_%2B_shadcn--svelte-06b6d4?logo=tailwindcss&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-2025--03--26_Streamable_HTTP-10b981)
 ![License](https://img.shields.io/badge/License-MIT-blue)
 
-**Lolobase** reimagines Wiki.js as a fast, zero-external-database, local-first knowledge base designed for both humans and AI coding assistants. Everything runs in a single Node.js process backed by embedded **SurrealDB (`@surrealdb/node` + SurrealKV)** — no PostgreSQL, Redis, or ElasticSearch required.
+**Lolobase** reimagines Wiki.js as a fast local-first knowledge base designed for both humans and AI coding assistants. The application runs as one Node.js process backed by **PostgreSQL** through **Drizzle ORM**, with workspace-scoped relational tables, JSONB document fields, PostgreSQL full-text/trigram search, and optional pgvector embeddings.
 
 ---
 
 ## Key Features
 
 ### Knowledge Authoring & Organization
-- **Multi-Workspace Isolation** (`/_workspaces`, `/w/<workspace>/<path>`) — Run completely isolated knowledge bases (pages, folders, graph edges, drawings, comments, approvals, assets, and settings) inside one embedded SurrealDB instance.
-- **Path-Routed Pages & Explicit Folder Hierarchy** (`/` and `/<any/nested/path>`) — Create nested folders directly in the sidebar, browse breadcrumbs and auto-generated Table of Contents, and keep reserved system routes cleanly separated under `/_`.
-- **Obsidian-Style Interactive Knowledge Graph** (`/_graph`) — Real-time force-directed physics canvas with node dragging, pan/zoom, live filtering, orphan toggle, physics tuning, and broken-link detection powered by SurrealDB `links_to` graph edges (`[[path/to/page]]`).
-- **Dual-Engine Hybrid Search** (`/_search` & `Ctrl+K`) — Combines **SurrealDB native Full-Text BM25** (`DEFINE ANALYZER` + `FULLTEXT BM25`) with a pure-domain **Hybrid Fuzzy Engine** supporting Damerau-Levenshtein typo tolerance (`surealkv` → `SurrealKV`), Obsidian-style subsequence acronyms (`kg` → `Knowledge Graph`), CJK 2-gram matching, and XSS-safe `<mark>` highlights.
+- **Multi-Workspace Isolation** (`/_workspaces`, `/w/<workspace>/<path>`) — Isolated pages, folders, graph links, drawings, comments, approvals, assets, notes, Kanban boards, and settings scoped by `workspace_id`.
+- **Path-Routed Pages & Explicit Folder Hierarchy** (`/` and `/<any/nested/path>`) — Nested folders in the sidebar, breadcrumbs, auto-generated Table of Contents, and reserved system routes under `/_`.
+- **Interactive Knowledge Graph** (`/_graph`) — Force-directed graph canvas with orphan/broken-link detection backed by PostgreSQL `page_links` rows (`[[path/to/page]]`).
+- **Hybrid Search** (`/_search` & `Ctrl+K`) — PostgreSQL `ts_rank` full-text search over generated `search_vector`, `pg_trgm` similarity/ILIKE ranking, and a pure-domain Damerau-Levenshtein/fuzzy engine for typos, subsequence acronyms, CJK matching, and safe highlights. Searches are recorded in `search_analytics`.
 
 ### Diagrams, Math & Visual Canvas
-- **Mermaid, KaTeX, PlantUML & Kroki** — Render flowcharts/sequence diagrams (` ```mermaid `), inline & display LaTeX math (`$...$`, `$$...$$`, ` ```katex `), PlantUML (` ```plantuml `), and Kroki diagrams (` ```graphviz `, ` ```d2 `, ` ```erd `, ` ```kroki:<type> `) through a sanitized server-only proxy.
-- **Interactive Drawing Studio & Excalidraw Embed** (`/_draw`) — Draw vector diagrams directly in-app, import/export `.excalidraw` v2 JSON and SVG files, and embed drawings in any page via ` ```excalidraw `.
+- **Mermaid, KaTeX, PlantUML & Kroki** — Render diagrams and math through a sanitized server-only proxy (`$...$`, ` $$...$$ `, ` ```mermaid `, ` ```plantuml `, ` ```graphviz `, ` ```d2 `, ` ```kroki:<type> `). Mermaid uses `htmlLabels: false` / `securityLevel: 'strict'` so labels stay as SVG `<text>`; rendered SVG is hardened with a strict tag/attribute allowlist in the browser before insertion.
+- **Interactive Drawing Studio & Excalidraw Embed** (`/_draw`) — Draw vector diagrams in-app, import/export `.excalidraw` v2 JSON and SVG, and embed drawings in pages via ` ```excalidraw `. Scenes are stored as JSONB in `drawings.canvas_data`; parsed/rendered scenes strictly validate and clamp finite numeric/point/color/font fields with an explicit property whitelist and XML-escape every SVG interpolation.
 
 ### Collaboration, Auth & Access Control
-- **Native SurrealDB Authentication** (`/_auth`) — Built on SurrealDB `DEFINE ACCESS ... TYPE RECORD` with Argon2 password hashing, HttpOnly JWT sessions, and automatic redirect to Sign Up (`/_auth?mode=signup`) for unauthenticated visitors.
-- **Full RBAC & Path-Scoped Rules** (`/_rbac`) — Built-in (`admin`, `editor`, `reviewer`, `viewer`) and custom roles, granular permissions, and `allow`/`deny` path rules (`exact`, `prefix`, `subtree`) enforced uniformly across UI, remote functions, search, graph, and MCP.
-- **Comments, Inline Annotations & Pending Approvals** (`/_approvals`) — Highlight any passage to attach quoted annotations, reply in threads, submit proposed edits for review, inspect line-by-line diffs, and approve or reject changes.
+- **Local Account Authentication** (`/_auth`) — Scrypt password hashing with per-user salts, opaque HttpOnly session cookies backed by SHA-256 token hashes in PostgreSQL, and automatic first-user admin assignment.
+- **Full RBAC & Path-Scoped Rules** (`/_rbac`) — Built-in (`admin`, `editor`, `reviewer`, `viewer`) and custom roles, granular permissions, and `allow`/`deny` path rules (`exact`, `prefix`, `subtree`) enforced across UI, remote functions, search, graph, and MCP.
+- **Comments, Inline Annotations & Pending Approvals** (`/_reviews`) — Quoted annotations, threaded replies, edit proposals, diffs, and approve/reject workflows.
 - **Version History, Tags, Local Assets & JSON Backups** (`/_history/<path>`, `/_tags`, `/_assets`, `/_settings`).
+- **Kanban Boards & Tasks** (`/_kanban`) — Keyed columns, fractional-rank task ordering with transactional moves/rebalance, checklists, due dates, and note extraction.
+
+### Public Docs Mode, docs.json Manifest, Safe MDX, OpenAPI & SEO
+- **Clean public Docs layout** - `/w/<workspace>/...` renders a read-only docs experience with manifest-driven sidebar navigation, versions, right-hand TOC, breadcrumbs, light/dark toggle, canonical/OpenGraph/Twitter metadata and cache headers. Only `visibility=public` + published + non-excluded pages are exposed; private/workspace/draft/missing paths return a uniform `404`. Public docs never mount the internal AppShell; anonymous HTML uses a public cache header, while authenticated HTML is `private, no-store` with `Vary: Cookie`. Internal `_edit`, `_reviews`, `_kanban`, `_notes`, `_rbac`, `_tokens` routes stay protected and are never rendered in public docs. Workspaces with no qualifying public pages render no shell and return `404`.
+- **`docs.json` manifest** - Per-workspace JSONB manifest (`workspaces.docs_manifest`, migration `0004`) validated with a strict Zod schema (unknown fields rejected, bounded arrays/strings, unique and slug-valid group/tab/page/version/redirect entries, safe relative paths only, redirect self/loop rejection), imported/exported via permission-scoped remote commands (`workspaces:manage`). Admin import validates the strict schema and inline OpenAPI content; manifest navigation/openapi.page existence checks run in `docs:check`/webhook docs validation where the candidate and existing page sets are known. Supports branding (name/logo/hex colors/mode), navigation groups/tabs, versions, safe relative redirects (308 only when the source **and destination** are public+published+non-excluded pages; otherwise `404`; HTML redirect responses are `no-store`), `exclude` rules, and OpenAPI sources. Invalid **or non-object** (null/array/string/number/boolean) stored JSONB manifests fail closed (workspace exposes no public pages; sitemap logs and omits them). Empty navigation tabs and versions with unused `pathPrefix` entries are filtered from the public payload. Version object `id`/`slug` values and label-derived ids must be true lowercase slugs (`^[a-z0-9]+(?:-[a-z0-9]+)*$`). Public docs may reference embedded public assets (`/_api/assets/<uuid>`) and Kroki diagrams (`/_api/diagrams/kroki/...`); when rendering public docs, asset URLs are rewritten to workspace-scoped `/w/<workspace>/_assets/<uuid>` (preserving query/hash and rewriting safe manifest branding logo/favicon URLs too) and can be read anonymously only when the asset belongs to that workspace and is referenced by rendered output of an exposed public+published+non-excluded page or manifest branding (private/unreferenced/other-workspace assets return `404`). Kroki SVG rendering is anonymously available through a rate/size/concurrency-limited cached route with strict server-side SVG allowlist sanitization and `Content-Security-Policy: default-src 'none'; sandbox`. Internal `/_...` routes, malformed HTTP(S) schemes, encoded separator/backslash traversal tricks, and case-mismatched asset paths remain blocked. The public shell/page payload only contains derived branding/navigation/versions, never the raw manifest, OpenAPI spec, allowlist, exclude or redirect settings; `WorkspaceSummary` also omits `docsManifest`.
+- **Safe MDX components + reusable snippets** - `Callout`, `Steps`, `Tabs`, `CodeGroup`, `CardGroup`, `Accordion` and `<Snippet>` / `{{snippet:name}}` render through the server-side sanitizer/whitelist; unknown components and malicious props/raw HTML safely degrade or strip. Raw embed `data-*` attributes are UUID/base64-validated and client hydration uses DOM nodes/`textContent` (no `innerHTML`); snippets reject prototype names (`constructor`/`__proto__`/`prototype`) and enforce recursion/depth/expansion budgets. Snippets are managed via permission-scoped remote commands and also expand in normal internal wiki pages.
+- **Offline OpenAPI 3.x rendering** - JSON/YAML OpenAPI parser with bounded input/operation/schema caps, safe `$ref` resolution with a max depth/cycle guard, OpenAPI security-scheme auth derivation, and properly escaped cURL/JavaScript/Python examples renders endpoint groups, parameters, request/response schemas and code samples. Optional Try-it-out is disabled unless the workspace enables it **and** the operator `OPENAPI_ALLOWED_BASE_URLS` allowlist is configured. Manifest `openapi.allowedBaseUrls: []` (or omitted) inherits the full operator allowlist; a non-empty list only narrows it. The endpoint applies a coarse pre-body/DB per-client limiter (falling back to one fixed shared bucket when no trusted client address is configured, never trusting an unconfigured proxy `X-Forwarded-For`), rejects non-canonical IPv4 literal forms and encoded/`..` allowlist path bypasses, and returns the same uniform `404` as an unknown workspace for nonexistent workspaces, invalid manifests, or workspaces with zero exposed public pages. Its pinned-IP server-side proxy uses real HTTP/HTTPS with IPv4/IPv6 Host/SNI preservation, blocks IPv4/IPv6 private, loopback, link-local, metadata, mapped/compatible/translated/NAT64/6to4/Teredo targets and non-canonical IPv4 forms, rejects credentials/redirects, validates DNS with a timeout, and enforces request/response size, timeout, concurrency and per-workspace/IP rate limits.
+- **SEO outputs** - Dynamic `/sitemap.xml` (public + published + non-excluded pages, configured `PUBLIC_SITE_URL` takes priority over `ORIGIN`/validated request origin) and dynamic absolute-sitemap `/robots.txt` disallowing internal routes while allowing public `/_api/assets/` and `/_api/diagrams/` paths.
+
+### Agent-Ready Public Documentation (`/llms.txt`, `/llms-full.txt`, `/skill.md`, `/w/<workspace>/<path>.md`)
+- **Unauthenticated, read-only endpoints** - Expose **only `visibility=public` pages** from a single workspace (default workspace unless a valid `?workspace=<slug>` is provided), with no private/internal metadata or secrets and public `Cache-Control` headers.
+- **Mintlify-style discovery** - `GET /llms.txt` returns a Markdown link index (titles, canonical `.md` URLs, descriptions), `GET /llms-full.txt` returns merged full Markdown for the workspace, `GET /skill.md` returns product capabilities + API/MCP usage guide, and `GET /w/<workspace>/<path>.md` returns raw Markdown for a single public page (all non-public/missing pages return a uniform `404`).
+
+### GitHub Webhook Docs Sync, CI `docs:check` & Autopilot Approvals
+- **Signed GitHub webhook** - `POST /_api/webhooks/github` is the only exact anonymously allowlisted `/_api/` webhook route in `hooks.server.ts`; unlike `/_api/` API routes (which `hooks.server.ts` leaves to enforce their own auth and return `401`), the webhook verifies `X-Hub-Signature-256` HMAC-SHA256 over the raw body using `GITHUB_WEBHOOK_SECRET` (timing-safe compare; fails closed with `503` when unset). A pre-HMAC per-IP rate limit runs first; oversized bodies return `413`; only `ping`, `push`, and `pull_request` are processed, unknown events return `202 ignored`, invalid JSON returns `400`. Delivery IDs (`X-GitHub-Delivery`) are deduplicated with TTL, and per-repo/branch last-synced state rejects stale/out-of-order push replays before any page, manifest, or deletion mutation.
+- **Repository routing** - `GITHUB_SYNC_REPOS_JSON` maps GitHub `full_name` to `{ workspaceSlug?, branches?, docsRoot? }` (full names case-insensitive; when set it is an allowlist; omitted repos are ignored; fallback workspace `GITHUB_SYNC_WORKSPACE_SLUG`/`default`). The payload can never choose a workspace, and missing workspaces are rejected (`400`). Branch pushes follow the configured `branches` allowlist; optional `GITHUB_SYNC_TOKEN` authenticates GitHub Contents API reads (`GITHUB_API_URL` supports GitHub Enterprise/tests).
+- **Replay protection** - Every synced SHA is permanently recorded in `github_sync_commits`; any replay of an already-synced SHA (including the current last SHA, with or without `X-GitHub-Delivery`, or after delivery TTL expiry) is an idempotent no-op and cannot modify pages, manifests, or unpublish files. Delivery claims have `processing`/`completed`/`failed` states, a stale-processing timeout, and per-claim tokens so a stale claimant cannot complete/fail a newer claim. Freshness is fail-closed: first sync for a repo/branch bootstraps, fast-forward (`payload.before === lastSha`, non-forced) is accepted, and every other push (forced, missing/equal timestamps, mismatched `before`, diverged) must be confirmed by GitHub compare API with `status === "ahead"`; `identical` is a no-op and `behind`/`diverged` never write. GitHub compare API failures/timeouts/malformed/oversized/ambiguous responses return `status: "failed"` (`503` with `Cache-Control: no-store` and no secret/token leakage), record `resync_required` plus the pending `resync_sha`, and block newer pushes and PR validation on that repo/branch until the pending SHA is retried successfully or an operator resets state; failed deliveries remain retryable by GitHub. If the pending SHA retry itself compares as `identical`/`behind`/`diverged`, it remains ignored/stale with explicit `pnpm github:sync-reset --repo ... --branch ... --reset` guidance and the marker stays active until operator review. Per-file contents fetch/write failures similarly return `failed` (`503`), fail the delivery, and never advance sync state/history until a retry succeeds. Force-rewinds to older SHAs and same-SHA resyncs are rejected by default; an operator must explicitly run `pnpm github:sync-reset --repo <owner/name> --branch <branch> --reset` (`scripts/github-sync-state.ts`, clears sync state/history and delivery claims scoped to that repo+branch) after review, then re-deliver/sync intentionally. Legacy pre-migration `0009` delivery rows keep `branch=''` (not matched by branch-scoped reset) and age out via the 24h delivery TTL.
+- **Push sync** - Reads changed paths from commits/head, fetches file contents through the GitHub Contents API, validates and imports `docs.json` through the strict manifest schema (invalid manifests never overwrite the stored manifest; inline object OpenAPI content is validated as OpenAPI 3.x just like admin imports), syncs `*.md`/`*.mdx` under `docsRoot` to pages with YAML frontmatter parsing/validation (MDX body preserved), rejects path traversal/unsafe paths, unpublishes removed docs to `draft` without hard-deleting pages, and skips unchanged pages so no redundant versions are created. Manifest navigation/openapi.page-reference validation runs against the merged candidate/existing page set before persistence (a manifest-only push referencing pages from the same push succeeds); a page-reference failure or multiple distinct manifest candidates (`docs/docs.json` + `docs.json`) in one push returns `failed` (`503`), leaves the stored manifest, pending page add/modify/unpublish mutations, and sync state unchanged, and fails the delivery so it can be retried (including with the same delivery ID). Partial file-operation failures never advance state or complete the delivery; the failed delivery or a fresh delivery can retry the same pending SHA. Manifest import occurs before later file writes, so a later per-file failure can leave the manifest persisted while sync state is not advanced (retry is idempotent). Validation-only findings (dead links, invalid frontmatter/OpenAPI, invalid manifest JSON/schema/OpenAPI) on pushes return `processed` with `ok:false` and advance state, while manifest navigation/openapi.page-reference failures fail closed as described above; PR validation reports findings as `processed` with `ok:false` without mutating anything. Pushes exceeding the `MAX_PUSH_FILES` fan-out limit are rejected and record a `resync_required` state marker so later small pushes cannot silently skip the unsynced commit files until manual reset. Returns a structured JSON report (`files`, `pages`, `manifest`, `validation`, `errors`).
+- **PR Autopilot suggestions** - Pull requests are blocked with `failed`/`503` while a repo+branch `resync_required` marker is pending; payloads missing/empty `base.ref` are rejected fail-closed (no branch allowlist/resync-gate bypass). They use the head repo/SHA for contents reads, validate changed docs/OpenAPI files including manifest-only navigation/openapi.page references, and never mutate pages directly. Validation findings (including invalid manifest references or ambiguous multiple manifest candidates) are reported with `ok:false`; docs-only/manifest-only PRs with validation failures create no proposal, while src/OpenAPI-changing PRs still create pending proposals with the validation notes recorded in metadata. Contents fetch failures return `failed` rather than completing delivery. Pull requests changing OpenAPI specs (`openapi*.json|yaml|yml`, `docs/api/**`, `*.openapi.*`) or core code (`src/**`) create a deterministic pending approval proposal (`source: github_pr_autopilot`, source key `github_pr:<repo>#<number>:<headSha>`, metadata with repo/PR/SHA/title/suggested diff/endpoints); docs-only PRs create none. Repeated deliveries are idempotent. Approving through the existing approvals flow (`approvals:review`) updates an existing page or creates the target page with a new version; rejecting changes nothing.
+- **Docs validation edge cases** - `pnpm docs:check` uses one render source: each Markdown body (after frontmatter parsing) is parsed with `mdast-util-from-markdown` (CommonMark AST) and rendered once through the same production pipeline as pages/public docs (wiki-link rewrite, inline math, MDX components with shared budget/stack, marked, sanitizer). The AST is the single structural source for protected ranges (`code`/`inlineCode`, HTML comments, and paired raw `<pre>`/`<script>`/`<style>`/`<textarea>` blocks or inline tags found by a streaming `htmlparser2` parser), complexity (`max 2,000,000 chars`, `max 50,000 AST nodes`, `max 64` nested list/blockquote containers, `max 64` nested raw HTML wrapper tags), the first top-level Markdown H1 title, and source-line positions. Only extracted analysis (heading ids from rendered HTML, links, first top-level H1; not rendered HTML) is retained in a bounded LRU cache (512 entries / 16M estimated chars). Sanitized HTML from `htmlparser2` supplies real `<a href>` links and heading ids; relative internal links resolve from the current page directory (`api/ref.md`/`./api/ref.md`/`../api/ref.md`), root-relative `/...` links from the page root, and anchors validate against rendered heading ids (frontmatter is not rendered). Validation follows renderer behavior for list/ordered/nested fenced and indented code, trailing blockquotes/EOF, MDX `<Callout>`/`<Card href>` and reference/wiki links, HTML comments/script/style/textarea/div/unknown MDX/DOCTYPE/PI/CDATA (only actual output anchors/headings count), uppercase tags, escaped/nested-bracket links, angle destinations, single/double titles, linked images, entity-decoded ids and duplicate slugs. Sanitizer-stripped/unsupported schemes (`javascript:`, `data:`, `ftp:`, malformed `http:`) do not survive as clickable `<a href>` output (the sanitizer removes or rewrites the anchor/href) and are intentionally not reported (authors must use `http`/`https`/`mailto`/`tel`); external `http`/`https`/`mailto`/`tel` links validate format. H1 title fallback accepts only the first top-level Markdown H1 from the AST, using full named/numeric HTML entity decoding (`&mdash;`, `&copy;`, `&rsquo;`, numeric forms), whitespace/`&nbsp;` normalization, and inline code/image spacing consistent with the renderer audit heading `.text` (via `htmlparser2`-parsed visible text); raw `<h1 id="...">`, MDX/snippet bodies, blockquotes/lists, and raw HTML wrappers (`<section>`/`<details>`/`<div>`) do not qualify, and inline HTML attributes containing `>` do not truncate heading text. Empty `---\n---` frontmatter is valid; unused reference definitions are not rendered and not validated; duplicate reference definitions are first-wins; `<img src>` local existence is not checked (existing asset policy applies at render time); OpenAPI files outside `docsRoot` are skipped. A stateless O(n) pre-parse rejects documents >2,000,000 chars or >50,000 lines, >30,000 raw `<`, >30,000 raw `[`, >30,000 raw backticks, >5,000 `*`/`_` emphasis markers, per-line leading container marker tokens >512 (mixed blockquote/list markers including 4-space continuations and `> - `/`- > ` patterns), leading indentation >512 columns, and repeated same-character delimiter runs >512 chars (`*`/`_`/`~` pre-parse; backtick/`[`/`]`/`<`/`>` against AST protected ranges). Recognized wiki syntax is normalized to its display label at the same length/newlines before the stateless pre-check and AST parsing so thousands of wiki links cannot make mdast bracket parsing quadratic; raw source mapping still scans the original markdown. There is no hand-written CommonMark fence/indent state machine in the pre-check; fenced and indented code/comment content is exempt from deferred delimiter-run checks, so valid code-heavy documents (55KB fenced HTML with 5001 divs, 1667 fences, 129-space code lines, fenced/indented 65-`>` lines, >20,000 brackets in code, 10k `<`/20k brackets in comments) pass, while 8KB repeated delimiter patterns, 100k `[`/`- `/`> `/`*` patterns, 50k-line strings and 40k/50k nested `<div>` opens reject quickly. Later AST parsing (guarded try/catch) rejects >64 nested list/blockquote containers, >50,000 AST nodes and >64 nested raw HTML wrappers with structured `invalid_markdown`. Inline raw `<pre>`/`<script>`/`<style>`/`<textarea>` spans are protected so MDX/Card tags inside never render; fenced/indented/inline code, HTML comments and escaped tags are protected by AST ranges so placeholders never enter code/pre and valid code/comment documents are not misrendered. The production marked renderer remains the HTML source but every render path catches RangeError/parse failures and returns an escaped `markdown-error` fallback plus optional `complexityError`/`error` (remote preview returns a structured result instead of 500), and validation maps the same failure to `invalid_markdown`. MDX tag scanning is quote-aware linear with a 64-level nesting cap and 20,000-tag cap that count only allowed MDX component names (unknown/uppercase non-MDX tags such as `<BR>`, `Array<T>`, `<Widget>` do not accumulate MDX nesting); long attributes are not lookahead-capped. Wiki rewrite/extraction uses a linear index-based scanner (`[[`/`]]`, no unbounded regex rescans) with linear code masking and mapped code ranges. Source-line mapping uses a precomputed newline-offset array with binary search (no per-anchor rescans), a raw cursor-based wiki scanner (supporting labels across emphasis/strong nodes such as `[[missing|**Bold**]]`, formatted labels and entity-encoded newlines without shifting source lines), a streaming `htmlparser2` anchor parser over AST HTML nodes (exact `a`/`Card` tag names; lowercase raw `<card>` is not a candidate, `data-href`/`xlink:href` and attribute text are ignored), first-wins reference definitions mapped to their definition start line, and inline links/images/linked images (standalone images ignored); script/style/textarea/pre/div shadows, unused definitions and code/comments never become candidates. Destination normalization handles Markdown backslash escapes (`\/`, `\%`, `\?`), full named/numeric HTML entities (`&copy;`, `&mdash;`, `&amp;`, `&#...;`), percent-encoding and angle-bracket destinations; multiline HTML/Card tags, tables, wiki links and frontmatter offsets map to source lines, midline backtick fences do not hide later links, and unmatched rendered links omit the line (`null`/undefined, never a fallback line 1). Duplicate normalized manifest candidate paths are deduped before ambiguity detection. The MDX renderer budget processes at most 2,000 scanned component tags (same as production); >2,000 sibling components follow renderer budget behavior and are not rejected by validation unless renderer/component caps are exceeded; any parser/stack error is returned as `invalid_markdown` instead of throwing. Reference definitions (including blockquote/list), HTML anchors, manifest navigation/openapi.page references and inline object/string OpenAPI content are validated consistently. `docs:check` CLI remains deterministic text/JSON with non-zero exit on errors.
+
+### Reader Assistant (RAG) & Docs Analytics (Phase 6B)
+- **Local-first / BYOK providers** - Optional server-only OpenAI-compatible endpoints (`EMBEDDING_*`, `READER_CHAT_*`, `READER_RAG_ENABLED`) work with local Ollama/llama.cpp or cloud BYOK; no secrets are ever exposed to client bundles or logs. Provider calls enforce timeouts, response byte caps, finite-vector validation, and fixed `doc_chunks.embedding` dimension checks (1536); missing configuration or upstream failures degrade gracefully to `status: "unavailable"` with handoff still available.
+- **Heading-aware indexing** - Public indexing only reads exposed `public` + published + non-excluded pages (same policy as public docs), splits Markdown by headings with renderer-compatible anchors, heading paths, bounded overlapping chunks, and content hashes. `doc_chunks` stores workspace/visibility/page/anchor/heading/hash/embedding; full reindex (`pnpm docs:reindex`, CLI `scripts/reindex-docs.ts`) and `--page` incremental reindex are idempotent, replace each changed page atomically, prune stale chunks, and never mutate/delete the previous index when embedding fails. Protected remote `reindexDocsCommand` requires `workspaces:manage`.
+- **Reader Assistant ask + citations** - Public `POST /w/<workspace>/_api/reader/ask` (rate-limited, body size capped, question length capped, uniform `404` for invalid workspace) embeds the question, retrieves HNSW cosine matches with hard SQL predicates on `workspace_id`, `visibility='public'`, and public+published pages, then revalidates results against the current manifest exposure policy. Only retrieved public chunks are sent to the chat model; context is wrapped as untrusted data with explicit prompt-injection defenses, and citations are generated server-side as `{title, url, anchor}` deep links. Low relevance, missing context, or model-declared uncertainty (`INSUFFICIENT_CONTEXT`) returns `unanswered: true` and `handoffAvailable: true` instead of fabricating an answer.
+- **Handoff/escalation** - Public `POST /w/<workspace>/_api/reader/handoff` validates and records workspace-scoped escalations (`reader_escalations`: question, optional page path/url/contact, status, created time) without storing IP addresses or secrets; rate-limited and validated, visible to admins in Docs Analytics. The public docs UI includes a theme-aware, accessible `ReaderAssistant.svelte` widget with loading/error/answered/unanswered/unavailable states, clickable citations, and the handoff/ticket action.
+- **Docs analytics admin** - New `docs_events` table records successful Copy as Markdown actions (from `PageActions.svelte`, protected remote, rate-limited) and MCP tool calls (tool name, success, duration only — never arguments/secrets/tokens). Zero-result searches reuse normalized `search_analytics` queries. `/_analytics` (page load + remotes guarded by `workspaces:manage`, linked from Admin Settings and Command Palette) shows Top Zero-Result Queries, Copy Markdown totals/top pages, MCP tool call/error counts, and Reader handoffs, strictly isolated by `workspace_id`.
 
 ### Native MCP Server for AI Agents (`/_mcp` & `/_tokens`)
-- **Streamable HTTP JSON-RPC 2.0 MCP Server** (`2025-03-26`) — Supports `initialize` (with built-in server `instructions`), `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`, and `prompts/get`.
-- **Expiring, Scoped Personal Access Tokens (`wkb_...`)** — Mint tokens with configurable expiration (`1h`, `24h`, `7d`, `30d`, `90d`, `1y`, or custom date/time), workspace scoping, and granular permissions (`mcp:read`, `mcp:write`, `pages:read`, `pages:write`, `comments:read`, `comments:write`, `approvals:submit`). Plaintext is shown once; only SHA-256 hashes are persisted.
-- **Agent Skills & Ready-to-Copy Client Configs** — Copy prefilled snippets for **Claude Code**, **Cursor**, **VS Code**, and **cURL**, or download the built-in **`SKILL.md`** directly from `/_tokens`.
+- **Streamable HTTP JSON-RPC 2.0 MCP Server** (`2025-03-26`) - Supports `initialize`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`, and `prompts/get`.
+- **Agent navigation tools** - `search_docs`, `get_page_by_slug`, `list_nav_tree`, `list_api_endpoints` in addition to page/comment/approval/note/Kanban tools; every tool enforces the token workspace, visibility, and live RBAC page rules.
+- **Expiring, Scoped Personal Access Tokens (`wkb_...`)** - Configurable expiration, workspace scoping, and granular scopes. Plaintext is shown once; only SHA-256 hashes are persisted in `mcp_tokens`.
 
 ---
 
 ## Architecture
-
-Lolobase enforces strict layer separation and zero client-side secret exposure:
 
 ```text
 src/
@@ -49,16 +74,25 @@ src/
 ├── lib/
 │   ├── domain/                # Pure TypeScript models, Zod schemas, RBAC policy, fuzzy search, MCP guide
 │   ├── server/
-│   │   ├── db/                # Embedded SurrealDB client, SCHEMAFULL schema, bootstrap & seed
-│   │   ├── repositories/      # Focused SurrealQL data-access modules (one per domain entity)
-│   │   ├── services/          # Business logic (pages, search, graph, auth, RBAC, MCP tokens, approvals)
-│   │   ├── security/          # Auth guards, path guards, HTML/SVG sanitizer, HMAC session cookies
-│   │   └── mcp/               # Streamable HTTP JSON-RPC 2.0 protocol, tool registry & RBAC gate
+│   │   ├── db/                # pg Pool + Drizzle client, schema.ts, bootstrap.ts, seed-data.ts
+│   │   ├── repositories/      # Workspace-scoped Drizzle data access modules
+│   │   ├── services/          # Business logic (pages, search, graph, auth, RBAC, MCP tokens, approvals…)
+│   │   ├── security/          # Auth guards, path guards, HTML/SVG sanitizer, session cookies
+│   │   └── mcp/               # Streamable HTTP JSON-RPC protocol, tool registry & RBAC gate
 │   ├── remote/                # Thin SvelteKit Remote Functions (*.remote.ts)
 │   └── components/            # Modular shadcn-svelte & domain UI components
-├── routes/                    # Path-routed wiki views, /_ system & admin views, /_mcp & /_api endpoints
-scripts/                       # Production runner (start.mjs) & zero-downtime Proxmox deploy pipeline
-infra/terraform/               # Declarative Proxmox LXC IaC (bpg/proxmox)
+├── routes/                    # Wiki views, /_ system views, /_mcp, /_api, /llms.txt, /skill.md & raw .md endpoints
+drizzle/                       # Drizzle SQL migrations (0000 → 0004) and snapshots
+scripts/
+├── start.mjs                  # Production runner
+├── smoke-test.mjs             # Repeatable HTTP/service smoke test against lolobase_test
+├── migrate-surreal-to-pg.ts   # Rerunnable JSON backup migration → PostgreSQL
+├── deploy-proxmox.ps1         # Rolling Proxmox deploy orchestrator with rollback
+├── remote-install.sh          # Remote install/update, root-owned script checks, env & service
+├── provision-app-host.sh      # OS user wiki, Node >=22.15, pnpm, directories bootstrap
+└── provision-postgres.sh      # PostgreSQL + pgvector + DB/role/extensions + backups
+infra/terraform/               # Declarative Proxmox LXC, firewall, app/PostgreSQL provisioning
+docs/smoke-test.md             # Automated/manual smoke-test checklist & evidence
 ```
 
 ---
@@ -66,8 +100,31 @@ infra/terraform/               # Declarative Proxmox LXC IaC (bpg/proxmox)
 ## Quick Start
 
 ### Prerequisites
-- **Node.js 22+**
+- **Node.js 22.15+** (required for `--experimental-strip-types` + `module.registerHooks` CLI tools)
 - **pnpm 10+**
+- **PostgreSQL 15+** (tested with PostgreSQL 17) with extensions `pgcrypto`, `pg_trgm`, and `vector` (pgvector; **0.5.0+** is required for the HNSW index, tested with 1.0.0).
+
+### Database Setup
+
+Create a database and role, then enable the extensions as a PostgreSQL superuser:
+
+```sql
+CREATE ROLE lolobase LOGIN PASSWORD 'change-me';
+CREATE DATABASE lolobase OWNER lolobase;
+\c lolobase
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE EXTENSION IF NOT EXISTS vector;
+```
+
+Copy `.env.example` to `.env` (gitignored) and set `DATABASE_URL`:
+
+```dotenv
+DATABASE_URL=postgres://lolobase:change-me@127.0.0.1:5432/lolobase
+PG_POOL_MAX=10
+PG_SSL_MODE=disable
+PGVECTOR_ENABLED=true
+```
 
 ### Local Development
 
@@ -75,24 +132,40 @@ infra/terraform/               # Declarative Proxmox LXC IaC (bpg/proxmox)
 git clone https://github.com/mantou-fw/Lolobase.git
 cd Lolobase
 pnpm install
-cp .env.example .env   # optional — sensible local defaults work out of the box
+cp .env.example .env   # edit DATABASE_URL and secrets for your local PostgreSQL
 pnpm dev
 ```
 
-Open **http://127.0.0.1:5173** and create your first local account (automatically granted the **Administrator** role on a brand-new database).
+Open **http://127.0.0.1:5173** and create your first account (automatically granted the **Administrator** role on a brand-new database). The first repository call runs `bootstrapDb()`: it checks connectivity, ensures `pgcrypto`/`pg_trgm`/`vector` extensions exist, applies Drizzle migrations from `drizzle/`, and idempotently seeds the default workspace/system roles/starter pages.
 
 ### Scripts
 
 ```bash
-pnpm dev             # Start local dev server with embedded SurrealKV
-pnpm test            # Run Vitest unit, security & embedded SurrealDB integration tests
-pnpm check           # Run svelte-kit sync + svelte-check type checking
+pnpm dev             # Start local dev server
+pnpm test            # Run full Vitest suite (requires lolobase_test in .env/DATABASE_URL)
+pnpm docs:check      # Validate docs/ links, frontmatter, docs.json manifest and OpenAPI specs
+pnpm docs:reindex    # Reindex public docs into doc_chunks with the configured embedding provider
+pnpm github:sync-reset --repo owner/name --branch main --reset  # Operator-only manual sync-state reset (same-SHA resync/force-rewind)
+pnpm smoke           # Repeatable smoke test (temp dev server + lolobase_test, resets DB after)
+pnpm check           # svelte-kit sync + svelte-check type checking
+pnpm exec drizzle-kit check  # Validate migration snapshots
 pnpm build           # Build production Node.js bundle (@sveltejs/adapter-node)
 pnpm start           # Run production server locally (scripts/start.mjs)
-pnpm deploy:proxmox  # Run CI gate, build locally, and zero-downtime deploy to Proxmox LXC
+pnpm deploy:proxmox  # CI gate, build, rolling deploy with health-check rollback
 pnpm infra:plan      # Preview Terraform Proxmox LXC changes
 pnpm infra:apply     # Apply Terraform Proxmox LXC changes
 ```
+
+### Testing
+
+PostgreSQL-backed tests use the database in `DATABASE_URL` and reset **only** databases whose name contains `test` (for example `lolobase_test`). Never point test runs at `lolobase_dev` or production.
+
+```bash
+# .env (gitignored): DATABASE_URL=postgres://lolobase:...@127.0.0.1:5432/lolobase_test
+pnpm test
+```
+
+The suite covers domain logic, security, repository CRUD/workspace isolation, transactions/rebalance, search ranking/analytics, MCP tokens, migration safety, and infrastructure script invariants. See [`docs/smoke-test.md`](docs/smoke-test.md) for the automated smoke command (`pnpm smoke`) and remaining manual/browser checklist items.
 
 ---
 
@@ -102,57 +175,114 @@ All secrets are strictly **server-only** (`src/env.ts` → `$app/env/private`) a
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `WIKI_DB_URL` | `surrealkv://./data/wiki.surrealkv` | Embedded SurrealDB connection URL (`surrealkv://` or `mem://`) |
-| `WIKI_DB_NAMESPACE` | `wiki` | SurrealDB namespace |
-| `WIKI_DB_DATABASE` | `kb` | SurrealDB database name |
+| `DATABASE_URL` | `postgres://lolobase:lolobase@localhost:5432/lolobase` | PostgreSQL connection string used by `pg` + Drizzle |
+| `PG_POOL_MAX` | `10` | Maximum connections in the `pg` pool |
+| `PG_SSL_MODE` | `disable` | PostgreSQL TLS mode: `disable`, `prefer`, `require`, `verify-full`. Use `require`/`verify-full` for remote databases; provisioning preserves an existing value. |
+| `PGVECTOR_ENABLED` | `true` | Enable pgvector embeddings/vector indexes (requires `vector` extension) |
 | `WIKI_ASSETS_DIR` | `./data/assets` | Local directory for uploaded files & images |
-| `WIKI_SESSION_SECRET` | *(auto-generated if empty)* | HMAC secret for signing session cookies |
+| `WIKI_SESSION_SECRET` | *(auto-generated if empty)* | HMAC secret for passphrase session cookies |
 | `WIKI_ADMIN_PASSPHRASE` | *(empty / disabled)* | Optional additional edit-lock passphrase |
 | `WIKI_KROKI_URL` | `https://kroki.io` | Server-only Kroki / PlantUML rendering endpoint |
 | `HOST` / `PORT` / `ORIGIN` | `127.0.0.1` / `3000` / `http://$HOST:$PORT` | Production Node server bind & SvelteKit origin |
+| `PUBLIC_SITE_URL` | *(empty; falls back to `ORIGIN` or `http://localhost:3000`)* | Public origin used for sitemap, canonical, OpenGraph/Twitter URLs |
+| `OPENAPI_ALLOWED_BASE_URLS` | *(empty)* | Operator-only comma-separated http(s) base URL allowlist for optional OpenAPI Try-it-out server-side proxy (workspace manifests can only narrow, never expand; empty disables Try-it-out) |
+| `GITHUB_WEBHOOK_SECRET` | *(empty; webhook fails closed)* | HMAC-SHA256 secret verifying `X-Hub-Signature-256` on `/_api/webhooks/github` |
+| `GITHUB_SYNC_TOKEN` | *(empty)* | Optional GitHub token for Contents API reads during push/PR sync |
+| `GITHUB_API_URL` | `https://api.github.com` | GitHub API base URL (GitHub Enterprise or tests) |
+| `GITHUB_SYNC_REPOS_JSON` | *(empty; all repos use default workspace)* | JSON map of `full_name` to `{ workspaceSlug?, branches?, docsRoot? }`; when set acts as an allowlist |
+| `GITHUB_SYNC_WORKSPACE_SLUG` | `default` | Default workspace slug for synced repositories when a mapping omits `workspaceSlug` |
+| `EMBEDDING_API_URL` | *(empty)* | OpenAI-compatible embeddings endpoint for Reader indexing/ask (empty disables embeddings) |
+| `EMBEDDING_API_KEY` | *(empty)* | Optional bearer key for the embeddings endpoint (local servers may omit) |
+| `EMBEDDING_MODEL` | *(empty)* | Embedding model name sent to the embeddings endpoint |
+| `EMBEDDING_DIMENSIONS` | `1536` | Expected embedding dimensions; must match `doc_chunks.embedding vector(1536)` |
+| `READER_CHAT_API_URL` | *(empty)* | OpenAI-compatible chat completions endpoint for Reader Assistant |
+| `READER_CHAT_API_KEY` | *(empty)* | Optional bearer key for the chat completions endpoint |
+| `READER_CHAT_MODEL` | *(empty)* | Chat model name used by Reader Assistant |
+| `READER_MAX_QUESTION_CHARS` | `1000` | Maximum question length for Reader ask and handoff endpoints |
+| `READER_RAG_ENABLED` | `false` | Enable the public Reader Assistant (requires both provider URL/model pairs) |
+
+---
+
+## Migrating a SurrealDB Backup
+
+The migration utility accepts legacy SurrealDB export/backup JSON and writes into PostgreSQL in foreign-key order using deterministic RFC-4122 v4-shaped legacy-id → UUID mapping so it can be rerun safely. Preview is transactional and rolls back (no database writes):
+
+```bash
+node --experimental-strip-types scripts/migrate-surreal-to-pg.ts \
+  --input backup.json \
+  --dry-run
+```
+
+Apply to a test database (`test` in the database name) after reviewing the report:
+
+```bash
+DATABASE_URL=postgres://lolobase:...@127.0.0.1:5432/lolobase_test \
+node --experimental-strip-types scripts/migrate-surreal-to-pg.ts \
+  --input backup.json \
+  --report migration-report.json \
+  --yes
+```
+
+Non-test databases are refused unless both `--allow-non-test-db` and `--yes` are supplied, and `.env` is only auto-read for test databases (pass `--database-url` explicitly for non-test targets). The report is written before `COMMIT` so a report write failure rolls back all migration writes. It contains per-workspace imported counts (excluding seed rows), per-table totals, source-vs-target SHA-256 checksums for every imported page, mapped-id count, separate `brokenLinks` and `orphanPages` anomaly lists, and `checksumMismatches`. It supports the legacy v3 workspace backup shape plus extended export arrays (`workspaces`, `roles`, `users`, `folders`, `comments`, `approvals`, `assets`, `drawings`, `mcpTokens`, etc.). See `scripts/fixtures/surreal-backup.sample.json` for a complete fixture.
 
 ---
 
 ## Connecting AI Agents via MCP
 
-1. Sign in to Lolobase, click your **Avatar** in the top-right header, and open **Admin Settings → MCP & Tokens** (`/_tokens`).
-2. Click **New MCP Token**, select a workspace, scopes, and expiration time, then copy your one-time `wkb_...` token.
+1. Sign in to Lolobase, open **Admin Settings → MCP & Tokens** (`/_tokens`).
+2. Click **New MCP Token**, select a workspace, scopes, and expiration, then copy your one-time `wkb_...` token.
 3. Paste the prefilled snippet into your agent client:
 
 ```bash
-# Claude Code example
 claude mcp add --transport http wiki-kb http://127.0.0.1:5173/_mcp \
   --header "Authorization: Bearer wkb_YOUR_TOKEN_HERE"
 ```
 
-Connected agents automatically receive server `instructions`, built-in MCP Prompts (`write_wiki_page`, `link_knowledge_graph`, `propose_page_update`), the `get_agent_guide` tool, and you can also download **`SKILL.md`** directly from `/_tokens`.
+Connected agents receive server `instructions`, built-in MCP prompts (`write_wiki_page`, `link_knowledge_graph`, `propose_page_update`), the `get_agent_guide` tool, and downloadable `SKILL.md` from `/_tokens`.
+
+**MCP tools:** read tools `get_agent_guide`, `list_pages`, `search_pages`, `get_page`, `search_docs`, `get_page_by_slug`, `list_nav_tree`, `list_api_endpoints`, `list_tags`, `get_knowledge_graph`, `get_page_comments`, `list_notes`, `get_note`, `list_kanban_boards`, `get_kanban_board`; write tools `create_page`, `update_page`, `add_comment`, `submit_edit_proposal`, `create_note`, `update_note`, `delete_note`, `create_kanban_task`, `update_kanban_task`, `move_kanban_task`, `delete_kanban_task`.
+
+**Agent-ready public docs (no token needed):**
+
+```bash
+curl -s http://127.0.0.1:5173/llms.txt
+curl -s "http://127.0.0.1:5173/llms-full.txt?workspace=default"
+curl -s http://127.0.0.1:5173/skill.md
+curl -s http://127.0.0.1:5173/w/default/<page/path>.md
+```
+
+These endpoints only expose `visibility=public` pages in one workspace (`?workspace=<slug>` supported, defaulting safely to `default`); private, workspace-only, cross-workspace, or missing raw `.md` pages return `404`.
 
 ---
 
-## Self-Hosting on Proxmox (Terraform + Zero-Downtime Deploy)
 
-Declarative Proxmox LXC infrastructure (using `bpg/proxmox`) and a fast zero-downtime deployment script are included:
+### Public Docs Mode & `docs.json`
 
-1. See [`infra/terraform/README.md`](infra/terraform/README.md) to configure your gitignored `infra/terraform/terraform.tfvars` and provision or import an LXC container (`2 CPU · 2GB RAM · 32GB Storage`).
-2. Create a gitignored `.deploy.local.json` in the repo root (or set `PROXMOX_HOST` / `PROXMOX_CT_ID`):
-   ```json
-   {
-     "proxmoxHost": "root@192.168.1.100",
-     "ctId": 132,
-     "port": 3000
-   }
-   ```
-3. Run `pnpm deploy:proxmox` — runs `pnpm test` + `pnpm check` → builds locally → uploads artifact to staging → atomically swaps `build/` (preserving `/var/lib/wiki-kb` and `/etc/wiki-kb/env`) → gracefully restarts `wiki-kb.service` → verifies live HTTP & MCP health.
+Public docs pages live at `/w/<workspace>/<path>` and raw Markdown at `/w/<workspace>/<path>.md`. A strict workspace manifest can be imported/exported with the `importDocsManifestCommand` / `exportDocsManifest` remote functions (requires `workspaces:manage`); unknown fields, duplicate keys, invalid version entries, redirect loops and unsafe URLs are rejected. Redirects only fire when both the requested source and the destination are public, published, non-excluded pages; invalid redirect destinations return `404`. Public docs asset references (root-relative, simple `./`/`../` relative, or same-origin absolute URLs, including snippet-expanded/entity/percent-encoded forms and query/hash suffixes) are rewritten to `/w/<workspace>/_assets/<uuid>` and served anonymously only when the asset is referenced by genuinely rendered `<img src>`/`<a href>` output of an exposed public page or by manifest branding `logo`/`favicon` (absolute same-origin branding URLs are rewritten using the request origin when `PUBLIC_SITE_URL` is unset); unreferenced/private/inert-attribute/wrong-workspace assets return `404`, while internal `/_api/assets/<id>` stays authenticated. Public asset reference detection is cached per workspace/page with TTL + revision invalidation (bounded LRU/bytes), and the anonymous asset route enforces a per-client rate limit. Non-object stored JSONB manifests (`null`, arrays, strings, numbers, booleans) fail closed like invalid manifests. Anonymous Kroki rendering at `/_api/diagrams/kroki/<type>/<payload>` is rate/size/concurrency-limited with a bounded byte-budget LRU response cache (normalized aliases, expired-entry pruning) and returns sanitized SVG with sandbox CSP. OpenAPI Try-it-out is an optional API at `POST /_api/openapi/try` that is disabled unless `tryItOut: true` is set and the operator `OPENAPI_ALLOWED_BASE_URLS` env allowlist is configured; manifest `allowedBaseUrls: []` uses the full operator allowlist while a non-empty list narrows it. No public docs UI form is rendered by default, only code examples. See `docs/smoke-test.md` for the Phase 5 smoke checklist.
+
+---
+
+## Self-Hosting on Proxmox (Terraform + Rolling Deploy)
+
+Declarative Proxmox LXC infrastructure (using `bpg/proxmox`), host/PostgreSQL provisioning, firewall rules, and a rolling deployment script with automatic rollback are included:
+
+1. See [`infra/terraform/README.md`](infra/terraform/README.md) for prerequisites and run `terraform init`, `terraform validate`, `terraform fmt -check`, and `terraform plan` **before** `apply`. Use a least-privilege Proxmox API token (not a `--privsep=0` root token), keep `proxmox_insecure = false` unless using a trusted self-signed local endpoint, and protect encrypted storage (`ct_datastore_encrypted` / `enforce_encrypted_storage`).
+2. A fresh LXC is bootstrapped by `scripts/provision-app-host.sh` (creates the `wiki` user/group, Node.js >=22.15 matching `package.json` engines, `pnpm@10`, and directories). `scripts/provision-postgres.sh` installs PostgreSQL + pgvector, ensures the database/role/extensions, writes `DATABASE_URL`/`PG_*` into `/etc/wiki-kb/env` with mode 0640 (preserving an existing `PG_SSL_MODE`), and installs a root:postgres 0750 `/usr/local/bin/wiki-kb-pg-backup` cron (02:15 daily as `postgres`) using **custom-format `pg_dump -Fc`** under `/var/backups/wiki-kb` (mode 0700 directory, 0600 files), logs to `/var/log/wiki-kb-pg-backup.log`, removes partial files on failure, and keeps 14 days by default. See the README for off-host backup copy (`postgres_backup_offhost_dir`) and restore drill commands (`pg_restore`).
+3. Configure `.deploy.local.json` (gitignored) with `proxmoxHost`, `ctId`, and `port`, then run `pnpm deploy:proxmox`. The pipeline runs local tests/checks, builds locally, uploads the artifact, and runs `remote-install.sh` as root. It verifies the root-owned provisioning script copy by owner/mode/hash before execution, keeps app `build/`/`scripts/` root-owned and non-writable by `wiki`, preserves `/etc/wiki-kb/env` permissions (umask 077 / 0640), avoids secrets in argv, restarts `wiki-kb.service`, checks local health on the configured port, and rolls back to the previous build/scripts/package files if the new release fails. This is a **rolling restart with brief downtime**, not zero-downtime.
+4. Database backups are on the same LXC by default and are not an off-host copy. Mount an off-host directory and set `postgres_backup_offhost_dir`, or copy `/var/backups/wiki-kb` off-host, and run periodic restore drills following [`infra/terraform/README.md`](infra/terraform/README.md).
 
 ---
 
 ## Security Highlights
 
-- Zero secrets exposed to client JS bundles (audited in CI/build).
-- Passwords hashed natively with SurrealDB Argon2 (`crypto::argon2::generate`).
-- MCP tokens stored as SHA-256 hashes only, verified with `crypto.timingSafeEqual`, and strictly isolated from browser session cookies.
-- Rendered Markdown & diagram SVGs sanitized server-side (`sanitize-html`), and search highlights rendered safely without `{@html}`.
-- `.gitignore` excludes all local databases (`/data`, `*.surrealkv`), `.env` files, SSH keys, `.deploy.local.json`, `*.tfvars`, and `*.tfstate*`.
+- Zero secrets exposed to client JS bundles (audited in build/test); deployment scripts avoid secrets in argv/history and write env files with restrictive permissions from creation.
+- Root executes only root-owned, non-writable provisioning scripts verified by owner/mode/hash; app scripts/build are root-owned and not writable by the `wiki` service account.
+- Asset uploads reject SVG/spoofed MIME types, sniff binary signatures server-side, and serve non-safe types with `Content-Disposition: attachment` + `CSP: default-src 'none'; sandbox` + `nosniff`. Public docs assets use the workspace-scoped anonymous route only when referenced by rendered output of an exposed public page or by manifest branding assets (with cached/invalidated reference indices and per-client rate limiting); the internal asset route remains authenticated.
+- Proxmox firewall drops external PostgreSQL 5432 by default; encrypted datastore attestation/enforcement and optional TLS (`PG_SSL_MODE`) are documented in Terraform.
+- Passwords are hashed with per-user scrypt salts; session tokens are stored as SHA-256 hashes with expiry and revoked on sign-out/role changes as applicable.
+- MCP tokens are stored as SHA-256 hashes only, verified with timing-safe comparison, and isolated from browser session cookies.
+- Rendered Markdown and diagram SVGs are sanitized server-side (`sanitize-html`) and hardened client-side with a strict SVG tag/attribute allowlist (blocks script/SMIL/foreignObject/use/image/href/src/event handlers and external CSS URLs; preserves safe Mermaid styles including `!important` declarations, scoped CSS selectors with safe `>`/attribute/`:not()`/type-qualified pseudo selectors, safe CSS `transform`/`rx`/`ry`/`max-width`, camelCase SVG/filter/marker attributes and safe `data-*` attributes, and unwraps `<a>` click labels); Excalidraw scenes validate/clamp fields with browser-safe UTF-8 byte sizing and escape SVG text; Mermaid renders SVG text labels (`htmlLabels: false`); Kroki SVG responses use the same allowlist plus CSP sandbox/nosniff/cache headers and scoped CSS; search highlights render safely without `{@html}`.
+- `.gitignore` excludes local data (`/data`), `.env` files, SSH keys, `.deploy.local.json`, `*.tfvars`, and `*.tfstate*`.
 
 ---
 

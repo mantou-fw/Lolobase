@@ -6,6 +6,7 @@ declare global {
 		interface Locals {
 			user: PublicUser | null;
 			role: RbacRole | null;
+			workspaceSlug: string | null;
 		}
 	}
 }

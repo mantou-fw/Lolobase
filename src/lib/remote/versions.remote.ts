@@ -23,7 +23,8 @@ export const fetchVersionDiff = query(
 	}),
 	async ({ fromVersionId, toVersionId }) => {
 		await assertPermission('pages:read');
-		return comparePageVersions(fromVersionId, toVersionId);
+		const workspace = await resolveActiveWorkspaceSlug();
+		return comparePageVersions(fromVersionId, toVersionId, workspace);
 	}
 );
 

@@ -1,171 +1,329 @@
-export interface SeedPageDefinition {
-	path: string;
-	title: string;
-	description: string;
-	icon: string;
-	tags: string[];
-	isPinned: boolean;
-	content: string;
+import { and, eq, isNull } from 'drizzle-orm';
+import { extractInternalLinks } from '../../domain/page/page-links.js';
+import { normalizeSegment } from '../../domain/page/page-path.js';
+import { SYSTEM_ROLE_SEEDS } from '../../domain/rbac/rbac.policy.js';
+import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
+import { db as defaultDb, type Database, type DbTransaction } from './client.js';
+import { INITIAL_SEED_PAGES } from './seed-pages.js';
+import {
+	pageLinks,
+	pageTags,
+	pageVersions,
+	pages,
+	roles,
+	settings,
+	tags,
+	workspaces,
+	WORKSPACE_SETTINGS_KEY
+} from './schema.js';
+
+export interface SeedSummary {
+	workspaceId: string;
+	workspaceSlug: string;
+	workspaceCreated: boolean;
+	rolesUpserted: number;
+	pagesInserted: number;
+	pagesExisting: number;
+	versionsInserted: number;
+	tagsUpserted: number;
+	pageTagsInserted: number;
+	linksInserted: number;
 }
 
-export const INITIAL_SEED_PAGES: SeedPageDefinition[] = [
-	{
-		path: 'home',
-		title: 'Welcome to Your Local Wiki KB',
-		description: 'A fast, local-first knowledge base powered by SvelteKit, SurrealDB, and shadcn-svelte.',
-		icon: '📚',
-		tags: ['welcome', 'guide'],
-		isPinned: true,
-		content: `# Welcome to Your Local Wiki KB
+async function seedInTransaction(
+	tx: DbTransaction,
+	now: Date
+): Promise<SeedSummary> {
+	// 1. Default workspace (idempotent by unique slug).
+	let [workspace] = await tx
+		.select({ id: workspaces.id })
+		.from(workspaces)
+		.where(eq(workspaces.slug, DEFAULT_WORKSPACE_SLUG))
+		.limit(1);
 
-This is your **local-first Knowledge Base**, redesigned from Wiki.js on top of **SvelteKit Fullstack**, **embedded SurrealDB**, and **shadcn-svelte**.
+	let workspaceCreated = false;
+	if (!workspace) {
+		const inserted = await tx
+			.insert(workspaces)
+			.values({
+				slug: DEFAULT_WORKSPACE_SLUG,
+				name: 'Wiki KB',
+				description: 'Local-first SvelteKit + PostgreSQL Knowledge Base',
+				icon: '📚',
+				homePath: 'home',
+				showDraftsInSidebar: true,
+				requireApprovalForEdits: false,
+				isDefault: true,
+				createdAt: now,
+				updatedAt: now
+			})
+			.onConflictDoNothing({ target: workspaces.slug })
+			.returning({ id: workspaces.id });
 
-## Key Capabilities
-
-- **Path-Routed Pages** — Organize docs naturally with URLs like \`/guides/getting-started\` or \`/architecture/surrealdb\`.
-- **Embedded Local SurrealDB** — Zero external database server required. All pages, versions, tags, and graph edges persist locally via SurrealKV.
-- **Knowledge Graph & Backlinks** — Use \`[[guides/getting-started]]\` or standard Markdown links like \`[Architecture](/architecture/overview)\` to automatically connect pages in SurrealDB's graph engine.
-- **Full Version History** — Every edit records an immutable snapshot with line-by-line diffs and one-click restore.
-- **Instant Command Palette** — Press \`Ctrl+K\` (or \`Cmd+K\`) anywhere to jump to pages or trigger actions.
-
-## Explore Starter Pages
-
-1. [[guides/getting-started|Getting Started Guide]] — Learn how to organize paths, tags, and links.
-2. [[guides/markdown-reference|Markdown & WikiLinks Reference]] — Formatting syntax, tables, and code blocks.
-3. [[architecture/overview|System Architecture]] — How SvelteKit Remote Functions, Async Components, and SurrealDB fit together.
-4. [[architecture/surrealdb|Embedded SurrealDB Storage]] — Local persistence, schema, and graph relations.
-
-> Tip: Click **Edit** in the top bar to modify this page, or click **New Page** in the sidebar to start documenting your own notes.
-`
-	},
-	{
-		path: 'guides/getting-started',
-		title: 'Getting Started Guide',
-		description: 'How to structure pages, folders, tags, and internal links in your local wiki.',
-		icon: '🚀',
-		tags: ['guide', 'workflow'],
-		isPinned: false,
-		content: `# Getting Started Guide
-
-Your wiki organizes knowledge using clean hierarchical URL paths — just like Wiki.js.
-
-## Creating Hierarchical Paths
-
-Every slash \`/\` in a page path automatically creates a virtual folder in the left sidebar:
-
-- \`guides/getting-started\` → appears under **Guides**
-- \`engineering/runbooks/deploy\` → appears under **Engineering → Runbooks**
-- \`notes/2026/q4-review\` → appears under **Notes → 2026**
-
-Reserved routes begin with an underscore (\`/_search\`, \`/_tags\`, \`/_graph\`, \`/_assets\`, \`/_settings\`), so your content paths never collide with application routes.
-
-## Linking Pages Together
-
-Connect related pages using either syntax:
-
-- WikiLink syntax: \`[[architecture/overview]]\` or \`[[architecture/overview|Custom Label]]\`
-- Standard root-relative Markdown link: \`[Markdown Reference](/guides/markdown-reference)\`
-
-Saving a page automatically updates SurrealDB \`links_to\` graph edges. Visit the [Knowledge Graph](/_graph) to visualize connections and spot broken links or orphan pages.
-
-## Back to Home
-
-Return to [[home|Home]] anytime.
-`
-	},
-	{
-		path: 'guides/markdown-reference',
-		title: 'Markdown & WikiLinks Reference',
-		description: 'Supported GitHub-Flavored Markdown features, headings, code blocks, and tables.',
-		icon: '✍️',
-		tags: ['guide', 'markdown'],
-		isPinned: false,
-		content: `# Markdown & WikiLinks Reference
-
-All pages are written in **GitHub-Flavored Markdown (GFM)** and sanitized server-side before rendering.
-
-## Headings & Table of Contents
-
-Headings (\`##\`, \`###\`, \`####\`) automatically populate the **On This Page** table of contents on the right side of the reader view.
-
-## Code Blocks
-
-\`\`\`ts
-// Clean, single-responsibility remote query
-export const getPageByPath = query(pagePathSchema, async (path) => {
-  return pageService.getPageDetailByPath(path);
-});
-\`\`\`
-
-## Tables
-
-| Feature | Route | Storage |
-| --- | --- | --- |
-| Wiki Pages | \`/<any/path>\` | SurrealDB \`page\` table |
-| Version History | \`/_history/<path>\` | SurrealDB \`page_version\` table |
-| Knowledge Graph | \`/_graph\` | SurrealDB \`links_to\` edges |
-| Local Assets | \`/_assets\` | Local disk + SurrealDB \`asset\` |
-
-## Blockquotes & Lists
-
-> Good documentation is small, linked, and easy to evolve.
-
-- [x] Path-routed pages
-- [x] Version diffs & restore
-- [x] Graph backlinks & broken link detection
-
-See also: [[guides/getting-started]] and [[architecture/overview]].
-`
-	},
-	{
-		path: 'architecture/overview',
-		title: 'System Architecture',
-		description: 'Layered fullstack design separating domain logic, services, repositories, and UI.',
-		icon: '🏛️',
-		tags: ['architecture', 'sveltekit'],
-		isPinned: false,
-		content: `# System Architecture
-
-This application strictly separates concerns across four clean layers so business logic never mixes with UI or database drivers.
-
-## Layered Boundaries
-
-1. **Domain Layer (\`src/lib/domain/\`)** — Pure TypeScript types, Zod validation schemas, path normalization, tree builder, link parser, and line diff algorithm. Zero I/O and zero server imports.
-2. **Database & Repository Layer (\`src/lib/server/db/\`, \`src/lib/server/repositories/\`)** — Embedded SurrealDB client, SCHEMAFULL schema definitions, and atomic single-query repository functions.
-3. **Service & Security Layer (\`src/lib/server/services/\`, \`src/lib/server/security/\`)** — Business workflows, markdown rendering + HTML sanitization, session signing, and backup export/import.
-4. **Remote Functions & UI (\`src/lib/remote/\`, \`src/lib/components/\`, \`src/routes/\`)** — SvelteKit Remote Functions (\`query\`, \`form\`, \`command\`) consumed with Svelte 5 async \`await\` expressions and modular shadcn-svelte components.
-
-## Security Guarantees
-
-- All secrets and DB configuration live strictly in \`src/lib/server/config/env.ts\` via \`$env/dynamic/private\`.
-- No internal secret, hash, or server-only module is ever exposed to client bundles.
-- Rendered HTML passes through a strict allowlist sanitizer on the server.
-
-Related: [[architecture/surrealdb|Embedded SurrealDB Storage]] and [[home|Home]].
-`
-	},
-	{
-		path: 'architecture/surrealdb',
-		title: 'Embedded SurrealDB Storage',
-		description: 'How SurrealKV persists documents, versions, and graph relations locally.',
-		icon: '🗄️',
-		tags: ['architecture', 'surrealdb', 'database'],
-		isPinned: false,
-		content: `# Embedded SurrealDB Storage
-
-SurrealDB runs **embedded directly inside the Node.js server process** via \`@surrealdb/node\` and \`surrealkv://\`.
-
-## Why Embedded SurrealDB?
-
-- **Zero Setup** — No Docker containers or external PostgreSQL service to maintain locally.
-- **Multi-Model Native** — Stores structured documents (\`page\`, \`page_version\`, \`asset\`, \`workspace_settings\`) alongside native graph edges (\`RELATE $from->links_to->$to\`) in one engine.
-- **Fast Automated Tests** — Unit and integration tests run against \`mem://\` in milliseconds with full schema parity.
-
-## Backup & Portability
-
-Visit [Settings](/_settings) anytime to export your entire Knowledge Base (pages, versions, and workspace settings) to a clean JSON backup file, or inspect the [Knowledge Graph](/_graph).
-
-See also: [[architecture/overview]] and [[home]].
-`
+		workspace = inserted[0];
+		workspaceCreated = inserted.length > 0;
+		if (!workspace) {
+			// Another concurrent bootstrap won the insert race.
+			[workspace] = await tx
+				.select({ id: workspaces.id })
+				.from(workspaces)
+				.where(eq(workspaces.slug, DEFAULT_WORKSPACE_SLUG))
+				.limit(1);
+		}
 	}
-];
+
+	if (!workspace) {
+		throw new Error('Failed to create or resolve the default workspace');
+	}
+	const workspaceId = workspace.id;
+
+	// 2. Workspace settings as a single JSONB value row.
+	await tx
+		.insert(settings)
+		.values({
+			workspaceId,
+			key: WORKSPACE_SETTINGS_KEY,
+			value: {
+				siteTitle: 'Wiki KB',
+				siteDescription: 'Local-first SvelteKit + PostgreSQL Knowledge Base',
+				homePath: 'home',
+				showDraftsInSidebar: true,
+				requireApprovalForEdits: false
+			},
+			createdAt: now,
+			updatedAt: now
+		})
+		.onConflictDoNothing({ target: [settings.workspaceId, settings.key] });
+
+	// 3. System RBAC roles (upsert keeps metadata canonical and is rerun-safe).
+	let rolesUpserted = 0;
+	for (const roleSeed of SYSTEM_ROLE_SEEDS) {
+		const [existingRole] = await tx
+			.select({ id: roles.id })
+			.from(roles)
+			.where(and(eq(roles.slug, roleSeed.slug), isNull(roles.workspaceId)))
+			.limit(1);
+		if (existingRole) {
+			await tx
+				.update(roles)
+				.set({
+					name: roleSeed.name,
+					description: roleSeed.description,
+					permissions: [...roleSeed.permissions],
+					pageRules: roleSeed.pageRules,
+					isSystem: true,
+					updatedAt: now
+				})
+				.where(eq(roles.id, existingRole.id));
+		} else {
+			await tx.insert(roles).values({
+				workspaceId: null,
+				slug: roleSeed.slug,
+				name: roleSeed.name,
+				description: roleSeed.description,
+				permissions: [...roleSeed.permissions],
+				pageRules: roleSeed.pageRules,
+				isSystem: roleSeed.isSystem,
+				createdAt: now,
+				updatedAt: now
+			});
+		}
+		rolesUpserted += 1;
+	}
+
+	// 4. Starter pages, versions, tags, and resolved internal links.
+	// Only seed starter content when the workspace is created in this run; later
+	// seed reruns must never resurrect deleted pages, tags, or links.
+	let pagesInserted = 0;
+	let pagesExisting = 0;
+	let versionsInserted = 0;
+	let tagsUpserted = 0;
+	let pageTagsInserted = 0;
+	let linksInserted = 0;
+
+	if (workspaceCreated) {
+		const existingPages = await tx
+			.select({ id: pages.id, slug: pages.slug })
+			.from(pages)
+			.where(eq(pages.workspaceId, workspaceId));
+		const pageIdByPath = new Map(existingPages.map((page) => [page.slug, page.id]));
+		const newlyInsertedPageIds = new Set<string>();
+
+		for (const seed of INITIAL_SEED_PAGES) {
+			const existingPageId = pageIdByPath.get(seed.path);
+			let pageId = existingPageId;
+
+			if (existingPageId) {
+				pagesExisting += 1;
+			} else {
+				const insertedPages = await tx
+					.insert(pages)
+					.values({
+						workspaceId,
+						slug: seed.path,
+						title: seed.title,
+						description: seed.description,
+						icon: seed.icon,
+						content: seed.content,
+						status: 'published',
+						visibility: 'workspace',
+						frontmatter: {
+							icon: seed.icon,
+							tags: seed.tags
+						},
+						isPinned: seed.isPinned,
+						isLocked: false,
+						createdAt: now,
+						updatedAt: now
+					})
+					.onConflictDoNothing({ target: [pages.workspaceId, pages.slug] })
+					.returning({ id: pages.id });
+
+				pageId = insertedPages[0]?.id;
+				if (pageId) {
+					pagesInserted += 1;
+					newlyInsertedPageIds.add(pageId);
+				} else {
+					// Concurrent seed or pre-existing page with the same slug.
+					const [resolved] = await tx
+						.select({ id: pages.id })
+						.from(pages)
+						.where(and(eq(pages.workspaceId, workspaceId), eq(pages.slug, seed.path)))
+						.limit(1);
+					pageId = resolved?.id;
+					pagesExisting += 1;
+				}
+				if (pageId) {
+					pageIdByPath.set(seed.path, pageId);
+				}
+			}
+
+			if (!pageId || !newlyInsertedPageIds.has(pageId)) continue;
+
+			const [existingVersion] = await tx
+				.select({ id: pageVersions.id })
+				.from(pageVersions)
+				.where(
+					and(eq(pageVersions.pageId, pageId), eq(pageVersions.versionNumber, 1))
+				)
+				.limit(1);
+
+			if (!existingVersion) {
+				const insertedVersions = await tx
+					.insert(pageVersions)
+					.values({
+						workspaceId,
+						pageId,
+						versionNumber: 1,
+						action: 'created',
+						slug: seed.path,
+						title: seed.title,
+						description: seed.description,
+						content: seed.content,
+						tags: seed.tags,
+						frontmatter: {
+							icon: seed.icon,
+							tags: seed.tags
+						},
+						reason: 'Initial seed',
+						createdAt: now
+					})
+					.onConflictDoNothing({
+						target: [pageVersions.pageId, pageVersions.versionNumber]
+					})
+					.returning({ id: pageVersions.id });
+				versionsInserted += insertedVersions.length;
+			}
+
+			for (const tagName of seed.tags) {
+				const tagSlug = normalizeSegment(tagName);
+				if (!tagSlug) continue;
+				const [tagRow] = await tx
+					.insert(tags)
+					.values({
+						workspaceId,
+						name: tagName,
+						slug: tagSlug,
+						createdAt: now
+					})
+					.onConflictDoUpdate({
+						target: [tags.workspaceId, tags.slug],
+						set: { name: tagName }
+					})
+					.returning({ id: tags.id });
+
+				if (!tagRow) continue;
+				tagsUpserted += 1;
+				const insertedPageTags = await tx
+					.insert(pageTags)
+					.values({
+						workspaceId,
+						pageId,
+						tagId: tagRow.id,
+						createdAt: now
+					})
+					.onConflictDoNothing({ target: [pageTags.pageId, pageTags.tagId] })
+					.returning({ pageId: pageTags.pageId });
+
+				pageTagsInserted += insertedPageTags.length;
+			}
+		}
+
+		// 5. Resolved page links between newly seeded pages.
+		for (const seed of INITIAL_SEED_PAGES) {
+			const sourcePageId = pageIdByPath.get(seed.path);
+			if (!sourcePageId || !newlyInsertedPageIds.has(sourcePageId)) continue;
+
+			const targetPaths = new Set(extractInternalLinks(seed.content));
+			for (const targetPath of targetPaths) {
+				const targetPageId = pageIdByPath.get(targetPath);
+				if (!targetPageId || targetPageId === sourcePageId) continue;
+
+				const insertedLinks = await tx
+					.insert(pageLinks)
+					.values({
+						workspaceId,
+						sourcePageId,
+						targetPageId,
+						targetSlug: targetPath,
+						linkText: targetPath,
+						createdAt: now
+					})
+					.onConflictDoNothing({
+						target: [pageLinks.sourcePageId, pageLinks.targetSlug]
+					})
+					.returning({ id: pageLinks.id });
+
+				linksInserted += insertedLinks.length;
+			}
+		}
+	} else {
+		const existingPages = await tx
+			.select({ id: pages.id })
+			.from(pages)
+			.where(eq(pages.workspaceId, workspaceId));
+		pagesExisting = existingPages.length;
+	}
+
+	return {
+		workspaceId,
+		workspaceSlug: DEFAULT_WORKSPACE_SLUG,
+		workspaceCreated,
+		rolesUpserted,
+		pagesInserted,
+		pagesExisting,
+		versionsInserted,
+		tagsUpserted,
+		pageTagsInserted,
+		linksInserted
+	};
+}
+
+/**
+ * Idempotent PostgreSQL seed. All writes use ON CONFLICT DO NOTHING/DO UPDATE,
+ * so running it repeatedly (or concurrently) never raises unique violations.
+ */
+export async function seedDatabase(database: Database = defaultDb): Promise<SeedSummary> {
+	const now = new Date();
+	return database.transaction(async (tx) => seedInTransaction(tx as DbTransaction, now));
+}

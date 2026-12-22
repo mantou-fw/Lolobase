@@ -59,7 +59,7 @@
 			insertion: {
 				prefix: '\n```mermaid\nflowchart LR\n  ',
 				suffix: '\n```\n',
-				placeholder: 'A[Client] --> B[SvelteKit] --> C[(SurrealDB)]'
+				placeholder: 'A[Client] --> B[SvelteKit] --> C[(PostgreSQL)]'
 			}
 		},
 		{
@@ -86,7 +86,7 @@
 			insertion: {
 				prefix: '\n```excalidraw\n',
 				suffix: '\n```\n',
-				placeholder: 'drawing:paste-drawing-id-here'
+				placeholder: '11111111-1111-4111-8111-111111111111'
 			}
 		},
 		{
@@ -95,7 +95,7 @@
 			insertion: {
 				prefix: '\n```kanban\n',
 				suffix: '\n```\n',
-				placeholder: 'kanban_board:paste-board-id-here'
+				placeholder: '22222222-2222-4222-8222-222222222222'
 			}
 		}
 	];

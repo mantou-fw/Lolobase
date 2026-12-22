@@ -18,7 +18,7 @@
 				description: payload.description,
 				sceneJson: payload.sceneJson
 			});
-			toast.success('Canvas saved to SurrealDB');
+			toast.success('Canvas saved to PostgreSQL');
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : 'Unable to save canvas');
 		}

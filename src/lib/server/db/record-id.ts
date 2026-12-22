@@ -1,33 +1,28 @@
-import { RecordId } from 'surrealdb';
+import { randomUUID } from 'node:crypto';
 
-export function toIdString(value: unknown): string {
-	if (typeof value === 'string') return value;
-	if (value instanceof RecordId) return value.toString();
-	if (value && typeof value === 'object' && 'toString' in value) {
-		return String(value);
-	}
-	return '';
+/**
+ * Canonical identifier format for the PostgreSQL data layer.
+ * Phase 1 standardizes every generated surrogate key on UUID v4.
+ */
+export function generateId(): string {
+	return randomUUID();
 }
 
-export function toRecordId(idOrTable: string, key?: string): RecordId {
-	if (key !== undefined) {
-		return new RecordId(idOrTable, key);
-	}
-	const colonIndex = idOrTable.indexOf(':');
-	if (colonIndex === -1) {
-		throw new Error(`Invalid record ID format: ${idOrTable}`);
-	}
-	const table = idOrTable.slice(0, colonIndex);
-	const rawKey = idOrTable.slice(colonIndex + 1).replace(/^⟨|⟩$/g, '');
-	return new RecordId(table, rawKey);
+/** Short alias for call sites that prefer `newId()` over `generateId()`. */
+export function newId(): string {
+	return generateId();
 }
 
-export function toIsoString(value: unknown): string {
-	if (typeof value === 'string') return value;
-	if (value instanceof Date) return value.toISOString();
-	if (value && typeof value === 'object' && 'toISOString' in value) {
-		const candidate = value as { toISOString: () => string };
-		return candidate.toISOString();
+const UUID_V4_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/** Returns true only for a well-formed RFC 4122 UUID v4 string. */
+export function isValidUuid(value: unknown): value is string {
+	return typeof value === 'string' && UUID_V4_PATTERN.test(value);
+}
+
+export function assertValidUuid(value: unknown, label = 'id'): string {
+	if (!isValidUuid(value)) {
+		throw new Error(`${label} must be a valid UUID v4`);
 	}
-	return new Date().toISOString();
+	return value;
 }

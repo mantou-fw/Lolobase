@@ -6,10 +6,8 @@ import { findPageByPath, updatePageRecord } from '../repositories/page.repo.js';
 import {
 	findVersionById,
 	getNextVersionNumber,
-	insertPageVersion,
 	listVersionsByPageId
 } from '../repositories/version.repo.js';
-import { syncOutboundLinksForPage } from './link.service.js';
 
 export interface VersionHistoryBundle {
 	pageId: string;
@@ -32,7 +30,7 @@ export async function getPageVersionHistory(
 ): Promise<VersionHistoryBundle | null> {
 	const page = await findPageByPath(pagePath, workspaceId);
 	if (!page) return null;
-	const versions = await listVersionsByPageId(page.id);
+	const versions = await listVersionsByPageId(page.id, workspaceId);
 	return {
 		pageId: page.id,
 		pagePath: page.path,
@@ -44,11 +42,12 @@ export async function getPageVersionHistory(
 
 export async function comparePageVersions(
 	fromVersionId: string,
-	toVersionId: string
+	toVersionId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<VersionComparison> {
 	const [fromVersion, toVersion] = await Promise.all([
-		findVersionById(fromVersionId),
-		findVersionById(toVersionId)
+		findVersionById(fromVersionId, workspaceId),
+		findVersionById(toVersionId, workspaceId)
 	]);
 	if (!fromVersion || !toVersion) {
 		throw new Error('One or both requested versions could not be found');
@@ -65,7 +64,7 @@ export async function restorePageVersion(
 ): Promise<{ path: string; restoredVersionNumber: number; newVersionNumber: number }> {
 	const [page, targetVersion] = await Promise.all([
 		findPageByPath(pagePath, workspaceId),
-		findVersionById(versionId)
+		findVersionById(versionId, workspaceId)
 	]);
 
 	if (!page) throw new Error(`Page not found at "${pagePath}"`);
@@ -76,8 +75,10 @@ export async function restorePageVersion(
 
 	const now = new Date().toISOString();
 	const outboundTargets = extractInternalLinks(targetVersion.content);
+	const nextVersionNumber = await getNextVersionNumber(page.id, workspaceId);
 
 	await updatePageRecord({
+		workspaceId,
 		id: page.id,
 		path: page.path,
 		title: targetVersion.title,
@@ -87,25 +88,11 @@ export async function restorePageVersion(
 		tags: targetVersion.tags,
 		publishState: page.publishState,
 		outboundTargets,
-		now
-	});
-
-	const nextVersionNumber = await getNextVersionNumber(page.id);
-	await insertPageVersion({
-		workspaceId,
-		pageId: page.id,
-		versionNumber: nextVersionNumber,
+		now,
 		action: 'restored',
-		path: page.path,
-		title: targetVersion.title,
-		description: targetVersion.description,
-		content: targetVersion.content,
-		tags: targetVersion.tags,
 		reason: `Restored from v${targetVersion.versionNumber}`,
-		createdAt: now
+		versionNumber: nextVersionNumber
 	});
-
-	await syncOutboundLinksForPage(page.id, outboundTargets, workspaceId);
 
 	return {
 		path: page.path,

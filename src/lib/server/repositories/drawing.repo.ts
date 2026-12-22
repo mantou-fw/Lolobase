@@ -1,40 +1,28 @@
+import { and, desc, eq } from 'drizzle-orm';
 import { parseExcalidrawScene } from '../../domain/drawing/drawing.schema.js';
 import type { DrawingDetail, DrawingSummary } from '../../domain/drawing/drawing.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
-import { getDb } from '../db/bootstrap.js';
-import { runQuery } from '../db/client.js';
-import { toIdString, toIsoString, toRecordId } from '../db/record-id.js';
+import { isValidUuid } from '../db/record-id.js';
+import { drawings, type DrawingRow as DrawingTableRow } from '../db/schema.js';
+import { findWorkspaceScope, openWorkspaceScope } from './workspace-scope.js';
 
-interface RawDrawingRecord {
-	id: unknown;
-	workspace_id?: string;
-	title: string;
-	description?: string;
-	scene_json?: string;
-	element_count?: number;
-	created_by?: string;
-	created_at?: unknown;
-	updated_at?: unknown;
-}
-
-function mapRawToSummary(raw: RawDrawingRecord): DrawingSummary {
+function mapRowToSummary(row: DrawingTableRow, workspaceSlug: string): DrawingSummary {
 	return {
-		id: toIdString(raw.id),
-		workspaceId: raw.workspace_id || DEFAULT_WORKSPACE_SLUG,
-		title: raw.title,
-		description: raw.description ?? '',
-		elementCount: Number(raw.element_count ?? 0),
-		createdBy: raw.created_by || 'Local Author',
-		createdAt: toIsoString(raw.created_at),
-		updatedAt: toIsoString(raw.updated_at)
+		id: row.id,
+		workspaceId: workspaceSlug,
+		title: row.title,
+		description: row.description ?? '',
+		elementCount: Number(row.elementCount ?? 0),
+		createdBy: row.createdByName || 'Local Author',
+		createdAt: row.createdAt.toISOString(),
+		updatedAt: row.updatedAt.toISOString()
 	};
 }
 
-function mapRawToDetail(raw: RawDrawingRecord): DrawingDetail {
-	const sceneJson = raw.scene_json ?? '';
-	const scene = parseExcalidrawScene(sceneJson);
+function mapRowToDetail(row: DrawingTableRow, workspaceSlug: string): DrawingDetail {
+	const scene = parseExcalidrawScene(JSON.stringify(row.canvasData ?? {}));
 	return {
-		...mapRawToSummary(raw),
+		...mapRowToSummary(row, workspaceSlug),
 		sceneJson: JSON.stringify(scene),
 		scene
 	};
@@ -43,22 +31,29 @@ function mapRawToDetail(raw: RawDrawingRecord): DrawingDetail {
 export async function listDrawings(
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<DrawingSummary[]> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawDrawingRecord[]]>(
-		db,
-		'SELECT id, workspace_id, title, description, element_count, created_by, created_at, updated_at FROM drawing WHERE workspace_id = $ws ORDER BY updated_at DESC;',
-		{ ws: workspaceId }
-	);
-	return (rows ?? []).map(mapRawToSummary);
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return [];
+	const rows = await db
+		.select()
+		.from(drawings)
+		.where(eq(drawings.workspaceId, wsUuid))
+		.orderBy(desc(drawings.updatedAt));
+	return rows.map((row) => mapRowToSummary(row, workspaceId));
 }
 
-export async function findDrawingById(drawingId: string): Promise<DrawingDetail | null> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawDrawingRecord[]]>(db, 'SELECT * FROM $id LIMIT 1;', {
-		id: toRecordId(drawingId)
-	});
-	const first = rows?.[0];
-	return first ? mapRawToDetail(first) : null;
+export async function findDrawingById(
+	drawingId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<DrawingDetail | null> {
+	if (!isValidUuid(drawingId)) return null;
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return null;
+	const [row] = await db
+		.select()
+		.from(drawings)
+		.where(and(eq(drawings.workspaceId, wsUuid), eq(drawings.id, drawingId)))
+		.limit(1);
+	return row ? mapRowToDetail(row, workspaceId) : null;
 }
 
 export async function insertDrawing(input: {
@@ -70,64 +65,70 @@ export async function insertDrawing(input: {
 	createdBy: string;
 	now: string;
 }): Promise<DrawingDetail> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawDrawingRecord[]]>(
-		db,
-		`CREATE drawing SET
-			workspace_id = $workspaceId,
-			title = $title,
-			description = $description,
-			scene_json = $sceneJson,
-			element_count = $elementCount,
-			created_by = $createdBy,
-			created_at = $now,
-			updated_at = $now
-		RETURN AFTER;`,
-		{ ...input }
-	);
-	const created = rows?.[0];
-	if (!created) throw new Error('Failed to create drawing');
-	return mapRawToDetail(created);
-}
-
-export async function updateDrawingRecord(input: {
-	id: string;
-	title: string;
-	description: string;
-	sceneJson: string;
-	elementCount: number;
-	now: string;
-}): Promise<DrawingDetail> {
-	const db = await getDb();
-	const [rows] = await runQuery<[RawDrawingRecord[]]>(
-		db,
-		`UPDATE $id SET
-			title = $title,
-			description = $description,
-			scene_json = $sceneJson,
-			element_count = $elementCount,
-			updated_at = $now
-		RETURN AFTER;`,
-		{
-			id: toRecordId(input.id),
+	const { db, workspaceId: wsUuid } = await openWorkspaceScope(input.workspaceId);
+	const scene = parseExcalidrawScene(input.sceneJson);
+	const now = new Date(input.now);
+	const [created] = await db
+		.insert(drawings)
+		.values({
+			workspaceId: wsUuid,
 			title: input.title,
 			description: input.description,
-			sceneJson: input.sceneJson,
-			elementCount: input.elementCount,
-			now: input.now
-		}
-	);
-	const updated = rows?.[0];
-	if (!updated) throw new Error('Drawing not found');
-	return mapRawToDetail(updated);
+			canvasData: scene as unknown as Record<string, unknown>,
+			elementCount: scene.elements.length,
+			createdBy: null,
+			createdByName: input.createdBy || 'Local Author',
+			createdAt: now,
+			updatedAt: now
+		})
+		.returning();
+	if (!created) throw new Error('Failed to create drawing');
+	return mapRowToDetail(created, input.workspaceId);
 }
 
-export async function deleteDrawingById(drawingId: string): Promise<void> {
-	const db = await getDb();
-	await runQuery(db, 'DELETE $id;', { id: toRecordId(drawingId) });
+export async function updateDrawingRecord(
+	input: {
+		id: string;
+		title: string;
+		description: string;
+		sceneJson: string;
+		elementCount: number;
+		now: string;
+	},
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<DrawingDetail> {
+	if (!isValidUuid(input.id)) throw new Error('Drawing not found');
+	const { db, workspaceId: wsUuid } = await openWorkspaceScope(workspaceId);
+	const scene = parseExcalidrawScene(input.sceneJson);
+	const [updated] = await db
+		.update(drawings)
+		.set({
+			title: input.title,
+			description: input.description,
+			canvasData: scene as unknown as Record<string, unknown>,
+			elementCount: scene.elements.length,
+			updatedAt: new Date(input.now)
+		})
+		.where(and(eq(drawings.workspaceId, wsUuid), eq(drawings.id, input.id)))
+		.returning();
+	if (!updated) throw new Error('Drawing not found');
+	return mapRowToDetail(updated, workspaceId);
+}
+
+export async function deleteDrawingById(
+	drawingId: string,
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+): Promise<void> {
+	if (!isValidUuid(drawingId)) return;
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return;
+	await db
+		.delete(drawings)
+		.where(and(eq(drawings.workspaceId, wsUuid), eq(drawings.id, drawingId)));
 }
 
 export async function deleteDrawingsByWorkspace(workspaceId: string): Promise<void> {
-	const db = await getDb();
-	await runQuery(db, 'DELETE drawing WHERE workspace_id = $ws;', { ws: workspaceId });
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceId);
+	if (!wsUuid) return;
+	await db.delete(drawings).where(eq(drawings.workspaceId, wsUuid));
 }

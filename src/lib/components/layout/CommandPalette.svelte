@@ -2,6 +2,7 @@
 	import { goto } from '$app/navigation';
 	import {
 		CalendarDays,
+		ChartColumn,
 		CheckSquare,
 		FilePlus2,
 		FileText,
@@ -196,7 +197,7 @@
 				<PenTool class="mr-2 size-4" />
 				<span>Canvas &amp; Excalidraw Studio</span>
 			</Command.Item>
-			<Command.Item value="action-approvals" onSelect={() => navigateTo('/_approvals')}>
+			<Command.Item value="action-approvals" onSelect={() => navigateTo('/_reviews')}>
 				<GitPullRequest class="mr-2 size-4" />
 				<span>Pending Approvals</span>
 			</Command.Item>
@@ -207,6 +208,10 @@
 			<Command.Item value="action-workspaces" onSelect={() => navigateTo('/_workspaces')}>
 				<Layers class="mr-2 size-4" />
 				<span>Manage Workspaces</span>
+			</Command.Item>
+			<Command.Item value="action-analytics" onSelect={() => navigateTo('/_analytics')}>
+				<ChartColumn class="mr-2 size-4" />
+				<span>Docs Analytics</span>
 			</Command.Item>
 			<Command.Item value="action-auth" onSelect={() => navigateTo('/_auth')}>
 				<ShieldCheck class="mr-2 size-4" />

@@ -1,10 +1,11 @@
-import { buildWikiKbSkillMarkdown } from '../../domain/mcp/mcp-guide.js';
+import { AGENT_API_ENDPOINTS, buildWikiKbSkillMarkdown, type AgentApiEndpoint } from '../../domain/mcp/mcp-guide.js';
 import {
 	createTaskSchema,
 	moveTaskSchema,
 	updateTaskSchema
 } from '../../domain/kanban/kanban.schema.js';
 import { createNoteSchema, updateNoteSchema } from '../../domain/note/note.schema.js';
+import type { TreeNode } from '../../domain/page/page.types.js';
 import { normalizePagePath } from '../../domain/page/page-path.js';
 import { createPageSchema, pagePathSchema, searchPagesSchema } from '../../domain/page/page.schema.js';
 import { canAccessPage } from '../../domain/rbac/rbac.policy.js';
@@ -29,9 +30,13 @@ import {
 import {
 	createPage,
 	getPageDetailByPath,
+	getSidebarTree,
 	listPageSummaries,
 	updatePage
 } from '../services/page.service.js';
+import { getPublicWorkspaceDocsManifest } from '../services/docs-manifest.service.js';
+import { getPublicPages } from '../services/public-docs.service.js';
+import { parseOpenApiDocument } from '../services/openapi.service.js';
 import { searchPages } from '../services/search.service.js';
 import { listTagsWithCounts } from '../services/tag.service.js';
 import type { AuthenticatedMcpContext } from '../services/mcp-token.service.js';
@@ -90,10 +95,9 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 			}
 		},
 		execute: async (ctx, args) => {
-			const pages = await listPageSummaries(ctx.workspaceId);
+			const pages = await listPageSummaries(ctx.workspaceId, ctx.role);
 			const prefix = typeof args.prefix === 'string' ? normalizePagePath(args.prefix) : '';
 			return pages
-				.filter((p) => canAccessPage(ctx.role, 'pages:read', p.path))
 				.filter((p) => (!prefix ? true : p.path === prefix || p.path.startsWith(`${prefix}/`)))
 				.map((p) => ({
 					path: p.path,
@@ -147,7 +151,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		},
 		execute: async (ctx, args) => {
 			const pagePath = assertReadablePath(ctx, String(args.path ?? ''));
-			const detail = await getPageDetailByPath(pagePath, ctx.workspaceId);
+			const detail = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role);
 			if (!detail) {
 				throw new McpToolError(`Page not found or not accessible: /${pagePath}`);
 			}
@@ -166,6 +170,193 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		}
 	},
 	{
+		name: 'search_docs',
+		description:
+			'Search wiki documentation by keywords, tags, or publish state. Results are filtered by the token workspace, visibility, and RBAC page rules.',
+		readOnly: true,
+		requiredScopes: ['mcp:read', 'pages:read'],
+		requiredPermissions: ['pages:read'],
+		inputSchema: {
+			type: 'object',
+			properties: {
+				query: { type: 'string', description: 'Search query string' },
+				q: { type: 'string', description: 'Alias for query' },
+				tags: { type: 'array', items: { type: 'string' }, description: 'Optional tag filters' },
+				publishState: { type: 'string', enum: ['all', 'published', 'draft'] },
+				limit: { type: 'number', description: 'Max results (1-50)' }
+			}
+		},
+		execute: async (ctx, args) => {
+			const rawQuery =
+				typeof args.query === 'string'
+					? args.query
+					: typeof args.q === 'string'
+						? args.q
+						: typeof args.term === 'string'
+							? args.term
+							: '';
+			const rawLimit =
+				typeof args.limit === 'number' && Number.isFinite(args.limit)
+					? Math.min(50, Math.max(1, Math.floor(args.limit)))
+					: 20;
+			const parsed = searchPagesSchema.safeParse({
+				query: rawQuery,
+				tags: Array.isArray(args.tags)
+					? args.tags.filter((tag): tag is string => typeof tag === 'string')
+					: [],
+				publishState:
+					args.publishState === 'published' || args.publishState === 'draft'
+						? args.publishState
+						: 'all',
+				limit: rawLimit
+			});
+			if (!parsed.success) {
+				throw new McpToolError(parsed.error.issues[0]?.message || 'Invalid search input');
+			}
+			return searchPages(parsed.data, ctx.workspaceId, ctx.role);
+		}
+	},
+	{
+		name: 'get_page_by_slug',
+		description:
+			'Read a wiki page by its slug/path including Markdown content, tags, TOC, and links. Enforces token workspace, visibility, and RBAC page rules.',
+		readOnly: true,
+		requiredScopes: ['mcp:read', 'pages:read'],
+		requiredPermissions: ['pages:read'],
+		inputSchema: {
+			type: 'object',
+			required: ['slug'],
+			properties: {
+				slug: {
+					type: 'string',
+					description: 'Wiki page slug/path (e.g. "guides/getting-started")'
+				},
+				path: { type: 'string', description: 'Alias for slug' }
+			}
+		},
+		execute: async (ctx, args) => {
+			const raw =
+				typeof args.slug === 'string'
+					? args.slug
+					: typeof args.path === 'string'
+						? args.path
+						: '';
+			const pagePath = assertReadablePath(ctx, raw);
+			const detail = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role);
+			if (!detail) {
+				throw new McpToolError(`Page not found or not accessible: /${pagePath}`);
+			}
+			return {
+				slug: detail.path,
+				path: detail.path,
+				title: detail.title,
+				description: detail.description,
+				tags: detail.tags,
+				publishState: detail.publishState,
+				content: detail.content,
+				toc: detail.toc,
+				outboundLinks: detail.outboundLinks,
+				backlinks: detail.backlinks,
+				updatedAt: detail.updatedAt
+			};
+		}
+	},
+	{
+		name: 'list_nav_tree',
+		description:
+			'Return the accessible workspace navigation tree of folders and pages, filtered by token workspace, visibility, and RBAC page rules.',
+		readOnly: true,
+		requiredScopes: ['mcp:read', 'pages:read'],
+		requiredPermissions: ['pages:read'],
+		inputSchema: { type: 'object', properties: {} },
+		execute: async (ctx) => {
+			const sanitize = (nodes: TreeNode[]): Omit<TreeNode, 'pageId'>[] => {
+				const result: Omit<TreeNode, 'pageId'>[] = [];
+				for (const node of nodes) {
+					const children = sanitize(node.children ?? []);
+					if (node.kind === 'folder' && children.length === 0) {
+						// Keep a folder only when it is a necessary parent of visible children.
+						continue;
+					}
+					const { pageId: _pageId, ...safeNode } = node;
+					result.push({ ...safeNode, children });
+				}
+				return result;
+			};
+			return sanitize(await getSidebarTree(ctx.workspaceId, ctx.role));
+		}
+	},
+	{
+		name: 'list_api_endpoints',
+		description:
+			'List agent-ready public documentation endpoints and MCP connection endpoints.',
+		readOnly: true,
+		requiredScopes: ['mcp:read', 'pages:read'],
+		requiredPermissions: ['pages:read', 'mcp:use'],
+		inputSchema: { type: 'object', properties: {} },
+		execute: async (ctx) => {
+			const endpoints: AgentApiEndpoint[] = [...AGENT_API_ENDPOINTS];
+			try {
+				const publicPages = await getPublicPages(ctx.workspaceId);
+				if (publicPages.length === 0) return endpoints;
+				const manifest = await getPublicWorkspaceDocsManifest(ctx.workspaceId);
+				const openapi = manifest?.openapi;
+				if (!openapi) return endpoints;
+				const publicPaths = new Set(publicPages.map((page) => page.path));
+				const direct = openapi.content ?? openapi.spec;
+				const directIsPublic = !openapi.page || publicPaths.has(openapi.page);
+				const inputs: Array<string | Record<string, unknown>> = [];
+				const addedInputs = new Set<string>();
+				const addInput = (input: string | Record<string, unknown>) => {
+					const key = typeof input === 'string' ? input : JSON.stringify(input);
+					if (addedInputs.has(key)) return;
+					addedInputs.add(key);
+					inputs.push(input);
+				};
+				let directAdded = false;
+				const addDirect = () => {
+					if (!directIsPublic || direct === undefined || directAdded) return;
+					directAdded = true;
+					addInput(direct);
+				};
+				for (const page of publicPages) {
+					const ref = page.openapi?.trim();
+					if (!ref) {
+						addDirect();
+						continue;
+					}
+					if (openapi.sources && Object.hasOwn(openapi.sources, ref)) {
+						const source = openapi.sources[ref];
+						const content = source?.content ?? source?.spec;
+						if (content !== undefined) addInput(content);
+					} else if (openapi.source === ref || !openapi.source) {
+						addDirect();
+					} else if (ref.startsWith('{') || ref.includes('\n') || ref.startsWith('openapi:')) {
+						addInput(ref);
+					}
+				}
+				const seen = new Set(endpoints.map((item) => `${item.method} ${item.path}`));
+				for (const input of inputs) {
+					const summary = parseOpenApiDocument(input);
+					for (const operation of summary.operations) {
+						const key = `${operation.method} ${operation.path}`;
+						if (seen.has(key)) continue;
+						seen.add(key);
+						endpoints.push({
+							method: operation.method,
+							path: operation.path,
+							description: operation.summary || operation.description || 'OpenAPI operation',
+							auth: operation.auth ?? 'none'
+						});
+					}
+				}
+			} catch {
+				// Malformed OpenAPI config should not break the endpoint listing tool.
+			}
+			return endpoints;
+		}
+	},
+	{
 		name: 'list_tags',
 		description: 'List all tags and page counts in the workspace.',
 		readOnly: true,
@@ -173,12 +364,12 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		requiredPermissions: ['pages:read'],
 		inputSchema: { type: 'object', properties: {} },
 		execute: async (ctx) => {
-			return listTagsWithCounts(ctx.workspaceId);
+			return listTagsWithCounts(ctx.workspaceId, ctx.role);
 		}
 	},
 	{
 		name: 'get_knowledge_graph',
-		description: 'Return the SurrealDB knowledge graph (nodes, links_to edges, orphans, broken links).',
+		description: 'Return the Wiki KB knowledge graph (nodes, page_links edges, orphans, broken links).',
 		readOnly: true,
 		requiredScopes: ['mcp:read', 'pages:read'],
 		requiredPermissions: ['pages:read'],
@@ -202,7 +393,9 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		},
 		execute: async (ctx, args) => {
 			const pagePath = assertReadablePath(ctx, String(args.path ?? ''));
-			return getPageCommentThreads(pagePath, ctx.workspaceId);
+			const page = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role);
+			if (!page) throw new McpToolError(`Page not found or not accessible: /${pagePath}`);
+			return getPageCommentThreads(pagePath, ctx.workspaceId, ctx.role);
 		}
 	},
 	{
@@ -266,7 +459,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		},
 		execute: async (ctx, args) => {
 			const pagePath = assertWritablePath(ctx, String(args.path ?? ''));
-			const existing = await getPageDetailByPath(pagePath, ctx.workspaceId);
+			const existing = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role);
 			if (!existing) {
 				throw new McpToolError(`Page not found: /${pagePath}`);
 			}
@@ -344,7 +537,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		},
 		execute: async (ctx, args) => {
 			const pagePath = assertReadablePath(ctx, String(args.path ?? ''));
-			const existing = await getPageDetailByPath(pagePath, ctx.workspaceId);
+			const existing = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role);
 			if (!existing) throw new McpToolError(`Page not found: /${pagePath}`);
 
 			const proposal = await submitEditProposal(
@@ -399,7 +592,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 	},
 	{
 		name: 'get_note',
-		description: 'Read a note by its record ID including full Markdown content and checklist items.',
+		description: 'Read a note by its UUID including full Markdown content and checklist items.',
 		readOnly: true,
 		requiredScopes: ['mcp:read', 'notes:read'],
 		requiredPermissions: ['pages:read'],
@@ -407,7 +600,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 			type: 'object',
 			required: ['id'],
 			properties: {
-				id: { type: 'string', description: 'Note record ID (e.g. "note:...")' }
+				id: { type: 'string', description: 'Note UUID' }
 			}
 		},
 		execute: async (ctx, args) => {
@@ -556,7 +749,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 			type: 'object',
 			required: ['boardId'],
 			properties: {
-				boardId: { type: 'string', description: 'Kanban board ID (e.g. "kanban_board:...")' }
+				boardId: { type: 'string', description: 'Kanban board UUID' }
 			}
 		},
 		execute: async (ctx, args) => {

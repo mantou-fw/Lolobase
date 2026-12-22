@@ -1,0 +1,1 @@
+ALTER TABLE "workspaces" ADD COLUMN "docs_manifest" jsonb DEFAULT '{}'::jsonb NOT NULL;

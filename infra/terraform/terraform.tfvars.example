@@ -1,11 +1,17 @@
 # Copy this file to terraform.tfvars (gitignored) and fill in your Proxmox values.
-# NEVER commit terraform.tfvars or *.tfstate files!
-# Generate an API token on your Proxmox host:
-#   pveum user token add root@pam terraform-wiki --privsep=0
+# NEVER commit terraform.tfvars, *.tfstate files, or secrets.
+#
+# Create a least-privilege API token. Do NOT use --privsep=0 root tokens:
+#   pveum role add TerraformLolobase -privs "VM.Allocate,VM.Audit,VM.Config.CPU,VM.Config.Disk,VM.Config.Memory,VM.Config.Network,VM.Config.Options,VM.PowerMgmt,Datastore.AllocateSpace,Datastore.Audit,SDN.Use"
+#   pveum user add terraform-wiki@pve
+#   pveum acl modify / --users terraform-wiki@pve --roles TerraformLolobase
+#   pveum user token add terraform-wiki@pve terraform --privsep=1
+# Supply the token via TF_VAR_proxmox_api_token or a secret manager, not git.
 
 proxmox_endpoint  = "https://192.168.1.100:8006/"
-proxmox_insecure  = true
-proxmox_api_token = "root@pam!terraform-wiki=REPLACE_WITH_YOUR_PROXMOX_TOKEN_UUID"
+# Set false once your Proxmox API uses a trusted TLS certificate (recommended).
+proxmox_insecure  = false
+proxmox_api_token = "terraform-wiki@pve!terraform=REPLACE_WITH_YOUR_PROXMOX_TOKEN_UUID"
 
 proxmox_node   = "pve"
 ct_id          = 132
@@ -21,3 +27,36 @@ ct_template_id = "local:vztmpl/debian-12-standard_12.12-1_amd64.tar.zst"
 ct_ipv4_address = "dhcp"
 ct_ipv4_gateway = "192.168.1.1"
 ct_mac_address  = ""
+
+# OS/app bootstrap (provision-app-host.sh creates wiki user, Node >=22.15, pnpm)
+provision_postgres     = true
+wiki_node_major        = 22
+wiki_port              = 3000
+ssh_allowed_source     = "192.168.1.0/24"
+app_allowed_source     = "192.168.1.0/24"
+# Empty blocks external PostgreSQL. Set to the app host CIDR only if PostgreSQL
+# is accessed from a separate host; local app access uses loopback.
+postgres_allowed_source = ""
+
+# Encrypted storage: put ct_datastore on LUKS-encrypted storage or encrypted ZFS.
+# Set ct_datastore_encrypted=true after attesting the datastore is encrypted.
+# enable enforce_encrypted_storage=true in production to fail plans otherwise.
+ct_datastore_encrypted    = false
+enforce_encrypted_storage = false
+
+# PostgreSQL + pgvector provisioning inside the LXC container.
+# Fill postgres_db_password with a URL-safe secret (>= 12 chars), or override via
+# TF_VAR_postgres_db_password / your secret manager. Never commit terraform.tfvars.
+# Terraform state contains this secret: use an encrypted remote backend.
+postgres_db_name               = "lolobase"
+postgres_db_user               = "lolobase"
+postgres_db_password           = "REPLACE_WITH_URL_SAFE_SECRET_AT_LEAST_12_CHARS"
+postgres_backup_retention_days = 14
+# Optional mounted off-host directory for an additional backup copy.
+postgres_backup_offhost_dir    = ""
+# Default only written when /etc/wiki-kb/env has no PG_SSL_MODE yet.
+# For remote/managed PostgreSQL use "require" or "verify-full".
+postgres_ssl_mode              = "disable"
+
+ct_ssh_user             = "root"
+ct_ssh_private_key_path = ""
