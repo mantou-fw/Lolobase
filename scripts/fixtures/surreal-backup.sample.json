@@ -1,0 +1,332 @@
+{
+  "formatVersion": 3,
+  "exportedAt": "2026-12-22T00:00:00.000Z",
+  "workspaceSlug": "migration-fixture",
+  "settings": {
+    "siteTitle": "Migration Fixture",
+    "siteDescription": "Fixture workspace migrated from SurrealDB backup",
+    "homePath": "home",
+    "showDraftsInSidebar": true,
+    "requireApprovalForEdits": false,
+    "updatedAt": "2026-12-22T00:00:00.000Z"
+  },
+  "workspaces": [
+    {
+      "id": "workspace:migration-fixture",
+      "slug": "migration-fixture",
+      "name": "Migration Fixture",
+      "description": "Fixture workspace migrated from SurrealDB backup",
+      "icon": "🧪",
+      "homePath": "home",
+      "showDraftsInSidebar": true,
+      "requireApprovalForEdits": false,
+      "isDefault": false,
+      "createdAt": "2026-12-22T00:00:00.000Z",
+      "updatedAt": "2026-12-22T00:00:00.000Z"
+    }
+  ],
+  "roles": [
+    {
+      "id": "role:fixture-role",
+      "slug": "fixture-role",
+      "name": "Fixture Role",
+      "description": "Custom role from SurrealDB",
+      "permissions": ["pages:read", "notes:write"],
+      "pageRules": [],
+      "isSystem": false,
+      "createdAt": "2026-12-22T00:00:00.000Z",
+      "updatedAt": "2026-12-22T00:00:00.000Z"
+    }
+  ],
+  "users": [
+    {
+      "id": "user:fixture-user",
+      "workspaceId": "migration-fixture",
+      "email": "fixture-user@example.com",
+      "name": "Fixture User",
+      "role": "fixture-role",
+      "passwordHash": "scrypt$fixture$hash",
+      "avatarColor": "#0ea5e9",
+      "createdAt": "2026-12-22T00:00:00.000Z",
+      "updatedAt": "2026-12-22T00:00:00.000Z"
+    }
+  ],
+  "folders": [
+    {
+      "id": "folder:migration-guides",
+      "workspaceId": "migration-fixture",
+      "path": "guides",
+      "label": "Guides",
+      "icon": "📘",
+      "createdAt": "2026-12-22T00:00:00.000Z",
+      "updatedAt": "2026-12-22T00:00:00.000Z"
+    }
+  ],
+  "pages": [
+    {
+      "id": "page:migration-home",
+      "workspaceId": "migration-fixture",
+      "path": "home",
+      "title": "Migration Home",
+      "description": "Home page for migration fixture",
+      "icon": "🏠",
+      "content": "# Migration Home\n\nWelcome to the fixture workspace. See [[guide]] and [[missing/page]].",
+      "tags": ["welcome", "fixture"],
+      "publishState": "published",
+      "isPinned": true,
+      "isLocked": false,
+      "outboundTargets": ["guide", "missing/page"],
+      "createdAt": "2026-12-22T00:00:00.000Z",
+      "updatedAt": "2026-12-22T00:05:00.000Z"
+    },
+    {
+      "id": "page:migration-guide",
+      "workspaceId": "migration-fixture",
+      "path": "guide",
+      "title": "Migration Guide",
+      "description": "Guide page for migration fixture",
+      "icon": "🧭",
+      "content": "# Migration Guide\n\nThis guide links back to [[home]].",
+      "tags": ["fixture", "guide"],
+      "publishState": "published",
+      "isPinned": false,
+      "isLocked": false,
+      "outboundTargets": ["home"],
+      "createdAt": "2026-12-22T00:01:00.000Z",
+      "updatedAt": "2026-12-22T00:06:00.000Z"
+    }
+  ],
+  "versions": [
+    {
+      "id": "page_version:home-v1",
+      "workspaceId": "migration-fixture",
+      "pageId": "page:migration-home",
+      "versionNumber": 1,
+      "action": "created",
+      "path": "home",
+      "title": "Migration Home",
+      "description": "Home page for migration fixture",
+      "content": "# Migration Home\n\nWelcome to the fixture workspace.",
+      "tags": ["welcome", "fixture"],
+      "reason": "Initial version",
+      "createdAt": "2026-12-22T00:00:00.000Z"
+    },
+    {
+      "id": "page_version:home-v2",
+      "workspaceId": "migration-fixture",
+      "pageId": "page:migration-home",
+      "versionNumber": 2,
+      "action": "updated",
+      "path": "home",
+      "title": "Migration Home",
+      "description": "Home page for migration fixture",
+      "content": "# Migration Home\n\nWelcome to the fixture workspace. See [[guide]] and [[missing/page]].",
+      "tags": ["welcome", "fixture"],
+      "reason": "Added links",
+      "createdAt": "2026-12-22T00:05:00.000Z"
+    },
+    {
+      "id": "page_version:guide-v1",
+      "workspaceId": "migration-fixture",
+      "pageId": "page:migration-guide",
+      "versionNumber": 1,
+      "action": "created",
+      "path": "guide",
+      "title": "Migration Guide",
+      "description": "Guide page for migration fixture",
+      "content": "# Migration Guide\n\nThis guide links back to [[home]].",
+      "tags": ["fixture", "guide"],
+      "reason": "Initial version",
+      "createdAt": "2026-12-22T00:01:00.000Z"
+    }
+  ],
+  "comments": [
+    {
+      "id": "page_comment:fixture-root",
+      "workspaceId": "migration-fixture",
+      "pageId": "page:migration-home",
+      "parentId": null,
+      "authorId": "user:fixture-user",
+      "authorName": "Fixture User",
+      "body": "Root migrated comment",
+      "quoteText": "Welcome",
+      "sectionId": "sec-welcome",
+      "isResolved": false,
+      "createdAt": "2026-12-22T00:02:00.000Z",
+      "updatedAt": "2026-12-22T00:02:00.000Z"
+    },
+    {
+      "id": "page_comment:fixture-reply",
+      "workspaceId": "migration-fixture",
+      "pageId": "page:migration-home",
+      "parentId": "page_comment:fixture-root",
+      "authorId": "user:fixture-user",
+      "authorName": "Fixture User",
+      "body": "Reply migrated comment",
+      "quoteText": "",
+      "sectionId": "",
+      "isResolved": false,
+      "createdAt": "2026-12-22T00:03:00.000Z",
+      "updatedAt": "2026-12-22T00:03:00.000Z"
+    }
+  ],
+  "approvals": [
+    {
+      "id": "edit_proposal:fixture-proposal",
+      "workspaceId": "migration-fixture",
+      "pageId": "page:migration-home",
+      "pagePath": "home",
+      "baseVersionNumber": 2,
+      "proposedTitle": "Migration Home Proposed",
+      "proposedDescription": "Proposed description",
+      "proposedIcon": "🏠",
+      "proposedContent": "# Migration Home\n\nProposed content.",
+      "proposedTags": ["fixture"],
+      "proposedPublishState": "published",
+      "reason": "Fixture approval",
+      "status": "pending",
+      "authorId": "user:fixture-user",
+      "authorName": "Fixture User",
+      "createdAt": "2026-12-22T00:04:00.000Z"
+    }
+  ],
+  "assets": [
+    {
+      "id": "asset:fixture-diagram",
+      "workspaceId": "migration-fixture",
+      "fileName": "fixture-diagram.png",
+      "storedName": "fixture-stored-diagram.png",
+      "mimeType": "image/png",
+      "kind": "image",
+      "sizeBytes": 12345,
+      "createdAt": "2026-12-22T00:04:30.000Z"
+    }
+  ],
+  "drawings": [
+    {
+      "id": "drawing:fixture-sketch",
+      "workspaceId": "migration-fixture",
+      "title": "Fixture Sketch",
+      "description": "Migrated Excalidraw drawing",
+      "canvasData": {
+        "type": "excalidraw",
+        "version": 2,
+        "source": "fixture",
+        "elements": [
+          {
+            "id": "rect-1",
+            "type": "rectangle",
+            "x": 10,
+            "y": 20,
+            "width": 120,
+            "height": 60,
+            "strokeColor": "#3b82f6",
+            "backgroundColor": "transparent",
+            "strokeWidth": 2,
+            "opacity": 100
+          }
+        ],
+        "appState": { "viewBackgroundColor": "transparent", "gridSize": 20 }
+      },
+      "elementCount": 1,
+      "createdBy": "Fixture User",
+      "createdAt": "2026-12-22T00:05:00.000Z",
+      "updatedAt": "2026-12-22T00:05:00.000Z"
+    }
+  ],
+  "notes": [
+    {
+      "id": "note:fixture-note",
+      "workspaceId": "migration-fixture",
+      "title": "Fixture Note",
+      "content": "# Fixture Note\n- [ ] Migrate me\nUniqueFixtureNeedle",
+      "tags": ["fixture", "notes"],
+      "color": "amber",
+      "isPinned": true,
+      "isArchived": false,
+      "isDaily": false,
+      "dailyDate": "",
+      "linkedPagePath": "guide",
+      "authorId": "user:fixture-user",
+      "authorName": "Fixture User",
+      "createdAt": "2026-12-22T00:06:00.000Z",
+      "updatedAt": "2026-12-22T00:06:00.000Z"
+    }
+  ],
+  "kanbanBoards": [
+    {
+      "id": "kanban_board:fixture-board",
+      "workspaceId": "migration-fixture",
+      "title": "Fixture Board",
+      "description": "Migrated Kanban board",
+      "icon": "🗂️",
+      "columns": [
+        { "id": "todo", "title": "To Do", "color": "sky", "wipLimit": 0, "position": 0 },
+        { "id": "doing", "title": "Doing", "color": "amber", "wipLimit": 2, "position": 1 }
+      ],
+      "isDefault": true,
+      "createdBy": "Fixture User",
+      "createdAt": "2026-12-22T00:07:00.000Z",
+      "updatedAt": "2026-12-22T00:07:00.000Z"
+    }
+  ],
+  "kanbanTasks": [
+    {
+      "id": "kanban_task:fixture-task-1",
+      "workspaceId": "migration-fixture",
+      "boardId": "kanban_board:fixture-board",
+      "columnId": "todo",
+      "position": 1000,
+      "title": "Fixture Task One",
+      "description": "Migrated task one",
+      "priority": "high",
+      "dueDate": "2026-12-31",
+      "tags": ["fixture", "task"],
+      "assigneeId": "user:fixture-user",
+      "assigneeName": "Fixture User",
+      "checklist": [{ "id": "c1", "text": "Check migrated task", "done": false }],
+      "linkedPagePath": "guide",
+      "linkedNoteId": "note:fixture-note",
+      "createdBy": "Fixture User",
+      "createdAt": "2026-12-22T00:08:00.000Z",
+      "updatedAt": "2026-12-22T00:08:00.000Z"
+    },
+    {
+      "id": "kanban_task:fixture-task-2",
+      "workspaceId": "migration-fixture",
+      "boardId": "kanban_board:fixture-board",
+      "columnId": "doing",
+      "position": 1000,
+      "title": "Fixture Task Two",
+      "description": "Migrated task two",
+      "priority": "medium",
+      "dueDate": "",
+      "tags": ["fixture"],
+      "assigneeId": "",
+      "assigneeName": "",
+      "checklist": [],
+      "linkedPagePath": "",
+      "linkedNoteId": "",
+      "createdBy": "Fixture User",
+      "createdAt": "2026-12-22T00:09:00.000Z",
+      "updatedAt": "2026-12-22T00:09:00.000Z"
+    }
+  ],
+  "mcpTokens": [
+    {
+      "id": "mcp_token:fixture-token",
+      "workspaceId": "migration-fixture",
+      "userId": "user:fixture-user",
+      "ownerName": "Fixture User",
+      "name": "Fixture MCP Token",
+      "tokenHash": "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+      "keyPrefix": "wkb_fixt",
+      "keyTail": "2026",
+      "scopes": ["mcp:read", "pages:read"],
+      "expiresAt": "2027-12-22T00:00:00.000Z",
+      "lastUsedAt": null,
+      "isRevoked": false,
+      "createdAt": "2026-12-22T00:10:00.000Z"
+    }
+  ]
+}
