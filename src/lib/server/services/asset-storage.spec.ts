@@ -45,6 +45,9 @@ class FakeS3ObjectStore implements ObjectStore {
 	objects = new Map<string, { bytes: Buffer; contentType?: string }>();
 	putCalls: Array<{ key: string; contentType?: string }> = [];
 	deleteCalls: string[] = [];
+	copyDelayMs = 0;
+	activeCopies = 0;
+	maxConcurrentCopies = 0;
 	async put(key: string, bytes: Buffer, options: { contentType?: string } = {}) {
 		this.putCalls.push({ key, contentType: options.contentType });
 		this.objects.set(key, { bytes: Buffer.from(bytes), contentType: options.contentType });
@@ -63,12 +66,21 @@ class FakeS3ObjectStore implements ObjectStore {
 		};
 	}
 	async copy(sourceKey: string, destKey: string, options: { contentType?: string } = {}) {
-		const source = this.objects.get(sourceKey);
-		if (!source) throw new Error('Source object not found');
-		this.objects.set(destKey, {
-			bytes: Buffer.from(source.bytes),
-			contentType: options.contentType ?? source.contentType
-		});
+		this.activeCopies += 1;
+		this.maxConcurrentCopies = Math.max(this.maxConcurrentCopies, this.activeCopies);
+		try {
+			if (this.copyDelayMs > 0) {
+				await new Promise((resolve) => setTimeout(resolve, this.copyDelayMs));
+			}
+			const source = this.objects.get(sourceKey);
+			if (!source) throw new Error('Source object not found');
+			this.objects.set(destKey, {
+				bytes: Buffer.from(source.bytes),
+				contentType: options.contentType ?? source.contentType
+			});
+		} finally {
+			this.activeCopies -= 1;
+		}
 	}
 	async delete(key: string) {
 		this.deleteCalls.push(key);
@@ -323,6 +335,43 @@ describe.skipIf(!hasTestDatabaseUrl())('E17 ObjectStore + two-phase asset lifecy
 
 			// Cross-workspace reads/completes cannot see the asset.
 			expect(await readAssetBinary(initiated.assetId, 'other-workspace')).toBeNull();
+		} finally {
+			setObjectStoreForTests(null);
+		}
+	});
+
+	it('serializes concurrent duplicate complete calls for one pending upload (all idempotent)', async () => {
+		const fake = new FakeS3ObjectStore();
+		fake.copyDelayMs = 40;
+		setObjectStoreForTests(fake);
+		try {
+			const bytes = Buffer.from(PNG);
+			const initiated = await initiateAssetUpload(
+				{ fileName: 'race.png', mimeType: 'image/png', sizeBytes: bytes.byteLength },
+				'default'
+			);
+			await fake.put(initiated.objectKey, bytes, { contentType: 'image/png' });
+			const results = await Promise.all([
+				completeAssetUpload(initiated.assetId, 'default'),
+				completeAssetUpload(initiated.assetId, 'default'),
+				completeAssetUpload(initiated.assetId, 'default')
+			]);
+			expect(results.map((result) => result.id)).toEqual([
+				initiated.assetId,
+				initiated.assetId,
+				initiated.assetId
+			]);
+			// The advisory lock lets exactly one caller perform the S3 work; the
+			// others observe status='ready' and return without copying.
+			expect(fake.maxConcurrentCopies).toBe(1);
+			const rows = await getPool().query<{ status: string }>(
+				'SELECT status FROM assets WHERE id = $1',
+				[initiated.assetId]
+			);
+			expect(rows.rows).toHaveLength(1);
+			expect(rows.rows[0]?.status).toBe('ready');
+			expect(fake.objects.has(initiated.formalKey)).toBe(true);
+			expect(fake.objects.has(initiated.objectKey)).toBe(false);
 		} finally {
 			setObjectStoreForTests(null);
 		}

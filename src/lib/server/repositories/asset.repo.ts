@@ -217,7 +217,9 @@ export async function markAssetReady(
 			etag: input.etag,
 			readyAt: new Date()
 		})
-		.where(and(eq(assets.workspaceId, wsUuid), eq(assets.id, assetId)))
+		.where(
+			and(eq(assets.workspaceId, wsUuid), eq(assets.id, assetId), eq(assets.status, 'pending'))
+		)
 		.returning();
 	return updated ? mapRowToAssetRow(updated, workspaceId) : null;
 }

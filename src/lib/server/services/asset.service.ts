@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import {
 	classifyAssetKind,
 	isAllowedAssetMime,
@@ -411,55 +411,81 @@ export async function completeAssetUpload(
 	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<AssetItem> {
 	if (!isValidUuid(assetId)) throw new AssetStorageError('Asset not found');
-	const row = await findAssetById(assetId, workspaceSlug);
-	if (!row) throw new AssetStorageError('Asset not found');
-	if (row.status === 'ready') return toPublicAsset(row);
-	if (row.status !== 'pending') {
-		throw new AssetStorageError(`Upload cannot be completed from status "${row.status}"`);
+	const initial = await findAssetById(assetId, workspaceSlug);
+	if (!initial) throw new AssetStorageError('Asset not found');
+	if (initial.status === 'ready') return toPublicAsset(initial);
+	if (initial.status !== 'pending') {
+		throw new AssetStorageError(`Upload cannot be completed from status "${initial.status}"`);
 	}
-	const identity = await withTenantAssetContext((executor) =>
-		resolveWorkspaceIdentity(executor, workspaceSlug)
-	);
-	const orgId = row.organizationId || identity.organizationId;
-	const tmpKey = temporaryAssetKey({ orgId, workspaceId: identity.workspaceId, assetId });
-	const finalKey = formalAssetKey({ orgId, workspaceId: identity.workspaceId, assetId });
-	const store = storeForDriver(row.driver);
-	const head = await store.head(tmpKey);
-	if (!head) throw new AssetStorageError('Uploaded object was not found');
-	if (head.size <= 0 || head.size > MAX_ASSET_BYTES) {
-		throw new AssetStorageError('Uploaded object size is invalid');
-	}
-	const bytes = await store.get(tmpKey);
-	if (!bytes || bytes.byteLength <= 0) {
-		throw new AssetStorageError('Uploaded object is empty');
-	}
-	if (bytes.byteLength > MAX_ASSET_BYTES) {
-		throw new AssetStorageError('File exceeds the 15 MB upload limit');
-	}
-	const declaredForSniff =
-		row.mimeType === 'application/octet-stream' ? '' : row.mimeType;
-	const mimeType = resolveUploadMime(declaredForSniff, row.fileName, bytes);
-	const sha256 = sha256Hex(bytes);
-	await store.copy(tmpKey, finalKey, { contentType: mimeType });
-	const finalHead = await store.head(finalKey);
-	if (!finalHead || finalHead.size !== bytes.byteLength) {
-		throw new AssetStorageError('Stored object verification failed');
-	}
-	const updated = await markAssetReady(assetId, workspaceSlug, {
-		driver: store.driver,
-		objectKey: finalKey,
-		mimeType,
-		sizeBytes: bytes.byteLength,
-		sha256,
-		etag: finalHead.etag ?? null
+
+	// Serialize the whole complete sequence per asset with a transaction-scoped
+	// PostgreSQL advisory lock. The lock lives in the database, so it also
+	// covers concurrent requests handled by other app instances/processes; the
+	// re-read below makes every waiter after the first observe `ready` and
+	// return the same row instead of racing on (and deleting) the temporary
+	// object. The formal object is still written before the DB row turns ready.
+	const completed = await withTx(async (tx) => {
+		await tx.execute(
+			sql`SELECT pg_advisory_xact_lock(hashtextextended('asset.complete:' || ${assetId}::text, 0))`
+		);
+		const row = await findAssetById(assetId, workspaceSlug);
+		if (!row) throw new AssetStorageError('Asset not found');
+		if (row.status === 'ready') {
+			return { asset: toPublicAsset(row), store: null, tmpKey: null };
+		}
+		if (row.status !== 'pending') {
+			throw new AssetStorageError(`Upload cannot be completed from status "${row.status}"`);
+		}
+		const identity = await resolveWorkspaceIdentity(tx, workspaceSlug);
+		const orgId = row.organizationId || identity.organizationId;
+		const tmpKey = temporaryAssetKey({ orgId, workspaceId: identity.workspaceId, assetId });
+		const finalKey = formalAssetKey({ orgId, workspaceId: identity.workspaceId, assetId });
+		const store = storeForDriver(row.driver);
+		const head = await store.head(tmpKey);
+		if (!head) throw new AssetStorageError('Uploaded object was not found');
+		if (head.size <= 0 || head.size > MAX_ASSET_BYTES) {
+			throw new AssetStorageError('Uploaded object size is invalid');
+		}
+		const bytes = await store.get(tmpKey);
+		if (!bytes || bytes.byteLength <= 0) {
+			throw new AssetStorageError('Uploaded object is empty');
+		}
+		if (bytes.byteLength > MAX_ASSET_BYTES) {
+			throw new AssetStorageError('File exceeds the 15 MB upload limit');
+		}
+		const declaredForSniff = row.mimeType === 'application/octet-stream' ? '' : row.mimeType;
+		const mimeType = resolveUploadMime(declaredForSniff, row.fileName, bytes);
+		const sha256 = sha256Hex(bytes);
+		await store.copy(tmpKey, finalKey, { contentType: mimeType });
+		const finalHead = await store.head(finalKey);
+		if (!finalHead || finalHead.size !== bytes.byteLength) {
+			throw new AssetStorageError('Stored object verification failed');
+		}
+		const updated = await markAssetReady(assetId, workspaceSlug, {
+			driver: store.driver,
+			objectKey: finalKey,
+			mimeType,
+			sizeBytes: bytes.byteLength,
+			sha256,
+			etag: finalHead.etag ?? null
+		});
+		if (!updated) {
+			const latest = await findAssetById(assetId, workspaceSlug);
+			if (latest?.status === 'ready') {
+				return { asset: toPublicAsset(latest), store: null, tmpKey: null };
+			}
+			throw new AssetStorageError('Asset not found');
+		}
+		return { asset: toPublicAsset(updated), store, tmpKey };
 	});
-	if (!updated) throw new AssetStorageError('Asset not found');
-	try {
-		await store.delete(tmpKey);
-	} catch {
-		// Reconcile will purge leftover tmp objects.
+	if (completed.store && completed.tmpKey) {
+		try {
+			await completed.store.delete(completed.tmpKey);
+		} catch {
+			// Reconcile will purge leftover tmp objects.
+		}
 	}
-	return toPublicAsset(updated);
+	return completed.asset;
 }
 
 export async function abortAssetUpload(
