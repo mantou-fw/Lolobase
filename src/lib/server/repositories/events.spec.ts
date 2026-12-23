@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { getPool } from '../db/client.js';
 import { runWithTenantContext } from '../db/tenant-context.js';
@@ -126,5 +127,98 @@ describe.skipIf(!hasTestDatabaseUrl())('F4 unified events table', () => {
 		);
 		expect(visible.rows).toHaveLength(0);
 		expect(ws.rows[0]?.id).toBeTruthy();
+	});
+
+	it('strips nested/forwarded/separator-variant IP metadata at record time', async () => {
+		const created = await recordEvent({
+			workspaceSlug: 'default',
+			type: 'copy_markdown',
+			actorKind: 'human',
+			meta: {
+				ip: '198.51.100.77',
+				'client-ip': '198.51.100.78',
+				forwarded: '192.0.2.1',
+				nested: {
+					ip: '203.0.113.44',
+					deeper: { 'x-forwarded-for': '192.0.2.99', keep: 'yes' },
+					list: [{ ip_address: '198.51.100.1' }, 'ok'],
+					bracketed: '[::1]',
+					mapped: '::ffff:192.0.2.5'
+				},
+				safe: 'value'
+			}
+		});
+		const stored = await getPool().query<{ meta: Record<string, unknown> }>(
+			'SELECT meta FROM events WHERE id = $1',
+			[created.id]
+		);
+		const meta = stored.rows[0]?.meta ?? {};
+		const serialized = JSON.stringify(meta);
+		expect(serialized).not.toMatch(/198\.51\.100|203\.0\.113|192\.0\.2|::ffff:/);
+		expect(meta.safe).toBe('value');
+		expect(meta.nested).toEqual({
+			deeper: { keep: 'yes' },
+			list: [{}, 'ok']
+		});
+	});
+
+	it('repairs raw IPs copied by the legacy docs_events backfill', async () => {
+		const legacyId = randomUUID();
+		const orgId = DEFAULT_ORGANIZATION_ID;
+		const [workspace] = (
+			await getPool().query<{ id: string }>(`SELECT id FROM workspaces WHERE slug = 'default' LIMIT 1`)
+		).rows;
+		await getPool().query(
+			`INSERT INTO docs_events (id, workspace_id, event_type, page_path, metadata, organization_id)
+			 VALUES ($1, $2, 'copy_markdown', 'legacy-page',
+			         '{"ip":"198.51.100.99","nested":{"x-forwarded-for":"203.0.113.9"},"safe":"kept"}'::jsonb, $3)`,
+			[legacyId, workspace?.id, orgId]
+		);
+		// Simulate the pre-0017 upgrade state: 0012 copied metadata verbatim and
+		// the insert-time sanitizer did not exist yet.
+		await getPool().query('ALTER TABLE events DISABLE TRIGGER trg_events_sanitize_meta');
+		try {
+			await getPool().query(
+				`INSERT INTO events (id, organization_id, workspace_id, type, actor_kind, actor_id, path, meta, created_at)
+				 SELECT md5('docs_events:' || e.id::text)::uuid, e.organization_id, e.workspace_id,
+				        e.event_type, 'human', NULL, coalesce(e.page_path, ''),
+				        coalesce(e.metadata, '{}'::jsonb), e.created_at
+				 FROM docs_events e WHERE e.id = $1
+				 ON CONFLICT (id) DO NOTHING`,
+				[legacyId]
+			);
+		} finally {
+			await getPool().query('ALTER TABLE events ENABLE TRIGGER trg_events_sanitize_meta');
+		}
+		const eventId = (await getPool().query<{ id: string }>(
+			`SELECT id FROM events WHERE id = md5('docs_events:' || $1::text)::uuid`,
+			[legacyId]
+		)).rows[0]?.id;
+		expect(eventId).toBeTruthy();
+		const before = await getPool().query<{ meta: Record<string, unknown> }>(
+			'SELECT meta FROM events WHERE id = $1',
+			[eventId]
+		);
+		expect(JSON.stringify(before.rows[0]?.meta)).toContain('198.51.100.99');
+
+		// The exact 0017 repair: force-RLS has no UPDATE policy, so the owner
+		// disables RLS for the one-shot cleanup and restores it immediately.
+		await getPool().query('ALTER TABLE events DISABLE ROW LEVEL SECURITY');
+		try {
+			await getPool().query(
+				`UPDATE events SET meta = lolobase_sanitize_event_meta(meta)
+				 WHERE id = $1 AND meta <> lolobase_sanitize_event_meta(meta)`,
+				[eventId]
+			);
+		} finally {
+			await getPool().query('ALTER TABLE events ENABLE ROW LEVEL SECURITY');
+			await getPool().query('ALTER TABLE events FORCE ROW LEVEL SECURITY');
+		}
+		const after = await getPool().query<{ meta: Record<string, unknown> }>(
+			'SELECT meta FROM events WHERE id = $1',
+			[eventId]
+		);
+		expect(JSON.stringify(after.rows[0]?.meta)).not.toMatch(/198\.51\.100|203\.0\.113/);
+		expect(after.rows[0]?.meta.safe).toBe('kept');
 	});
 });

@@ -37,32 +37,39 @@ const ALLOWED_ACTOR_KINDS = new Set<EventActorKind>(['human', 'ai_agent', 'bot',
 import { runWithTenantContext } from '../db/tenant-context.js';
 
 const IPV4_RE = /^\s*(?:\d{1,3}\.){3}\d{1,3}\s*$/;
-const IPV6ISH_RE = /^[0-9a-fA-F:]{2,39}$/;
+const IPV6ISH_RE = /^\[?[0-9a-fA-F:.]{2,45}\]?$/;
+/** Key names compared after removing separators, so ip/ip-address/client_ip all match. */
 const IP_VALUE_KEYS = new Set([
 	'ip',
-	'ip_address',
 	'ipaddress',
-	'client_ip',
 	'clientip',
-	'remote_address',
-	'remoteaddr',
-	'x-forwarded-for',
-	'x_forwarded_for'
+	'remoteaddress',
+	'xforwardedfor',
+	'forwardedfor',
+	'forwarded'
 ]);
 
 function isRawIpKey(key: string): boolean {
 	const lower = key.toLowerCase();
+	const normalized = lower.replace(/[\s._-]/g, '');
 	return (
-		IP_VALUE_KEYS.has(lower) ||
+		IP_VALUE_KEYS.has(normalized) ||
 		lower.includes('rawip') ||
 		lower.includes('raw_ip') ||
-		lower.includes('forwarded') ||
-		lower === 'remoteaddr'
+		lower.includes('forwarded')
 	);
 }
 
 function isRawIpValue(value: string): boolean {
-	return IPV4_RE.test(value) || (value.includes(':') && IPV6ISH_RE.test(value));
+	const trimmed = value.trim().replace(/^\[|\]$/g, '');
+	if (IPV4_RE.test(value)) return true;
+	// Require at least two colons (or a compressed `::`) so clock times such as
+	// "12:30:45" are not mistaken for addresses while IPv4-mapped IPv6 is caught.
+	return (
+		trimmed.includes(':') &&
+		IPV6ISH_RE.test(trimmed) &&
+		(trimmed.split(':').length >= 3 || trimmed.includes('::'))
+	);
 }
 
 function sanitizeMetaValue(value: unknown, depth = 0): unknown {
