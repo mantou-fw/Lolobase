@@ -1,5 +1,7 @@
 import { and, eq } from 'drizzle-orm';
 import { getDb } from '../db/bootstrap.js';
+import { withTx } from '../db/client.js';
+import { runWithTenantContext } from '../db/tenant-context.js';
 import { organizations, workspaces } from '../db/schema.js';
 import type { TenantContext } from '../db/tenant-context.js';
 import { DEFAULT_ORGANIZATION_SLUG } from './organization.repo.js';
@@ -67,18 +69,23 @@ export async function resolveTenantContext(input: {
 	let workspaceId: string | undefined;
 	const workspaceSlug = input.workspaceSlug?.trim().toLowerCase();
 	if (workspaceSlug) {
-		const db = await getDb();
-		const [workspace] = await db
-			.select({ id: workspaces.id })
-			.from(workspaces)
-			.where(
-				and(
-					eq(workspaces.organizationId, org.orgId),
-					eq(workspaces.slug, workspaceSlug)
-				)
-			)
-			.limit(1);
-		workspaceId = workspace?.id;
+		workspaceId = await runWithTenantContext(
+			{ orgId: org.orgId, source: org.source },
+			() =>
+				withTx(async (tx) => {
+					const [workspace] = await tx
+						.select({ id: workspaces.id })
+						.from(workspaces)
+						.where(
+							and(
+								eq(workspaces.organizationId, org.orgId),
+								eq(workspaces.slug, workspaceSlug)
+							)
+						)
+						.limit(1);
+					return workspace?.id;
+				})
+		);
 	}
 	return {
 		orgId: org.orgId,

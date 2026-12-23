@@ -39,6 +39,14 @@ Owner: **Dev Bot** (DevOps Bot owns deployment/infra sections).
 - `TenantContext { orgId, workspaceId?, userId?, source? }` lives in `src/lib/server/db/tenant-context.ts`; `withTx()` applies `set_config('app.org_id', orgId, true)` inside the transaction for RLS. Host/URL org resolution is in `src/lib/server/repositories/tenant-resolver.ts`.
 - Native signup/login now writes credential `account` rows and organization membership; native login also verifies Better Auth-created credentials; Better Auth hooks provision workspace membership for new users. SvelteKit `hooks.server.ts` accepts Better Auth session cookies in addition to native tokens.
 
+## PostgreSQL RLS (E16 Part 2)
+
+- Migration `drizzle/0011_phase0_e16_rls.sql` enables and forces RLS on all workspace-scoped tables (`workspaces`, `settings`, `folders`, `pages`, `page_versions`, `page_links`, `tags`, `page_tags`, `comments`, `approvals`, `assets`, `drawings`, `notes`, `kanban_boards`, `kanban_columns`, `kanban_tasks`, `mcp_tokens`, `doc_chunks`, `reader_escalations`, `docs_events`, `search_analytics`, `sessions`, `workspace_members`, `roles`). Policy `tenant_isolation` uses both `USING` and `WITH CHECK` bound to `current_setting('app.org_id', true)::uuid`; global system roles (`organization_id IS NULL`) are read/write-visible to any tenant.
+- App pool connections carry a session-level fallback `app.org_id` = default organization (`DEFAULT_SESSION_ORG_ID`) via libpq `options` for single-org compatibility; `withTx()` overrides it transaction-locally from `TenantContext` (`set_config('app.org_id', ..., true)`).
+- App role requirement: `NOSUPERUSER NOBYPASSRLS` (verified in RLS tests). Better Auth uses a dedicated pool (`getAuthPool`/`authDb`, optional `BETTER_AUTH_DATABASE_URL`) separate from the tenant app pool.
+- Pool options set `hnsw.iterative_scan=relaxed_order` (and migration sets it at DB level when permitted) so pgvector HNSW queries with RLS filters do not under-return.
+- RLS tests: `src/lib/server/db/rls.spec.ts` (policy flags, cross-org reads/writes, unfiltered queries, pgvector iterative scan).
+
 ## In Progress (Phase 0)
 
-- T-20261223-03 (withTx binding), T-20261223-04 (E16 Part 1 auth/org/TenantContext), and T-20261223-07 (F1 pipeline) implemented and verified; remaining Phase 0 tasks (E16.4 RLS, F3/F4, E17 S3, E18 caching) tracked in `company/TASKS.md`.
+- T-20261223-03 (withTx binding), T-20261223-04 (E16 Part 1), T-20261223-05 (E16 Part 2 RLS), and T-20261223-07 (F1 pipeline) implemented and verified; remaining Phase 0 tasks (F3/F4, E17 S3, E18 caching) tracked in `company/TASKS.md`.

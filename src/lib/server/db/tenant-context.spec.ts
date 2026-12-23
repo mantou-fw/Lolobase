@@ -42,17 +42,21 @@ describe.skipIf(!hasTestDatabaseUrl())('TenantContext & organization resolution'
 			`INSERT INTO organizations (name, slug) VALUES ('Acme', 'acme') RETURNING id`
 		);
 		const acmeOrgId = inserted.rows[0]!.id;
-		await insertWorkspace({
-			organizationId: acmeOrgId,
-			slug: 'default',
-			name: 'Acme Default',
-			description: '',
-			icon: '📚',
-			homePath: 'home',
-			showDraftsInSidebar: true,
-			isDefault: true,
-			now: new Date().toISOString()
-		});
+		await runWithTenantContext({ orgId: acmeOrgId, source: 'host' }, () =>
+			withTx(async () => {
+				await insertWorkspace({
+					organizationId: acmeOrgId,
+					slug: 'default',
+					name: 'Acme Default',
+					description: '',
+					icon: '📚',
+					homePath: 'home',
+					showDraftsInSidebar: true,
+					isDefault: true,
+					now: new Date().toISOString()
+				});
+			})
+		);
 
 		const byHost = await resolveTenantContext({
 			hostname: 'acme.docs.example.com',

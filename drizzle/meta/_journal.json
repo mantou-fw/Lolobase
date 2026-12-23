@@ -78,6 +78,13 @@
 			"when": 1798000000000,
 			"tag": "0010_phase0_e16_multitenant_auth",
 			"breakpoints": true
+		},
+		{
+			"idx": 11,
+			"version": "7",
+			"when": 1798000000001,
+			"tag": "0011_phase0_e16_rls",
+			"breakpoints": true
 		}
 	]
 }

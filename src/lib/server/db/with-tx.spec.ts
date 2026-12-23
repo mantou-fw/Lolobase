@@ -43,9 +43,9 @@ describe.skipIf(!hasTestDatabaseUrl())('withTx AsyncLocalStorage connection affi
 			.rows[0]!.pid;
 
 		await withTx(async (tx) => {
-			await tx.execute(sql`SELECT set_config('app.org_id', ${'org-affinity-1'}, true)`);
+			await tx.execute(sql`SELECT set_config('app.org_id', ${DEFAULT_ORGANIZATION_ID}, true)`);
 			const txRow = await readAffinity(tx);
-			expect(txRow.org).toBe('org-affinity-1');
+			expect(txRow.org).toBe(DEFAULT_ORGANIZATION_ID);
 
 			// 1. db proxy (src/lib/server/db/client.ts)
 			const proxyRow = await readAffinity(db);
@@ -76,7 +76,7 @@ describe.skipIf(!hasTestDatabaseUrl())('withTx AsyncLocalStorage connection affi
 					`SELECT pg_backend_pid()::int AS pid, current_setting('app.org_id', true) AS org`
 				);
 				expect(otherRow.rows[0]!.pid).not.toBe(txRow.pid);
-				expect(otherRow.rows[0]!.org ?? '').toBe('');
+				expect(otherRow.rows[0]!.org).toBe(DEFAULT_ORGANIZATION_ID);
 			} finally {
 				other.release();
 			}
@@ -129,7 +129,7 @@ describe.skipIf(!hasTestDatabaseUrl())('withTx AsyncLocalStorage connection affi
 		const innerSlug = 'tx-affinity-inner';
 
 		await withTx(async (tx) => {
-			await tx.execute(sql`SELECT set_config('app.org_id', ${'org-affinity-outer'}, true)`);
+			await tx.execute(sql`SELECT set_config('app.org_id', ${DEFAULT_ORGANIZATION_ID}, true)`);
 			const outerPid = (await readAffinity(tx)).pid;
 			await db.insert(workspaces).values({
 				organizationId: DEFAULT_ORGANIZATION_ID,
@@ -182,9 +182,10 @@ describe.skipIf(!hasTestDatabaseUrl())('withTx AsyncLocalStorage connection affi
 
 	it('binds TenantContext to transaction-local app.org_id', async () => {
 		const orgRow = await readAffinity(db);
-		expect(orgRow.org ?? '').toBe('');
+		expect(orgRow.org).toBe(DEFAULT_ORGANIZATION_ID);
+		const otherOrgId = '00000000-0000-4000-8000-000000000002';
 		const applied = await runWithTenantContext(
-			{ orgId: DEFAULT_ORGANIZATION_ID, source: 'host' },
+			{ orgId: otherOrgId, source: 'host' },
 			() =>
 				withTx(async (tx) => {
 					const result = await tx.execute(
@@ -193,9 +194,9 @@ describe.skipIf(!hasTestDatabaseUrl())('withTx AsyncLocalStorage connection affi
 					return (result.rows as unknown as Array<{ org: string }>)[0]?.org ?? '';
 				})
 		);
-		expect(applied).toBe(DEFAULT_ORGANIZATION_ID);
+		expect(applied).toBe(otherOrgId);
 		const after = await readAffinity(db);
-		expect(after.org ?? '').toBe('');
+		expect(after.org).toBe(DEFAULT_ORGANIZATION_ID);
 	});
 
 	it('outside withTx every executor resolves to the pooled database', async () => {
@@ -206,6 +207,6 @@ describe.skipIf(!hasTestDatabaseUrl())('withTx AsyncLocalStorage connection affi
 		const scopeRow = await readAffinity(scope.db);
 		expect(bootstrapRow.pid).toBe(proxyRow.pid);
 		expect(scopeRow.pid).toBe(proxyRow.pid);
-		expect(proxyRow.org).toBe('');
+		expect(proxyRow.org).toBe(DEFAULT_ORGANIZATION_ID);
 	});
 });

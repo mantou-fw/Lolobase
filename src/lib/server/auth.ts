@@ -4,7 +4,7 @@ import { drizzleAdapter } from 'better-auth/adapters/drizzle';
 import { organization } from 'better-auth/plugins';
 import { sveltekitCookies } from 'better-auth/svelte-kit';
 import { getRequestEvent } from '$app/server';
-import { db } from './db/client.js';
+import { authDb } from './db/client.js';
 import {
 	accounts,
 	authSessions,
@@ -92,7 +92,7 @@ function createBetterAuth() {
 		basePath: '/_api/auth',
 		secret,
 		trustedOrigins: resolveTrustedOrigins(baseUrl),
-		database: drizzleAdapter(db, {
+		database: drizzleAdapter(authDb, {
 			provider: 'pg',
 			schema: {
 				user: users,

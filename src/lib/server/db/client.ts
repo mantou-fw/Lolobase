@@ -22,7 +22,16 @@ interface PgSingletonState {
 	shutdownInstalled: boolean;
 }
 
+interface AuthPgSingletonState {
+	pool: Pool | null;
+	db: Database | null;
+}
+
+const GLOBAL_AUTH_PG_KEY = '__lolobaseAuthPgSingleton' as const;
+
 const GLOBAL_PG_KEY = '__lolobasePgSingleton' as const;
+/** Default organization id used as the pool session fallback for single-tenant compatibility. */
+export const DEFAULT_SESSION_ORG_ID = '00000000-0000-4000-8000-000000000001';
 
 function getSingletonState(): PgSingletonState {
 	const store = globalThis as Record<string, unknown>;
@@ -71,7 +80,11 @@ function buildPoolConfig(): PoolConfig {
 		idleTimeoutMillis: 30_000,
 		connectionTimeoutMillis: 10_000,
 		allowExitOnIdle: true,
-		application_name: 'lolobase'
+		application_name: 'lolobase',
+		// Session-level fallback tenant for single-org self-host compatibility.
+		// Tenant requests override it transaction-locally in withTx() via
+		// set_config('app.org_id', ..., true), and PostgreSQL RLS enforces it.
+		options: `-c app.org_id=${DEFAULT_SESSION_ORG_ID} -c hnsw.iterative_scan=relaxed_order`
 	};
 }
 
@@ -98,6 +111,61 @@ function installShutdownHandlers(state: PgSingletonState): void {
 		process.once(signal, handler);
 	}
 }
+
+function getAuthSingletonState(): AuthPgSingletonState {
+	const store = globalThis as Record<string, unknown>;
+	if (!store[GLOBAL_AUTH_PG_KEY]) {
+		store[GLOBAL_AUTH_PG_KEY] = { pool: null, db: null } satisfies AuthPgSingletonState;
+	}
+	return store[GLOBAL_AUTH_PG_KEY] as AuthPgSingletonState;
+}
+
+function buildAuthPoolConfig(): PoolConfig {
+	const config = getServerConfig();
+	const authDatabaseUrl =
+		process.env.BETTER_AUTH_DATABASE_URL?.trim() || config.databaseUrl;
+	const sslSettings = resolveSslSettings(config.pgSslMode, authDatabaseUrl);
+	return {
+		...sslSettings,
+		max: Math.max(2, Math.min(4, config.pgPoolMax)),
+		idleTimeoutMillis: 30_000,
+		connectionTimeoutMillis: 10_000,
+		allowExitOnIdle: true,
+		application_name: 'lolobase-auth'
+	};
+}
+
+/**
+ * Dedicated Better Auth database pool (separate from the tenant-scoped app
+ * pool). Uses BETTER_AUTH_DATABASE_URL when configured so deployments can run
+ * auth with a dedicated DB role/connection budget.
+ */
+export function getAuthPool(): Pool {
+	const state = getAuthSingletonState();
+	if (state.pool) return state.pool;
+	const pool = new Pool(buildAuthPoolConfig());
+	pool.on('error', (error) => {
+		console.error('[db:auth] Unexpected idle PostgreSQL client error:', error);
+	});
+	state.pool = pool;
+	return pool;
+}
+
+export function getAuthDb(): Database {
+	const state = getAuthSingletonState();
+	if (state.db) return state.db;
+	const dbInstance = drizzle(getAuthPool(), { schema });
+	state.db = dbInstance;
+	return dbInstance;
+}
+
+export const authDb: Database = new Proxy({} as Database, {
+	get(_target, property) {
+		const realDb = getAuthDb();
+		const value = Reflect.get(realDb, property, realDb);
+		return typeof value === 'function' ? value.bind(realDb) : value;
+	}
+});
 
 export function getPool(): Pool {
 	const state = getSingletonState();
@@ -219,7 +287,9 @@ export async function closePool(): Promise<void> {
 	const pool = state.pool;
 	state.pool = null;
 	state.db = null;
-	if (pool) {
-		await pool.end();
-	}
+	const authState = getAuthSingletonState();
+	const authPool = authState.pool;
+	authState.pool = null;
+	authState.db = null;
+	await Promise.all([pool?.end(), authPool?.end()]);
 }
