@@ -66,7 +66,7 @@ describe('F3 canRead authoritative domain policy', () => {
 	it('authenticated members require pages:read, page rules, and pages:manage for private pages', () => {
 		expect(canRead(authenticatedReader(viewer), publicPublished)).toBe(true);
 		expect(canRead(authenticatedReader(viewer), workspacePublished)).toBe(true);
-		expect(canRead(authenticatedReader(viewer), publicDraft)).toBe(true);
+		expect(canRead(authenticatedReader(viewer), publicDraft)).toBe(false);
 		expect(canRead(authenticatedReader(viewer), privatePublished)).toBe(false);
 		expect(canRead(authenticatedReader(admin), privatePublished)).toBe(true);
 		expect(canRead(authenticatedReader(null), publicPublished)).toBe(false);
@@ -91,8 +91,41 @@ describe('F3 canRead authoritative domain policy', () => {
 		expect(canRead(mcpReader(viewer, ['mcp:read']), publicPublished)).toBe(true);
 		expect(canRead(mcpReader(viewer, []), publicPublished)).toBe(false);
 		expect(canRead(mcpReader(viewer, ['pages:read']), publicPublished)).toBe(false);
+		expect(canRead(mcpReader(viewer, ['mcp:read']), publicDraft)).toBe(false);
 		expect(canRead(mcpReader(viewer, ['mcp:read']), privatePublished)).toBe(false);
 		expect(canRead(mcpReader(admin, ['mcp:read']), privatePublished)).toBe(true);
+	});
+
+	it('only roles with pages:write, pages:review, or pages:manage can read draft pages (AMB-1)', () => {
+		const editor = role({ slug: 'editor', permissions: ['pages:read', 'pages:write'] });
+		const reviewer = role({ slug: 'reviewer', permissions: ['pages:read', 'pages:write'] });
+		const reviewOnly = role({
+			slug: 'review-queue',
+			permissions: ['pages:read', 'pages:review' as never]
+		});
+		const publicDraftState = { path: 'guide/draft', visibility: 'public', status: 'draft' };
+		expect(canRead(authenticatedReader(editor), publicDraft)).toBe(true);
+		expect(canRead(authenticatedReader(reviewer), publicDraft)).toBe(true);
+		expect(canRead(authenticatedReader(reviewOnly), publicDraftState)).toBe(true);
+		expect(canRead(authenticatedReader(admin), publicDraft)).toBe(true);
+		expect(canRead(authenticatedReader(viewer), publicDraft)).toBe(false);
+		expect(canRead(mcpReader(editor, ['mcp:read']), publicDraft)).toBe(true);
+		expect(canRead(mcpReader(viewer, ['mcp:read']), publicDraft)).toBe(false);
+		// Private drafts still require pages:manage in addition to draft visibility.
+		expect(
+			canRead(authenticatedReader(editor), {
+				path: 'private/draft',
+				visibility: 'private',
+				publishState: 'draft'
+			})
+		).toBe(false);
+		expect(
+			canRead(authenticatedReader(admin), {
+				path: 'private/draft',
+				visibility: 'private',
+				publishState: 'draft'
+			})
+		).toBe(true);
 	});
 
 	it('internal readers preserve trusted service semantics and tenant mismatches fail closed', () => {
@@ -122,6 +155,7 @@ describe('F3 canRead authoritative domain policy', () => {
 		expect(canViewPage(null, privatePublished)).toBe(false);
 		expect(canViewPage(viewer, privatePublished)).toBe(false);
 		expect(canViewPage(admin, privatePublished)).toBe(true);
-		expect(canViewPage(viewer, publicDraft)).toBe(true);
+		expect(canViewPage(viewer, publicDraft)).toBe(false);
+		expect(canViewPage(admin, publicDraft)).toBe(true);
 	});
 });

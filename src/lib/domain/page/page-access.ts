@@ -1,5 +1,5 @@
 import { canAccessPage, hasPermission } from '../rbac/rbac.policy.js';
-import type { RbacRole } from '../rbac/rbac.types.js';
+import type { Permission, RbacRole } from '../rbac/rbac.types.js';
 
 export type PageVisibilityLike = 'public' | 'workspace' | 'private' | string;
 
@@ -32,6 +32,20 @@ export type Reader =
 	  } & ReaderScope);
 
 export const ANONYMOUS_READER: Reader = { kind: 'anonymous' };
+
+/** Internal/authoring roles allowed to read draft pages (AMB-1 / D-20261223-07). */
+export const DRAFT_READ_PERMISSIONS = ['pages:write', 'pages:review', 'pages:manage'] as const;
+
+function isDraftPage(page: AccessControlledPage): boolean {
+	return (page.publishState ?? page.status) === 'draft';
+}
+
+function canReadDraftWithRole(role: RbacRole | null | undefined): boolean {
+	if (!role) return false;
+	return DRAFT_READ_PERMISSIONS.some((permission) =>
+		hasPermission(role, permission as Permission)
+	);
+}
 
 export function anonymousReader(): Reader {
 	return ANONYMOUS_READER;
@@ -80,6 +94,7 @@ function tenantMatches(reader: Reader, page: AccessControlledPage): boolean {
 function canReadWithRole(role: RbacRole | null | undefined, page: AccessControlledPage): boolean {
 	if (!role) return false;
 	if (!hasPermission(role, 'pages:read')) return false;
+	if (isDraftPage(page) && !canReadDraftWithRole(role)) return false;
 	const visibility = page.visibility;
 	if (visibility !== 'public' && visibility !== 'workspace' && visibility !== 'private') {
 		return false;

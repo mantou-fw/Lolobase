@@ -35,7 +35,12 @@ function canViewPageByVisibility(
 	row: PageRow,
 	role: RbacRole | null | undefined
 ): boolean {
-	return canViewPage(role, { path: row.path, visibility: row.visibility });
+	return canViewPage(role, {
+		path: row.path,
+		visibility: row.visibility,
+		publishState: row.publishState,
+		status: row.publishState
+	});
 }
 
 async function rankPages(
