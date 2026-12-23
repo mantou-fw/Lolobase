@@ -46,3 +46,42 @@ Append-only log of Founder decisions and approved product/technical assumptions.
 - **FACT**: `db` proxy (`src/lib/server/db/client.ts:129-138`), `bootstrap.getDb()` (`src/lib/server/db/bootstrap.ts:195-200`), and `openWorkspaceScope`/`findWorkspaceScope` (`src/lib/server/repositories/workspace-scope.ts:37-51`) all bypass `withTx()`'s `AsyncLocalStorage` and must be fixed before PostgreSQL RLS can work.
 - **FACT**: Loading `/w/<ws>/<path>` reads all public pages + `content` 3×; `/w/<ws>` root reads 4×; `/w/<ws>/_assets/<id>` also calls `listPublicPages` before cache lookup.
 - **FACT**: Additional gaps vs. draft spec discovered during static audit (to track in Phase 1–2): public docs Mermaid is unhydrated on `/w/*`; `Tabs`/`CodeGroup` are static HTML only; OpenAPI try-it-out has a backend proxy (`/_api/openapi/try`) with no frontend UI; snippet variables and per-endpoint OpenAPI URLs do not exist.
+
+### D-20261223-07 — Phase 0 SPEC Ambiguity Resolutions (`AMB-1`–`AMB-8` & Auxiliary Gate 2 Oracles)
+- **Approved by**: Founder (`AMB-2` cross-org denial matrix & `AMB-5` `docs:check` warning severity, via Item 7, 2026-12-23) + Product Bot (remaining oracle clarifications consistent with Gate 1 PRD)
+- **Context**: Resolves all 8 ambiguities (`AMB-1`–`AMB-8`) and 5 auxiliary clarification requests raised in `company/QA-GATE2-PLAN.md` (commit `98164c0`) prior to Gate 2 execution so Dev Bot and QA Bot share identical test oracles.
+- **Resolutions**:
+  1. **`AMB-1` + Manifest-Excluded Pages (`P_excl`) + Two-Layer Auth (`E16.3`)**:
+     - **Public / anonymous channels**: Private, `draft`, `workspace`-visibility, and manifest-excluded (`P_excl`) pages are strictly invisible (HTTP `404` on `/w/*`, `.md`, public assets; absent from `llms.txt`, `llms-full.txt`, `sitemap.xml`, public search, Reader Assistant). Unauthenticated `/_mcp` returns HTTP `401` transport auth with zero tool access (anonymous public `/w/{ws}/mcp` is Phase 1 `E4.1`).
+     - **Authenticated / token-scoped MCP channels**: Visibility is governed strictly by unified `canRead(reader, page)`; callers lacking permission or denied by `page_rules` get non-existent equivalence with zero title/content/existence leak.
+     - **Internal `draft` visibility**: Under `canRead(reader, page)`, `draft` pages are visible only to workspace members with `pages:write`, `pages:review`, or `pages:manage` permissions (`viewer` role MUST NOT see `draft` pages).
+     - **Two-layer authorization (`E16.3`)**: Strict deny — Better Auth organization membership alone NEVER auto-grants access to a workspace's internal pages; an explicit `workspace_members` row is required (missing row -> `404` / denied).
+  2. **`AMB-2` — Cross-Organization Denial Matrix (Founder Approved)**:
+     - **Cross-org non-public HTTP pages / APIs / assets**: MUST return HTTP **`404`** (never `403` and never redirect-to-login for already-authenticated cross-org probes on JSON APIs or HTML pages).
+     - **Org B public published non-excluded docs & referenced public assets**: Remain readable as public docs on Org B's public URLs (including for users logged into Org A), strictly exposing zero private/draft/workspace data and respecting `AMB-3` cache isolation.
+     - **MCP (`/_mcp`)**: Missing, invalid, expired, or revoked Bearer token -> HTTP **`401`** (transport auth). Valid Org A MCP token accessing any Org B non-public resource or cross-org workspace -> returns identical JSON-RPC error / `result.isError: true` ("Resource not found") as a non-existent resource, with zero title/content/existence/membership oracle leak, backed by PostgreSQL RLS returning 0 rows.
+  3. **`AMB-3` — Authenticated Cache-Control Policy (Strict Reading)**:
+     - Any request carrying authenticated session credentials (cookie/Bearer) — including requests to public `.md`, `llms.txt`, `llms-full.txt`, `sitemap.xml` — OR any private response (including `/_api/assets/<id>`) MUST emit `Cache-Control: private, no-store` (plus `Vary: Cookie` on routes serving both anonymous and authenticated callers) and MUST NEVER write to shared L1/L2 caches.
+     - Only unauthenticated public responses emit `Cache-Control: public, max-age=0, must-revalidate` + `ETag` (`s-maxage` added only when CDN mode is explicitly enabled).
+  4. **`AMB-4` — Canonical Unit Test Command**:
+     - CI, Dev, and QA use `pnpm test` (`vitest run`), replacing the erroneous `pnpm test:unit -- --run` wording in `company/SPEC.md` (updated alongside this decision).
+  5. **`AMB-5` — `validate` / `docs:check` Unsupported MDX Component Reporting (Founder Approved)**:
+     - Included in Phase 0 (`T-20261223-07`): `docs-validation.service.ts` / `pnpm docs:check` MUST report unknown non-whitelist MDX components with exact **source line numbers** (excluding protected code fences and HTML comments).
+     - Add `severity: 'error' | 'warning'` to `DocsValidationIssue`. In **Phase 0**, emit `unsupported_component` as a non-blocking **`warning`** (`ok: true`, exit `0`, printing file path, line number, and tag name; provide `--strict` flag to fail with exit `1` on warnings) so legitimate Phase 2 Mintlify components do not falsely break Phase 0 CI. Dangerous HTML/JS (`<script>`, `onerror=`, `javascript:`) remains stripped by sanitizer and fails security tests. Importers remain Phase 2 Out of Scope.
+  6. **`AMB-6` — Physical Organization Table Name**:
+     - Standardize on Better Auth's canonical Drizzle table name (`organization` unless Drizzle schema explicitly maps plural) and record the exact physical table name in `company/ARCHITECTURE.md` (`T-04`) so `T-10` revision bumps and QA `E16-CAT-2` bind identically.
+  7. **`AMB-7` — PostgreSQL + pgvector Image**:
+     - CI and Docker Compose both use `pgvector/pgvector:pg16` (pgvector `>= 0.8.0` supporting `hnsw.iterative_scan`, verified in `T-01`/`T-02` at commit `72a578a`); pin full immutable digest prior to production deploy.
+  8. **`AMB-8` — CDN Mode & S3 CSP Policy**:
+     - CDN mode is **off** by default (`s-maxage` omitted unless explicitly configured).
+     - When `ObjectStore` uses the `s3` driver: HTML routes MUST emit a baseline `Content-Security-Policy` whose `img-src` / `media-src` / `connect-src` allow only the configured S3/CDN origin (never `*` and never adding `unsafe-inline` for scripts). Public `/w/<ws>/_assets/<id>` may either proxy-stream through the app (no S3 origin exposed) or 302 to S3/CDN (with CSP origin configured); Dev documents the chosen mode in `company/ARCHITECTURE.md`.
+  9. **Auxiliary `.md` Endpoint Output (`F1.2.2`)**:
+     - Public `/[...path].md` endpoints MUST serve the unified F1 pipeline's clean plain Markdown (consistent with `llms.txt` and copy-as-markdown, with snippets resolved and unsafe raw HTML stripped, preserving documented URL rewriting). Raw database Markdown remains editor-internal.
+  10. **Auxiliary `pnpm docs:check` Scope**:
+      - Scoped to product docs (`docs/` and workspace docs), NOT internal `company/` governance documents.
+  11. **Auxiliary `/_mcp` & Upload Protection Thresholds (`SPEC.md` NFR `NEG-04` / `R-12`)**:
+      - `/_mcp` is an externally reachable public-allowlisted endpoint subject to NFR bounds (env-configurable with these Phase 0 defaults):
+        - Max request body: **1 MB** (HTTP `413`).
+        - Max JSON-RPC batch size: **20** items per HTTP request (HTTP `400` / JSON-RPC `-32600`), executed with bounded concurrency (**max 4** concurrent DB ops per request to prevent `PG_POOL_MAX` starvation).
+        - Rate limits: **120 req/min per token** (authenticated) and **60 req/min per IP bucket** (unauthenticated/invalid token; never persist raw IP in `events`), returning HTTP `429` with `Retry-After`.
+      - `POST /_api/assets` enforces the `15 MB` cap before full memory buffering.

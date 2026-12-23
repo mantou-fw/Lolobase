@@ -1,15 +1,23 @@
 import type { RequestHandler } from '@sveltejs/kit';
+import { bootstrapDb } from '#lib/server/db/bootstrap.js';
 import { getPool } from '#lib/server/db/client.js';
 
-const DB_CHECK_TIMEOUT_MS = 2_000;
+// Kept slightly below the 4s healthcheck fetch timeout and 5s healthcheck timeout
+// so callers receive a clean 503 response before the probe itself aborts.
+const READINESS_TIMEOUT_MS = 3_500;
 
-async function isDatabaseReachable(): Promise<boolean> {
+async function isDatabaseReady(): Promise<boolean> {
 	let timeout: ReturnType<typeof setTimeout> | undefined;
 	try {
 		await Promise.race([
-			getPool().query('SELECT 1'),
+			(async () => {
+				// Idempotent and memoized once bootstrapped; concurrent probes share the
+				// same in-flight run, and failed runs clear their promise so probes retry.
+				await bootstrapDb();
+				await getPool().query('SELECT 1');
+			})(),
 			new Promise<never>((_resolve, reject) => {
-				timeout = setTimeout(() => reject(new Error('database health check timed out')), DB_CHECK_TIMEOUT_MS);
+				timeout = setTimeout(() => reject(new Error('database readiness check timed out')), READINESS_TIMEOUT_MS);
 			})
 		]);
 		return true;
@@ -21,9 +29,9 @@ async function isDatabaseReachable(): Promise<boolean> {
 }
 
 export const GET: RequestHandler = async () => {
-	const healthy = await isDatabaseReachable();
-	return new Response(JSON.stringify({ status: healthy ? 'ok' : 'degraded' }), {
-		status: healthy ? 200 : 503,
+	const ready = await isDatabaseReady();
+	return new Response(JSON.stringify({ status: ready ? 'ok' : 'degraded' }), {
+		status: ready ? 200 : 503,
 		headers: {
 			'Content-Type': 'application/json',
 			'Cache-Control': 'no-store'
