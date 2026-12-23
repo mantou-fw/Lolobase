@@ -40,6 +40,73 @@ export const githubWebhookRateLimiter = new SlidingWindowRateLimiter({
 	maxBuckets: 1000
 });
 
+function envPositiveInt(name: string, fallback: number): number {
+	const raw = process.env[name]?.trim();
+	if (!raw) return fallback;
+	const parsed = Number.parseInt(raw, 10);
+	return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+export interface McpRouteLimits {
+	maxBodyBytes: number;
+	maxBatchItems: number;
+	maxBatchConcurrency: number;
+	tokenRateLimitPerMinute: number;
+	ipRateLimitPerMinute: number;
+}
+
+/** Env-configurable MCP hardening thresholds (D-20261223-07 defaults). */
+export function resolveMcpRouteLimits(): McpRouteLimits {
+	return {
+		maxBodyBytes: envPositiveInt('MCP_MAX_BODY_BYTES', 1_048_576),
+		maxBatchItems: envPositiveInt('MCP_MAX_BATCH_ITEMS', 20),
+		maxBatchConcurrency: envPositiveInt('MCP_MAX_BATCH_CONCURRENCY', 4),
+		tokenRateLimitPerMinute: envPositiveInt('MCP_TOKEN_RATE_LIMIT_PER_MIN', 120),
+		ipRateLimitPerMinute: envPositiveInt('MCP_IP_RATE_LIMIT_PER_MIN', 60)
+	};
+}
+
+let mcpTokenLimiterKey = '';
+let mcpTokenLimiter = new SlidingWindowRateLimiter({
+	windowMs: ROUTE_RATE_WINDOW_MS,
+	maxRequests: 120,
+	maxBuckets: 2000
+});
+let mcpIpLimiterKey = '';
+let mcpIpLimiter = new SlidingWindowRateLimiter({
+	windowMs: ROUTE_RATE_WINDOW_MS,
+	maxRequests: 60,
+	maxBuckets: 4000
+});
+
+export function getMcpTokenRateLimiter(): SlidingWindowRateLimiter {
+	const maxRequests = resolveMcpRouteLimits().tokenRateLimitPerMinute;
+	const key = `token:${maxRequests}`;
+	if (key !== mcpTokenLimiterKey) {
+		mcpTokenLimiter = new SlidingWindowRateLimiter({
+			windowMs: ROUTE_RATE_WINDOW_MS,
+			maxRequests,
+			maxBuckets: 2000
+		});
+		mcpTokenLimiterKey = key;
+	}
+	return mcpTokenLimiter;
+}
+
+export function getMcpIpRateLimiter(): SlidingWindowRateLimiter {
+	const maxRequests = resolveMcpRouteLimits().ipRateLimitPerMinute;
+	const key = `ip:${maxRequests}`;
+	if (key !== mcpIpLimiterKey) {
+		mcpIpLimiter = new SlidingWindowRateLimiter({
+			windowMs: ROUTE_RATE_WINDOW_MS,
+			maxRequests,
+			maxBuckets: 4000
+		});
+		mcpIpLimiterKey = key;
+	}
+	return mcpIpLimiter;
+}
+
 export function resetRouteRateLimitsForTests(): void {
 	krokiRateLimiter.clear();
 	publicAssetRateLimiter.clear();
@@ -47,4 +114,8 @@ export function resetRouteRateLimitsForTests(): void {
 	readerAskRateLimiter.clear();
 	readerHandoffRateLimiter.clear();
 	githubWebhookRateLimiter.clear();
+	mcpTokenLimiter.clear();
+	mcpIpLimiter.clear();
+	mcpTokenLimiterKey = '';
+	mcpIpLimiterKey = '';
 }

@@ -36,7 +36,7 @@ export interface AuthenticatedMcpContext {
 
 export interface McpAuthFailure {
 	ok: false;
-	status: 401 | 403;
+	status: 401;
 	message: string;
 }
 
@@ -190,13 +190,13 @@ export async function authenticateMcpBearerToken(
 	if (!membership) {
 		return {
 			ok: false,
-			status: 403,
+			status: 401,
 			message: 'Token owner is no longer a member of the token workspace'
 		};
 	}
 	const role = membership.role;
 	if (!hasPermission(role, 'mcp:use')) {
-		return { ok: false, status: 403, message: 'Token owner lacks mcp:use permission' };
+		return { ok: false, status: 401, message: 'Token owner lacks mcp:use permission' };
 	}
 
 	await touchMcpTokenLastUsed(row.id, row.workspaceId);

@@ -77,15 +77,19 @@ async function handleToolCall(
 				content: [{ type: 'text', text: JSON.stringify(data, null, 2) }]
 			};
 		} catch (err) {
-			const message =
-				err instanceof McpToolError
-					? err.message
-					: err instanceof Error
-						? err.message
-						: 'Tool execution failed';
+			if (err instanceof McpToolError) {
+				return {
+					isError: true,
+					content: [{ type: 'text', text: err.message }]
+				};
+			}
+			console.error(
+				'[mcp] tool execution failed:',
+				err instanceof Error ? err.message : 'unknown error'
+			);
 			return {
 				isError: true,
-				content: [{ type: 'text', text: message }]
+				content: [{ type: 'text', text: 'Tool execution failed' }]
 			};
 		}
 	} finally {
@@ -156,11 +160,11 @@ async function handleResourceRead(
 	}
 	const prefix = `wiki://${ctx.workspaceId}/`;
 	if (!uri.startsWith(prefix)) {
-		throw new McpToolError(`Resource URI outside token workspace: ${uri}`);
+		throw new McpToolError('Resource not found');
 	}
 	const pagePath = uri.slice(prefix.length);
 	if (!canAccessPage(ctx.role, 'pages:read', pagePath)) {
-		throw new McpToolError(`Resource not accessible: ${uri}`);
+		throw new McpToolError('Resource not found');
 	}
 	const reader = mcpReader(ctx.role, ctx.token.scopes, {
 		workspaceSlug: ctx.workspaceId,
@@ -168,7 +172,7 @@ async function handleResourceRead(
 	});
 	const page = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role, reader);
 	if (!page) {
-		throw new McpToolError(`Resource not found: ${uri}`);
+		throw new McpToolError('Resource not found');
 	}
 	return {
 		contents: [
@@ -284,7 +288,14 @@ export async function handleMcpRpcMessage(
 			const result = await handleResourceRead(ctx, req.params);
 			return okResponse(id, result);
 		} catch (err) {
-			const message = err instanceof Error ? err.message : 'Unable to read resource';
+			if (!(err instanceof McpToolError)) {
+				console.error(
+					'[mcp] resource read failed:',
+					err instanceof Error ? err.message : 'unknown error'
+				);
+			}
+			const message =
+				err instanceof McpToolError ? err.message : 'Resource not found';
 			return errorResponse(id, -32002, message);
 		}
 	}
