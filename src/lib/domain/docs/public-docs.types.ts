@@ -1,4 +1,8 @@
-import type { DocsManifestBranding, DocsManifestVersion } from './docs-manifest.js';
+import type {
+	DocsManifestBranding,
+	DocsManifestContextualConfig,
+	DocsManifestVersion
+} from './docs-manifest.js';
 
 export interface PublicDocsNavPage {
 	path: string;
@@ -47,6 +51,8 @@ export interface PublicDocsPageData {
 	openapi?: { html: string };
 	versions: DocsManifestVersion[];
 	currentVersionId: string;
+	/** Contextual page-menu configuration resolved from `docs.json` (E4.3.2). */
+	contextual: DocsManifestContextualConfig;
 	etag?: string;
 }
 

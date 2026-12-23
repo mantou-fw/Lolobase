@@ -3,7 +3,11 @@ import type { Handle } from '@sveltejs/kit/hooks';
 import { AUTH_COOKIE_NAME } from '#lib/server/security/auth-guard.js';
 import { WORKSPACE_COOKIE_NAME } from '#lib/server/security/workspace-context.js';
 import { verifyNativeAccessToken } from '#lib/server/services/auth.service.js';
-import { resolvePublicDocsHtmlCacheControl } from '#lib/server/services/public-docs.service.js';
+import {
+	resolvePublicDocsHtmlCacheControl,
+	resolvePublicDocsMarkdownNegotiation
+} from '#lib/server/services/public-docs.service.js';
+import { prefersMarkdownOverHtml } from '#lib/domain/docs/accept-negotiation.js';
 import { runWithRequestCache } from '#lib/server/cache/request-cache.js';
 import { resolveActiveWorkspaceMembership } from '#lib/server/repositories/membership.repo.js';
 import { findPublicUserById } from '#lib/server/repositories/user.repo.js';
@@ -77,6 +81,22 @@ function appendCookieVary(headers: Headers): void {
 	}
 	const entries = existing.split(',').map((entry) => entry.trim().toLowerCase());
 	if (!entries.includes('cookie')) headers.set('Vary', `${existing}, Cookie`);
+}
+
+/**
+ * Docs HTML routes under /w/{workspace}: everything except the anonymous MCP
+ * transport, raw `.md` endpoints, assets and `_api` routes. Shared by the
+ * `Accept: text/markdown` negotiation and the response cache policy below.
+ */
+function isDocsHtmlPath(pathname: string): boolean {
+	const isPublicMcpRoute = /^\/w\/[^/]+\/mcp\/?$/.test(pathname);
+	return (
+		(pathname === '/w' || pathname.startsWith('/w/')) &&
+		!isPublicMcpRoute &&
+		!pathname.endsWith('.md') &&
+		!pathname.includes('/_assets/') &&
+		!/\/_api(?:\/|$)/.test(pathname)
+	);
 }
 
 function buildStorageHtmlCsp(origins: readonly string[]): string {
@@ -188,6 +208,22 @@ export const handle: Handle = async ({ event, resolve }) => {
 					return notFoundResponse();
 				}
 
+				// E4.4 / AMB-P1-4: explicit `Accept: text/markdown` preference on a
+				// docs HTML URL returns the same F1 plain Markdown as the `.md`
+				// endpoint. Ties, wildcards and `text/*` keep serving HTML.
+				if (
+					isDocsHtmlPath(pathname) &&
+					prefersMarkdownOverHtml(request?.headers?.get('accept') ?? null)
+				) {
+					const negotiated = await resolvePublicDocsMarkdownNegotiation({
+						pathname,
+						origin: event.url.origin,
+						bypassCache: Boolean(user),
+						isAuthenticated: Boolean(user)
+					});
+					if (negotiated) return negotiated;
+				}
+
 				return runWithRequestCache(() => resolve(event));
 			})
 		);
@@ -201,13 +237,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 	// /w/{ws}/mcp is the anonymous MCP transport, not a docs HTML page: it
 	// manages its own no-store/CORS headers and must never be HTML-cached
 	// (PHASE1-SPEC E4.1.4).
-	const isPublicMcpRoute = /^\/w\/[^/]+\/mcp\/?$/.test(pathname);
-	const isDocsHtmlRoute =
-		(pathname === '/w' || pathname.startsWith('/w/')) &&
-		!isPublicMcpRoute &&
-		!pathname.endsWith('.md') &&
-		!pathname.includes('/_assets/') &&
-		!/\/_api(?:\/|$)/.test(pathname);
+	const isDocsHtmlRoute = isDocsHtmlPath(pathname);
 	const isPublicTextRoute =
 		pathname.endsWith('.md') ||
 		pathname === '/llms.txt' ||

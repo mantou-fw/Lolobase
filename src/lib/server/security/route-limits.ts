@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { resolvePublicCopyMarkdownLimits } from '../config/public-copy-markdown-config.js';
 import { resolvePublicSearchLimits } from '../config/public-search-config.js';
 import { SlidingWindowRateLimiter } from './rate-limit.js';
 
@@ -160,6 +161,28 @@ export function getPublicSearchUserRateLimiter(): SlidingWindowRateLimiter {
 	return searchUserLimiter;
 }
 
+let copyMarkdownLimiterKey = '';
+let copyMarkdownLimiter = new SlidingWindowRateLimiter({
+	windowMs: ROUTE_RATE_WINDOW_MS,
+	maxRequests: 30,
+	maxBuckets: 4000
+});
+
+/** Hashed-IP bucket limiter for copy-markdown tracking (AMB-P1-7 default 30/min). */
+export function getCopyMarkdownRateLimiter(): SlidingWindowRateLimiter {
+	const maxRequests = resolvePublicCopyMarkdownLimits().requestsPerMinute;
+	const key = `copy-markdown:${maxRequests}`;
+	if (key !== copyMarkdownLimiterKey) {
+		copyMarkdownLimiter = new SlidingWindowRateLimiter({
+			windowMs: ROUTE_RATE_WINDOW_MS,
+			maxRequests,
+			maxBuckets: 4000
+		});
+		copyMarkdownLimiterKey = key;
+	}
+	return copyMarkdownLimiter;
+}
+
 export function resetRouteRateLimitsForTests(): void {
 	krokiRateLimiter.clear();
 	publicAssetRateLimiter.clear();
@@ -175,4 +198,6 @@ export function resetRouteRateLimitsForTests(): void {
 	searchUserLimiter.clear();
 	searchAnonLimiterKey = '';
 	searchUserLimiterKey = '';
+	copyMarkdownLimiter.clear();
+	copyMarkdownLimiterKey = '';
 }

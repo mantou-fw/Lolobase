@@ -1,6 +1,7 @@
 import { error, redirect } from '@sveltejs/kit';
 import { normalizePagePath, normalizeSegment } from '#lib/domain/page/page-path.js';
 import {
+	buildPublicDocsLinkHeader,
 	getPublicDocsHtmlResponseHeaders,
 	getPublicDocsRedirectHeaders,
 	loadPublicDocsPage
@@ -24,7 +25,8 @@ export const load: PageServerLoad = async ({ params, url, setHeaders, locals }) 
 	if (!result.page) error(404, 'Not found');
 	setHeaders({
 		...getPublicDocsHtmlResponseHeaders(Boolean(locals.user)),
-		...(result.etag ? { ETag: result.etag } : {})
+		...(result.etag ? { ETag: result.etag } : {}),
+		Link: buildPublicDocsLinkHeader(result.page.workspaceSlug, result.page.path)
 	});
 	return { pageData: result.page };
 };
