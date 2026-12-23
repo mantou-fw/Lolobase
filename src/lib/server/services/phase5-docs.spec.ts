@@ -1961,7 +1961,7 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 5 public docs integration (Postgre
 			setHeaders: (value: Record<string, string>) => Object.assign(authHeaders, value)
 		} as never);
 		expect(authHeaders['Cache-Control']).toBe('private, no-store');
-		expect(authHeaders['Vary']).toBe('Cookie');
+		expect(authHeaders['Vary']).toBe('Accept, Cookie');
 		expect(JSON.stringify(authLoaded)).not.toContain('alice@example.com');
 		expect(JSON.stringify(authLoaded)).not.toContain('Alice Admin');
 

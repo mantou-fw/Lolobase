@@ -87,6 +87,20 @@ function appendCookieVary(headers: Headers): void {
 	if (!entries.includes('cookie')) headers.set('Vary', `${existing}, Cookie`);
 }
 
+/** D-09 AMB-P1-4: negotiation routes always carry `Vary: Accept, Cookie`. */
+function appendAcceptCookieVary(headers: Headers): void {
+	const existing = headers.get('vary');
+	if (!existing) {
+		headers.set('Vary', 'Accept, Cookie');
+		return;
+	}
+	const entries = existing.split(',').map((entry) => entry.trim().toLowerCase());
+	const additions: string[] = [];
+	if (!entries.includes('accept')) additions.push('Accept');
+	if (!entries.includes('cookie')) additions.push('Cookie');
+	if (additions.length > 0) headers.set('Vary', `${existing}, ${additions.join(', ')}`);
+}
+
 /**
  * Docs HTML routes under /w/{workspace}: everything except the anonymous MCP
  * transport, raw `.md` endpoints, assets and `_api` routes. Shared by the
@@ -240,16 +254,21 @@ export const handle: Handle = async ({ event, resolve }) => {
 		// AMB-3 strict reading: any authenticated request is private, no-store
 		// and never shares browser/proxy/shared caches.
 		headers.set('Cache-Control', 'private, no-store');
-		if (isDualPublicRoute) appendCookieVary(headers);
+		if (isDualPublicRoute) {
+			if (isDocsHtmlRoute) appendAcceptCookieVary(headers);
+			else appendCookieVary(headers);
+		}
 	} else if (isDocsHtmlRoute) {
 		if (response.status === 304) {
-			appendCookieVary(headers);
+			appendAcceptCookieVary(headers);
 		} else if (response.status >= 300) {
 			headers.set('Cache-Control', 'no-store');
-			appendCookieVary(headers);
+			appendAcceptCookieVary(headers);
 		} else if (response.status === 200) {
 			headers.set('Cache-Control', resolvePublicDocsHtmlCacheControl());
-			appendCookieVary(headers);
+			appendAcceptCookieVary(headers);
+		} else {
+			appendAcceptCookieVary(headers);
 		}
 	} else if (isPublicAssetRoute || isPublicTextRoute) {
 		if (response.status === 304) {

@@ -609,7 +609,7 @@ describe.skipIf(!hasTestDatabaseUrl())('T-19 routes: negotiation, Link headers a
 		expect(headers['Link']).toBe(
 			'</llms.txt>; rel="llms", </w/default/docs/public.md>; rel="alternate"; type="text/markdown", </w/default/mcp>; rel="mcp"'
 		);
-		expect(headers['Vary']).toBe('Cookie');
+		expect(headers['Vary']).toBe('Accept, Cookie');
 
 		const deniedHeaders: Record<string, string> = {};
 		await expect(

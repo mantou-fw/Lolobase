@@ -131,8 +131,8 @@ export function getPublicDocsHtmlResponseHeaders(
 	isAuthenticated: boolean
 ): Record<string, string> {
 	return isAuthenticated
-		? { 'Cache-Control': 'private, no-store', Vary: 'Cookie' }
-		: { 'Cache-Control': resolvePublicDocsHtmlCacheControl(), Vary: 'Cookie' };
+		? { 'Cache-Control': 'private, no-store', Vary: 'Accept, Cookie' }
+		: { 'Cache-Control': resolvePublicDocsHtmlCacheControl(), Vary: 'Accept, Cookie' };
 }
 
 export function getPublicDocsTextResponseHeaders(
