@@ -164,6 +164,10 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 1 E3 lexical search index on doc_c
 		const pool = createMigrationPool();
 		try {
 			await pool.query('BEGIN');
+			// Evaluate index usability without the forced RLS tenant predicate;
+			// the rollback restores RLS automatically. Works for both superuser
+			// migration role (separated) and table owner (single-role local).
+			await pool.query('ALTER TABLE doc_chunks DISABLE ROW LEVEL SECURITY');
 			await pool.query('SET LOCAL enable_seqscan = off');
 			for (const testCase of cases) {
 				const plan = await pool.query<{ 'QUERY PLAN': string }>(
