@@ -66,6 +66,7 @@
 		"mermaid": "^12.4.1",
 		"mode-watcher": "^1.1.0",
 		"pg": "^8.23.1",
+		"pg-boss": "^12.43.0",
 		"rehype-stringify": "^10.0.1",
 		"remark-gfm": "^4.0.1",
 		"remark-math": "^6.0.0",

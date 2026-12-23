@@ -30,6 +30,10 @@ BEGIN
 	END LOOP;
 END $$;--> statement-breakpoint
 
+-- Keep pages trigram GIN plans usable under RLS (the workspace_id indexes
+-- remain for tenant-scoped page queries).
+DROP INDEX IF EXISTS pages_organization_idx;--> statement-breakpoint
+
 -- Prefer pgvector iterative index scans when tenant/RLS filters are applied
 -- (prevents HNSW post-filter under-return on multi-tenant indexes). Best-effort
 -- because the migration role may not own the database in managed PostgreSQL.

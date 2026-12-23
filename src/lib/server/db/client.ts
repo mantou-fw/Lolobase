@@ -97,7 +97,15 @@ function installShutdownHandlers(state: PgSingletonState): void {
 
 	for (const signal of ['SIGINT', 'SIGTERM'] as const) {
 		const handler = () => {
-			void closePool().finally(() => {
+			void (async () => {
+				try {
+					const jobs = await import('../jobs/queue.js');
+					await jobs.stopJobQueue({ graceful: true, timeout: 5000 });
+				} catch {
+					// Job queue may not have been started in this process.
+				}
+				await closePool();
+			})().finally(() => {
 				process.removeListener(signal, handler);
 				try {
 					// Re-emit the signal now that our listener is gone so Node's default

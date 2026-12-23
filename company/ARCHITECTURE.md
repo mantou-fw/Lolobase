@@ -47,6 +47,13 @@ Owner: **Dev Bot** (DevOps Bot owns deployment/infra sections).
 - Pool options set `hnsw.iterative_scan=relaxed_order` (and migration sets it at DB level when permitted) so pgvector HNSW queries with RLS filters do not under-return.
 - RLS tests: `src/lib/server/db/rls.spec.ts` (policy flags, cross-org reads/writes, unfiltered queries, pgvector iterative scan).
 
+## Background Jobs & Unified Events (F2 / F4)
+
+- `src/lib/server/jobs/queue.ts` wraps `pg-boss` v12 on PostgreSQL (`schema: pgboss`, auto-migrated on start). Every job payload requires a valid UUID `orgId` and (when present) `workspaceId`; retries use exponential backoff with queue defaults and singleton keys supported via send options.
+- Built-in queues: `asset.delete`, `asset.reconcile`, `reader.reindex`. Typed handlers register via `registerJobHandler`; `startJobQueue({ worker:false })` supports producer nodes, `src/lib/server/jobs/worker.ts` provides worker-only startup, and `stopJobQueue()`/`closePool()` drain workers gracefully. Structured JSON logs cover start/complete/fail events.
+- Migration `drizzle/0012_phase0_f4_events.sql` creates append-only `events(id, organization_id, workspace_id, type, actor_kind, actor_id, path, meta, created_at)` with required composite indexes, RLS policy, and idempotent backfill from `docs_events`, `reader_escalations`, and `search_analytics`.
+- `src/lib/server/repositories/events.repo.ts` strips raw-IP meta keys and exposes `recordEvent`/`listEvents`. Tracked actions (`copy_markdown`, `mcp_tool_call`, `search`, `reader_escalation`) dual-write to `events` while preserving legacy tables used by `/_analytics`.
+
 ## In Progress (Phase 0)
 
-- T-20261223-03 (withTx binding), T-20261223-04 (E16 Part 1), T-20261223-05 (E16 Part 2 RLS), and T-20261223-07 (F1 pipeline) implemented and verified; remaining Phase 0 tasks (F3/F4, E17 S3, E18 caching) tracked in `company/TASKS.md`.
+- T-20261223-03 (withTx binding), T-20261223-04 (E16 Part 1), T-20261223-05 (E16 Part 2 RLS), T-20261223-07 (F1 pipeline), and T-20261223-08 (F2/F4 jobs & events) implemented and verified; remaining Phase 0 tasks (F3, E17 S3, E18 caching) tracked in `company/TASKS.md`.

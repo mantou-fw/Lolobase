@@ -9,6 +9,7 @@ import {
 	type ReaderEscalationStatus
 } from '../db/schema.js';
 import { isValidUuid } from '../db/record-id.js';
+import { recordEvent } from './events.repo.js';
 import {
 	findWorkspaceScope,
 	openWorkspaceScope,
@@ -354,6 +355,14 @@ export async function insertReaderEscalation(input: {
 		})
 		.returning();
 	if (!created) throw new Error('Failed to record reader handoff');
+	await recordEvent({
+		workspaceSlug,
+		type: 'reader_escalation',
+		actorKind: 'human',
+		actorId: null,
+		path: created.pagePath ?? '',
+		meta: { status: created.status }
+	});
 	return mapEscalation(created, workspaceSlug);
 }
 

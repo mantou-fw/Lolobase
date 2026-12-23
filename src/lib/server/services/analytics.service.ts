@@ -15,6 +15,7 @@ import {
 	type McpToolStat,
 	type ZeroResultQueryStat
 } from '../repositories/analytics.repo.js';
+import { recordEvent } from '../repositories/events.repo.js';
 
 export class AnalyticsInputError extends Error {
 	constructor(message: string) {
@@ -75,6 +76,14 @@ export async function recordPageCopyEvent(
 		pagePath: page.path,
 		metadata: {}
 	});
+	await recordEvent({
+		workspaceSlug,
+		type: 'copy_markdown',
+		actorKind: 'human',
+		actorId: actor.id || null,
+		path: page.path,
+		meta: { docsEventId: event.id }
+	});
 	return { recorded: true, eventId: event.id };
 }
 
@@ -100,6 +109,14 @@ export async function recordMcpToolCall(input: {
 		workspaceId: input.workspaceSlug,
 		eventType: 'mcp_tool_call',
 		metadata: { toolName, success: input.success, durationMs }
+	});
+	await recordEvent({
+		workspaceSlug: input.workspaceSlug,
+		type: 'mcp_tool_call',
+		actorKind: 'ai_agent',
+		actorId: null,
+		path: '',
+		meta: { toolName, success: input.success, durationMs }
 	});
 	return { eventId: event.id };
 }

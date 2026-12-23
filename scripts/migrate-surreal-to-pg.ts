@@ -305,6 +305,11 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 	const ownsPool = !options.pool;
 	const pool = options.pool ?? new Pool({ connectionString: databaseUrl });
 	const client = await pool.connect();
+	// Tenant-scoped tables enforce PostgreSQL RLS; bind the single-tenant target
+	// organization for this migration session (fixed default org id from 0010).
+	await client.query(
+		"SELECT set_config('app.org_id', '00000000-0000-4000-8000-000000000001', false)"
+	);
 	// Workspace-scoped legacy ids are namespaced by workspace slug; global ids
 	// (workspaces/roles/users) live in a separate map so two workspaces can reuse
 	// the same legacy page/task/note ids without colliding.

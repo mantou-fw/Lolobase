@@ -1,3 +1,4 @@
+import { recordEvent } from './events.repo.js';
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { isValidUuid } from '../db/record-id.js';
@@ -165,6 +166,19 @@ export async function recordSearchAnalytics(
 		.returning();
 
 	if (!created) throw new Error('Failed to record search analytics');
+	await recordEvent({
+		workspaceSlug: input.workspaceId,
+		type: 'search',
+		actorKind: input.userId ? 'human' : 'system',
+		actorId: input.userId ?? null,
+		path: '',
+		meta: {
+			scope: input.scope ?? 'all',
+			resultCount: input.resultCount,
+			zeroResult: input.zeroResult ?? input.resultCount === 0,
+			durationMs: input.durationMs ?? null
+		}
+	});
 	return mapAnalyticsRow(created, input.workspaceId);
 }
 

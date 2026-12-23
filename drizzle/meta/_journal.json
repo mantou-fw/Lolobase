@@ -85,6 +85,13 @@
 			"when": 1798000000001,
 			"tag": "0011_phase0_e16_rls",
 			"breakpoints": true
+		},
+		{
+			"idx": 12,
+			"version": "7",
+			"when": 1798000000002,
+			"tag": "0012_phase0_f4_events",
+			"breakpoints": true
 		}
 	]
 }

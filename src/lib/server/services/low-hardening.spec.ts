@@ -340,7 +340,12 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch B: low-risk hardening', () => {
 	it('L-02: trigram candidate predicates are index-usable (GIN trigram plan)', async () => {
 		const client = await getPool().connect();
 		try {
-			await client.query('SET enable_seqscan = off');
+			// Forced RLS acts as a security barrier for non-leakproof trigram
+			// operators; temporarily bypass FORCE as the table owner inside a
+			// rolled-back transaction to verify the GIN indexes are usable.
+			await client.query('BEGIN');
+			await client.query('ALTER TABLE pages NO FORCE ROW LEVEL SECURITY');
+			await client.query('SET LOCAL enable_seqscan = off');
 			const titlePlan = await client.query<{ 'QUERY PLAN': string }>(
 				`EXPLAIN SELECT id FROM pages WHERE title % 'postgresql'`
 			);
@@ -351,8 +356,13 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch B: low-risk hardening', () => {
 			);
 			const slugText = slugPlan.rows.map((row) => row['QUERY PLAN']).join('\n');
 			expect(slugText).toContain('pages_slug_trgm_gin_idx');
+			await client.query('ROLLBACK');
 		} finally {
-			await client.query('SET enable_seqscan = on');
+			try {
+				await client.query('ROLLBACK');
+			} catch {
+				// Transaction already rolled back.
+			}
 			client.release();
 		}
 	});

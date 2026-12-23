@@ -41,6 +41,7 @@ export type PageStatus = 'published' | 'draft';
 export type PageVisibility = 'public' | 'workspace' | 'private';
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected';
 export type DocsEventType = 'copy_markdown' | 'mcp_tool_call';
+export type EventActorKind = 'human' | 'ai_agent' | 'bot' | 'system';
 export type ReaderEscalationStatus = 'open' | 'triaged' | 'closed';
 export type GitHubDeliveryStatus = 'processing' | 'completed' | 'failed';
 
@@ -869,6 +870,43 @@ export const docsEvents = pgTable(
 	]
 );
 
+/**
+ * Unified append-only analytics/audit events (F4). Never stores raw client IP
+ * addresses; tenant isolation is enforced via organization_id + RLS.
+ */
+export const events = pgTable(
+	'events',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		organizationId: uuid('organization_id')
+			.notNull()
+			.references(() => organizations.id, { onDelete: 'cascade' }),
+		workspaceId: uuid('workspace_id').references(() => workspaces.id, {
+			onDelete: 'cascade'
+		}),
+		type: text('type').notNull(),
+		actorKind: text('actor_kind').$type<EventActorKind>().notNull().default('system'),
+		actorId: text('actor_id'),
+		path: text('path').notNull().default(''),
+		meta: jsonb('meta').$type<Record<string, unknown>>().notNull().default({}),
+		createdAt: timestampWithTimezone('created_at').notNull().defaultNow()
+	},
+	(t) => [
+		index('events_org_workspace_type_created_idx').on(
+			t.organizationId,
+			t.workspaceId,
+			t.type,
+			t.createdAt
+		),
+		index('events_org_workspace_created_idx').on(
+			t.organizationId,
+			t.workspaceId,
+			t.createdAt
+		),
+		index('events_org_created_idx').on(t.organizationId, t.createdAt)
+	]
+);
+
 export const githubSyncState = pgTable(
 	'github_sync_state',
 	{
@@ -982,6 +1020,7 @@ export type DocChunkRow = typeof docChunks.$inferSelect;
 export type SearchAnalyticsRow = typeof searchAnalytics.$inferSelect;
 export type ReaderEscalationRow = typeof readerEscalations.$inferSelect;
 export type DocsEventRow = typeof docsEvents.$inferSelect;
+export type EventRow = typeof events.$inferSelect;
 export type GitHubSyncStateRow = typeof githubSyncState.$inferSelect;
 export type GitHubSyncCommitRow = typeof githubSyncCommits.$inferSelect;
 export type GitHubWebhookDeliveryRow = typeof githubWebhookDeliveries.$inferSelect;
