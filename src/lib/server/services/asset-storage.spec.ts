@@ -17,6 +17,7 @@ import {
 	completeAssetUpload,
 	getAssetDownload,
 	initiateAssetUpload,
+	processAssetDeleteJob,
 	readAssetBinary,
 	reconcileAssets,
 	removeAsset,
@@ -416,6 +417,17 @@ describe.skipIf(!hasTestDatabaseUrl())('E17 ObjectStore + two-phase asset lifecy
 				return rows.rows.length === 0;
 			});
 			expect(fake.objects.has(initiated.formalKey)).toBe(false);
+
+			// Replaying the same job payload (pg-boss redelivery / manual retry)
+			// is idempotent: object delete and missing row are both tolerated.
+			const replay = {
+				orgId: DEFAULT_ORGANIZATION_ID,
+				assetId: initiated.assetId,
+				objectKey: initiated.formalKey,
+				driver: 's3' as const
+			};
+			await expect(processAssetDeleteJob(replay)).resolves.toBeUndefined();
+			await expect(processAssetDeleteJob(replay)).resolves.toBeUndefined();
 		} finally {
 			setObjectStoreForTests(null);
 		}

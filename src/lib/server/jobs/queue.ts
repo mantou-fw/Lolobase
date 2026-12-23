@@ -84,7 +84,10 @@ function getJobState(): JobQueueState {
 
 function seedBuiltinQueues(state: JobQueueState): void {
 	const builtins: Array<[string, QueueConfigOptions]> = [
-		['asset.delete', { retryLimit: 10, retryDelay: 1, retryDelayMax: 5, retryBackoff: false }],
+		// Exponential retry up to 10 minutes so a transient object-store outage
+		// (MinIO/S3 restart, network blip) is retried long enough to recover
+		// instead of exhausting retries while the store is still down.
+		['asset.delete', { retryLimit: 10, retryDelay: 2, retryDelayMax: 60, retryBackoff: true }],
 		['asset.reconcile', { retryLimit: 2, retryDelay: 5, retryDelayMax: 300, retryBackoff: true }],
 		['reader.reindex', { retryLimit: 2, retryDelay: 2, retryDelayMax: 60, retryBackoff: true }]
 	];
@@ -212,6 +215,9 @@ async function attachHandlerToBoss(state: JobQueueState, name: string): Promise<
 	const existing = await boss.getQueue(name);
 	if (!existing) {
 		await boss.createQueue(name, queueConfig);
+	} else {
+		// Keep retry/expiration policy in sync with code on existing installs.
+		await boss.updateQueue(name, queueConfig as Parameters<PgBoss['updateQueue']>[1]);
 	}
 	if (!state.workerEnabled) return;
 	await boss.work(

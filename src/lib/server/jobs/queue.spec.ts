@@ -115,4 +115,18 @@ describe.skipIf(!hasTestDatabaseUrl())('F2 pg-boss job queue', () => {
 		await startJobQueue({ worker: true });
 		await waitFor(() => processed);
 	});
+
+	it('gives asset.delete an exponential retry window that outlasts an object-store outage', async () => {
+		await stopJobQueue({ graceful: true });
+		resetJobQueueStateForTests();
+		const boss = await startJobQueue({ worker: false });
+		const queue = await boss.getQueue('asset.delete');
+		expect(queue).toMatchObject({
+			retryLimit: 10,
+			retryDelay: 2,
+			retryDelayMax: 60,
+			retryBackoff: true
+		});
+		await stopJobQueue({ graceful: true });
+	});
 });
