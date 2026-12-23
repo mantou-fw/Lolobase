@@ -204,8 +204,8 @@ curl -fsS http://localhost:3000/_health
 
 Open **http://localhost:3000** — the **first account you create becomes the Administrator**.
 
-### Optional profiles (E17 / E18 — opt-in, not used by the app yet)
-By default **only** `postgres` and `lolobase` start. Optional S3 storage and Redis profiles are ready for E17 (`T-20261223-09`) and E18 (`T-20261223-10`) — **the application does not connect to them yet**:
+### Optional profiles (E17 S3 / E18 Redis)
+By default **only** `postgres` and `lolobase` start. Optional S3 storage and Redis profiles are wired to the app through `.env` (`ASSET_STORAGE_DRIVER`, `S3_*`, `REDIS_URL`/`CACHE_REDIS_URL` in `docker-compose.yml`): set `ASSET_STORAGE_DRIVER=s3`, `S3_BUCKET`, `S3_ENDPOINT=http://minio:9000` (create the bucket first) for S3, or `REDIS_URL=redis://redis:6379` for L2 cache.
 
 ```bash
 docker compose --profile s3 --profile redis up -d

@@ -131,11 +131,28 @@ CREATE INDEX IF NOT EXISTS "workspaces_organization_idx" ON "workspaces" USING b
 CREATE OR REPLACE FUNCTION lolobase_fill_workspace_organization_id()
 RETURNS trigger
 LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
 AS $$
+DECLARE
+	workspace_org uuid;
 BEGIN
-	IF NEW."organization_id" IS NULL AND NEW."workspace_id" IS NOT NULL THEN
-		SELECT w."organization_id" INTO NEW."organization_id"
+	-- Derive/validate the tenant from the referenced workspace. When the
+	-- function runs as a privileged migration owner this sees all tenants;
+	-- in single-role mode bootstrap switches it to SECURITY INVOKER, where
+	-- RLS limits lookup to the active tenant and cross-tenant references
+	-- fail closed with 42501 instead of silently leaving NULL.
+	IF NEW."workspace_id" IS NOT NULL THEN
+		SELECT w."organization_id" INTO workspace_org
 		FROM "workspaces" w WHERE w."id" = NEW."workspace_id";
+		IF workspace_org IS NULL THEN
+			RAISE EXCEPTION 'new row violates row-level security policy: workspace_id is not accessible in the current tenant' USING ERRCODE = '42501';
+		END IF;
+		IF NEW."organization_id" IS NULL THEN
+			NEW."organization_id" := workspace_org;
+		ELSIF NEW."organization_id" <> workspace_org THEN
+			RAISE EXCEPTION 'new row violates row-level security policy: organization_id does not match workspace organization' USING ERRCODE = '42501';
+		END IF;
 	END IF;
 	RETURN NEW;
 END;

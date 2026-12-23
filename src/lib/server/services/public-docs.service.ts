@@ -83,11 +83,15 @@ export function computePublicDocsEtag(input: {
 	contentRevision: number;
 	workspaceSlug: string;
 	pagePath: string;
+	organizationId?: string;
+	workspaceId?: string;
 	buildId?: string;
 }): string {
 	const buildId = input.buildId ?? process.env.APP_BUILD_ID ?? process.env.BUILD_ID ?? 'dev';
 	const digest = createHash('sha256')
-		.update(`${input.contentRevision}:${input.workspaceSlug}:${input.pagePath}:${buildId}`)
+		.update(
+			`${input.organizationId ?? ''}:${input.workspaceId ?? ''}:${input.contentRevision}:${input.workspaceSlug}:${input.pagePath}:${buildId}`
+		)
 		.digest('base64url')
 		.slice(0, 24);
 	return `"${input.contentRevision}-${digest}"`;
@@ -757,7 +761,9 @@ async function computePublicDocsPage(
 	const etag = computePublicDocsEtag({
 		contentRevision: context.workspace.contentRevision,
 		workspaceSlug: workspace.slug,
-		pagePath: page.path
+		pagePath: page.path,
+		organizationId: context.workspace.organizationId,
+		workspaceId: context.workspace.id
 	});
 	return {
 		etag,

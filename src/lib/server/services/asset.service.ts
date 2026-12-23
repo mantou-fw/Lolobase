@@ -3,6 +3,7 @@ import { eq } from 'drizzle-orm';
 import {
 	classifyAssetKind,
 	isAllowedAssetMime,
+	isSafeInlineAssetMime,
 	isSvgAsset,
 	MAX_ASSET_BYTES,
 	normalizeAssetMime
@@ -42,6 +43,9 @@ import {
 	temporaryAssetKey,
 	type ObjectStore
 } from '../storage/object-store.js';
+import { authenticatedReader, canRead } from '../../domain/page/page-access.js';
+import type { RbacRole } from '../../domain/rbac/rbac.types.js';
+import { findAllPages } from '../repositories/page.repo.js';
 
 function hasBinarySignature(bytes: Buffer, signature: number[], offset = 0): boolean {
 	if (bytes.length < offset + signature.length) return false;
@@ -50,7 +54,12 @@ function hasBinarySignature(bytes: Buffer, signature: number[], offset = 0): boo
 
 /** Detect common binary formats by magic bytes (never trusts the client MIME). */
 export function sniffAssetMime(bytes: Buffer): string | null {
-	if (hasBinarySignature(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) {
+	// Require more than the bare 8-byte signature so truncated magic-only stubs
+	// cannot be accepted as a ready PNG asset.
+	if (
+		bytes.length >= 12 &&
+		hasBinarySignature(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+	) {
 		return 'image/png';
 	}
 	if (hasBinarySignature(bytes, [0xff, 0xd8, 0xff])) return 'image/jpeg';
@@ -503,7 +512,8 @@ export async function readAssetBinary(
  */
 export async function getAssetDownload(
 	assetId: string,
-	workspaceId: string = DEFAULT_WORKSPACE_SLUG
+	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
+	role?: RbacRole | null
 ): Promise<
 	| { kind: 'redirect'; url: string; expiresInSeconds: number }
 	| { kind: 'binary'; asset: AssetBinaryResult }
@@ -511,13 +521,46 @@ export async function getAssetDownload(
 > {
 	const row = await findAssetById(assetId, workspaceId);
 	if (!row || row.status !== 'ready') return null;
+	if (role !== undefined) {
+		// Private download must honor canRead on referencing pages: roles that
+		// cannot read any page referencing this asset get a uniform 404. Assets
+		// with no referencing pages (fresh uploads) remain accessible to the
+		// authenticated workspace actor.
+		const pages = await findAllPages(workspaceId);
+		const needle = assetId.toLowerCase();
+		const referencing = pages.filter((page) => {
+			const inContent = page.content.toLowerCase().includes(needle);
+			const frontmatterText = JSON.stringify(page.frontmatter ?? {}).toLowerCase();
+			return inContent || frontmatterText.includes(needle);
+		});
+		if (referencing.length > 0) {
+			const allowed = referencing.some((page) =>
+				role
+					? canRead(
+							authenticatedReader(role, {
+								workspaceSlug: workspaceId,
+								workspaceId: page.workspaceId,
+								...(page.organizationId ? { organizationId: page.organizationId } : {})
+							}),
+							page
+						)
+					: false
+			);
+			if (!allowed) return null;
+		}
+	}
 	const store = storeForDriver(row.driver);
 	const key = row.objectKey || row.storedName;
 	const expiresInSeconds = Math.min(
 		Math.max(getStorageConfig().presignGetTtlSeconds, 1),
 		3600
 	);
-	const presigned = await store.presignGet(key, { expiresInSeconds });
+	const meta = buildDownloadMetadata(row.fileName, row.mimeType);
+	const presigned = await store.presignGet(key, {
+		expiresInSeconds,
+		contentType: meta.contentType,
+		contentDisposition: meta.headers['Content-Disposition']
+	});
 	if (presigned) {
 		return { kind: 'redirect', url: presigned, expiresInSeconds };
 	}
@@ -526,6 +569,26 @@ export async function getAssetDownload(
 	return {
 		kind: 'binary',
 		asset: { fileName: row.fileName, mimeType: row.mimeType, bytes }
+	};
+}
+
+function buildDownloadMetadata(
+	fileName: string,
+	mimeType: string
+): { contentType: string; headers: Record<string, string> } {
+	const normalized = normalizeAssetMime(mimeType);
+	const canInline = isSafeInlineAssetMime(normalized);
+	const safeAscii = fileName.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+	const encoded = encodeURIComponent(fileName);
+	return {
+		contentType: canInline ? normalized : 'application/octet-stream',
+		headers: {
+			'Content-Type': canInline ? normalized : 'application/octet-stream',
+			'Content-Disposition': `${canInline ? 'inline' : 'attachment'}; filename="${safeAscii}"; filename*=UTF-8''${encoded}`,
+			'Content-Security-Policy': "default-src 'none'; sandbox",
+			'X-Content-Type-Options': 'nosniff',
+			'Cache-Control': 'private, no-store'
+		}
 	};
 }
 
@@ -659,7 +722,37 @@ export async function reconcileAssets(options: {
 				report.pendingPurged += 1;
 			}
 
-			const liveRows = allRows.filter((row) => row.status !== 'pending');
+			// Recover rows stuck in `deleting` (e.g. crash between status update
+			// and job enqueue): remove object first, then the DB row.
+			for (const row of allRows.filter((item) => item.status === 'deleting')) {
+				const key = row.objectKey || row.storedName;
+				if (dryRun) continue;
+				try {
+					if (key) {
+						const store = storeForDriver(row.driver === 's3' ? 's3' : 'local');
+						try {
+							await store.delete(key);
+						} catch (error) {
+							if (!isNotFoundError(error)) throw error;
+						}
+					}
+					await deleteAssetRecordById(row.id);
+				} catch (error) {
+					console.error(
+						JSON.stringify({
+							component: 'assets',
+							event: 'asset.deleting_recovery_failed',
+							orgId: options.orgId,
+							assetId: row.id,
+							error: error instanceof Error ? error.message : String(error)
+						})
+					);
+				}
+			}
+
+			const liveRows = allRows.filter(
+				(row) => row.status !== 'pending' && row.status !== 'deleting'
+			);
 			const knownFormalKeys = new Set<string>();
 			for (const row of liveRows) {
 				const key = row.objectKey || row.storedName;

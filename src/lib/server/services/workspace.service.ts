@@ -33,6 +33,8 @@ import {
 import { upsertWorkspaceMember } from '../repositories/membership.repo.js';
 import { DEFAULT_ORGANIZATION_ID } from '../repositories/organization.repo.js';
 import { enqueueJob } from '../jobs/queue.js';
+import { withTx } from '../db/client.js';
+import { getTenantContext } from '../db/tenant-context.js';
 import { createPage } from './page.service.js';
 
 function buildStarterWelcomeMarkdown(name: string, slug: string): string {
@@ -161,49 +163,54 @@ export async function updateWorkspace(input: UpdateWorkspaceInput): Promise<Work
 }
 
 export async function deleteWorkspace(slug: string): Promise<{ deletedSlug: string }> {
-	const existing = await findWorkspaceBySlug(slug);
-	if (!existing) {
-		throw new Error(`Workspace "${slug}" not found`);
-	}
-	if (existing.isDefault || existing.slug === DEFAULT_WORKSPACE_SLUG) {
-		throw new Error('The default workspace cannot be deleted');
-	}
+	const execute = async (): Promise<{ deletedSlug: string }> => {
+		const existing = await findWorkspaceBySlug(slug);
+		if (!existing) {
+			throw new Error(`Workspace "${slug}" not found`);
+		}
+		// Only the org-scoped is_default flag protects a workspace; duplicate
+		// slugs named 'default' in other organizations remain deletable.
+		if (existing.isDefault) {
+			throw new Error('The default workspace cannot be deleted');
+		}
 
-	// Enqueue object cleanup before the DB cascade removes asset rows; the job
-	// payload carries the object key/driver so cleanup still works afterward.
-	const assets = await listAssets(existing.slug);
-	for (const asset of assets) {
-		await enqueueJob('asset.delete', {
-			orgId: asset.organizationId || DEFAULT_ORGANIZATION_ID,
-			workspaceId: existing.id,
-			assetId: asset.id,
-			objectKey: asset.objectKey,
-			driver: asset.driver
-		}).catch((error) => {
-			console.error(
-				JSON.stringify({
-					component: 'assets',
-					event: 'workspace_delete_cleanup_enqueue_failed',
-					workspaceSlug: existing.slug,
-					assetId: asset.id,
-					error: error instanceof Error ? error.message : String(error)
-				})
-			);
-		});
-	}
+		// Enqueue object cleanup before the DB cascade removes asset rows; the job
+		// payload carries the object key/driver so cleanup still works afterward.
+		const assets = await listAssets(existing.slug);
+		for (const asset of assets) {
+			await enqueueJob('asset.delete', {
+				orgId: asset.organizationId || DEFAULT_ORGANIZATION_ID,
+				workspaceId: existing.id,
+				assetId: asset.id,
+				objectKey: asset.objectKey,
+				driver: asset.driver
+			}).catch((error) => {
+				console.error(
+					JSON.stringify({
+						component: 'assets',
+						event: 'workspace_delete_cleanup_enqueue_failed',
+						workspaceSlug: existing.slug,
+						assetId: asset.id,
+						error: error instanceof Error ? error.message : String(error)
+					})
+				);
+			});
+		}
 
-	await deleteLinksByWorkspace(existing.slug);
-	await deleteCommentsByWorkspace(existing.slug);
-	await deleteProposalsByWorkspace(existing.slug);
-	await deleteDrawingsByWorkspace(existing.slug);
-	await deleteNotesByWorkspace(existing.slug);
-	await deleteKanbanByWorkspace(existing.slug);
-	await deleteFoldersByWorkspace(existing.slug);
-	await deleteMcpTokensByWorkspace(existing.slug);
-	await deleteVersionsByWorkspace(existing.slug);
-	await deletePagesByWorkspace(existing.slug);
-	await deleteAssetsByWorkspace(existing.slug);
-	await deleteWorkspaceById(existing.id);
+		await deleteLinksByWorkspace(existing.slug);
+		await deleteCommentsByWorkspace(existing.slug);
+		await deleteProposalsByWorkspace(existing.slug);
+		await deleteDrawingsByWorkspace(existing.slug);
+		await deleteNotesByWorkspace(existing.slug);
+		await deleteKanbanByWorkspace(existing.slug);
+		await deleteFoldersByWorkspace(existing.slug);
+		await deleteMcpTokensByWorkspace(existing.slug);
+		await deleteVersionsByWorkspace(existing.slug);
+		await deletePagesByWorkspace(existing.slug);
+		await deleteAssetsByWorkspace(existing.slug);
+		await deleteWorkspaceById(existing.id);
 
-	return { deletedSlug: existing.slug };
+		return { deletedSlug: existing.slug };
+	};
+	return getTenantContext()?.orgId ? withTx(execute) : execute();
 }

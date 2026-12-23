@@ -132,6 +132,10 @@ describe.skipIf(!hasTestDatabaseUrl())('D-20261223-07 pre-Gate 2 alignment', () 
 		const editorRole = (await findRoleBySlug('editor', 'default'))!;
 		await runWithTenantContext({ orgId: orgAId, source: 'host' }, () =>
 			withTx(async () => {
+				await getPool().query(
+					`INSERT INTO member (organization_id, user_id, role) VALUES ($1, $2, 'member') ON CONFLICT DO NOTHING`,
+					[orgAId, userA.user.id]
+				);
 				await upsertWorkspaceMember({
 					workspaceId: orgASharedWorkspaceId,
 					userId: userA.user.id,

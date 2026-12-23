@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { getPool } from '../db/client.js';
+import { getAuthPool, getPool } from '../db/client.js';
 import { isValidUuid } from '../db/record-id.js';
 import {
 	closeTestDatabase,
@@ -53,7 +53,7 @@ describe.skipIf(!hasTestDatabaseUrl())('user.repo (PostgreSQL)', () => {
 		expect(result.accessToken.startsWith('lolo_')).toBe(true);
 		expect(JSON.stringify(result.user)).not.toContain('password123');
 
-		const dbUser = await getPool().query<{ password_hash: string }>(
+		const dbUser = await getAuthPool().query<{ password_hash: string }>(
 			`SELECT password_hash FROM users WHERE id = $1`,
 			[result.user.id]
 		);
@@ -73,7 +73,7 @@ describe.skipIf(!hasTestDatabaseUrl())('user.repo (PostgreSQL)', () => {
 		expect(membership.rows[0]?.workspace_id).toBe(defaultWorkspaceId);
 		expect(membership.rows[0]?.role_id).toBeTruthy();
 
-		const session = await getPool().query<{
+		const session = await getAuthPool().query<{
 			workspace_id: string;
 			token_hash: string;
 			expires_at: Date;

@@ -34,17 +34,63 @@ export interface EventEntry {
 }
 
 const ALLOWED_ACTOR_KINDS = new Set<EventActorKind>(['human', 'ai_agent', 'bot', 'system']);
-const RAW_IP_KEYS = new Set(['ip', 'ip_address', 'ipAddress', 'client_ip', 'clientIp', 'remote_address', 'remoteAddr', 'x-forwarded-for']);
+import { runWithTenantContext } from '../db/tenant-context.js';
+
+const IPV4_RE = /^\s*(?:\d{1,3}\.){3}\d{1,3}\s*$/;
+const IPV6ISH_RE = /^[0-9a-fA-F:]{2,39}$/;
+const IP_VALUE_KEYS = new Set([
+	'ip',
+	'ip_address',
+	'ipaddress',
+	'client_ip',
+	'clientip',
+	'remote_address',
+	'remoteaddr',
+	'x-forwarded-for',
+	'x_forwarded_for'
+]);
+
+function isRawIpKey(key: string): boolean {
+	const lower = key.toLowerCase();
+	return (
+		IP_VALUE_KEYS.has(lower) ||
+		lower.includes('rawip') ||
+		lower.includes('raw_ip') ||
+		lower.includes('forwarded') ||
+		lower === 'remoteaddr'
+	);
+}
+
+function isRawIpValue(value: string): boolean {
+	return IPV4_RE.test(value) || (value.includes(':') && IPV6ISH_RE.test(value));
+}
+
+function sanitizeMetaValue(value: unknown, depth = 0): unknown {
+	if (depth > 8) return undefined;
+	if (typeof value === 'string') return isRawIpValue(value) ? undefined : value;
+	if (Array.isArray(value)) {
+		return value
+			.map((entry) => sanitizeMetaValue(entry, depth + 1))
+			.filter((entry) => entry !== undefined);
+	}
+	if (value && typeof value === 'object') {
+		const clean: Record<string, unknown> = {};
+		for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+			if (isRawIpKey(key)) continue;
+			const sanitized = sanitizeMetaValue(entry, depth + 1);
+			if (sanitized !== undefined) clean[key] = sanitized;
+		}
+		return clean;
+	}
+	return value;
+}
 
 function sanitizeMeta(meta: unknown): Record<string, unknown> {
 	if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return {};
-	const clean: Record<string, unknown> = {};
-	for (const [key, value] of Object.entries(meta as Record<string, unknown>)) {
-		if (RAW_IP_KEYS.has(key)) continue;
-		if (key.toLowerCase().includes('rawip')) continue;
-		clean[key] = value;
-	}
-	return clean;
+	const sanitized = sanitizeMetaValue(meta, 0);
+	return sanitized && typeof sanitized === 'object' && !Array.isArray(sanitized)
+		? (sanitized as Record<string, unknown>)
+		: {};
 }
 
 function toEntry(row: EventRow): EventEntry {
@@ -133,11 +179,18 @@ export async function recordEvent(input: RecordEventInput): Promise<EventEntry> 
 		return toEntry(created);
 	};
 
-	if (getTenantContext()) {
-		return withTx(run);
-	}
-	const db = await getBootstrappedDb();
-	return run(db);
+	const orgId =
+		input.organizationId && isValidUuid(input.organizationId)
+			? input.organizationId
+			: getTenantContext()?.orgId ?? DEFAULT_ORGANIZATION_ID;
+	return runWithTenantContext(
+		{
+			orgId,
+			source: getTenantContext()?.source ?? 'default',
+			...(getTenantContext()?.workspaceId ? { workspaceId: getTenantContext()!.workspaceId } : {})
+		},
+		() => withTx(run)
+	);
 }
 
 export async function listEvents(options: {
@@ -150,34 +203,44 @@ export async function listEvents(options: {
 	since?: Date;
 	until?: Date;
 } = {}): Promise<EventEntry[]> {
-	const db = await getBootstrappedDb();
-	const conditions = [];
-	if (options.organizationId && isValidUuid(options.organizationId)) {
-		conditions.push(eq(events.organizationId, options.organizationId));
-	}
-	if (options.workspaceId && isValidUuid(options.workspaceId)) {
-		conditions.push(eq(events.workspaceId, options.workspaceId));
-	} else if (options.workspaceSlug) {
-		const [workspace] = await db
-			.select({ id: workspaces.id })
-			.from(workspaces)
-			.where(eq(workspaces.slug, options.workspaceSlug))
-			.limit(1);
-		if (!workspace) return [];
-		conditions.push(eq(events.workspaceId, workspace.id));
-	}
-	if (options.type) conditions.push(eq(events.type, options.type));
-	if (options.actorKind) conditions.push(eq(events.actorKind, options.actorKind));
-	if (options.since) conditions.push(gte(events.createdAt, options.since));
-	if (options.until) conditions.push(lte(events.createdAt, options.until));
-	const limit = Math.min(Math.max(Math.floor(options.limit ?? 100), 1), 500);
-	const rows = await db
-		.select()
-		.from(events)
-		.where(conditions.length > 0 ? and(...conditions) : sql`true`)
-		.orderBy(desc(events.createdAt))
-		.limit(limit);
-	return rows.map(toEntry);
+	const orgId =
+		options.organizationId && isValidUuid(options.organizationId)
+			? options.organizationId
+			: getTenantContext()?.orgId ?? DEFAULT_ORGANIZATION_ID;
+	return runWithTenantContext(
+		{ orgId, source: getTenantContext()?.source ?? 'default' },
+		() =>
+			withTx(async (tx) => {
+				const db = tx as unknown as Database;
+				const conditions = [];
+				if (options.organizationId && isValidUuid(options.organizationId)) {
+					conditions.push(eq(events.organizationId, options.organizationId));
+				}
+				if (options.workspaceId && isValidUuid(options.workspaceId)) {
+					conditions.push(eq(events.workspaceId, options.workspaceId));
+				} else if (options.workspaceSlug) {
+					const [workspace] = await db
+						.select({ id: workspaces.id })
+						.from(workspaces)
+						.where(eq(workspaces.slug, options.workspaceSlug))
+						.limit(1);
+					if (!workspace) return [];
+					conditions.push(eq(events.workspaceId, workspace.id));
+				}
+				if (options.type) conditions.push(eq(events.type, options.type));
+				if (options.actorKind) conditions.push(eq(events.actorKind, options.actorKind));
+				if (options.since) conditions.push(gte(events.createdAt, options.since));
+				if (options.until) conditions.push(lte(events.createdAt, options.until));
+				const limit = Math.min(Math.max(Math.floor(options.limit ?? 100), 1), 500);
+				const rows = await db
+					.select()
+					.from(events)
+					.where(conditions.length > 0 ? and(...conditions) : sql`true`)
+					.orderBy(desc(events.createdAt))
+					.limit(limit);
+				return rows.map(toEntry);
+			})
+	);
 }
 
 export async function countEventsByType(workspaceSlug: string): Promise<Map<string, number>> {

@@ -136,7 +136,24 @@ function createBetterAuth() {
 			organization({
 				requireEmailVerificationOnInvitation: true,
 				membershipLimit: resolveMembershipLimit(),
-				allowUserToCreateOrganization: true
+				allowUserToCreateOrganization: true,
+				organizationHooks: {
+					afterCreateOrganization: async ({ organization, user }) => {
+						try {
+							const mod = await import('./repositories/organization.repo.js');
+							await mod.provisionWorkspaceForOrganization({
+								organizationId: organization.id,
+								organizationName: organization.name,
+								userId: user.id
+							});
+						} catch (error) {
+							console.error(
+								'[auth] organization workspace provisioning failed:',
+								error instanceof Error ? error.message : 'unknown error'
+							);
+						}
+					}
+				}
 			}),
 			sveltekitCookies(() => {
 				try {

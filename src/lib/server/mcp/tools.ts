@@ -46,6 +46,7 @@ import { McpToolError, type RegisteredMcpTool } from './context.js';
 function readerFor(ctx: AuthenticatedMcpContext) {
 	return mcpReader(ctx.role, ctx.token.scopes, {
 		workspaceSlug: ctx.workspaceId,
+		organizationId: ctx.organizationId,
 		userId: ctx.user.id
 	});
 }

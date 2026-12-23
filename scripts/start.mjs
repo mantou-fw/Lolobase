@@ -1,6 +1,9 @@
 process.env.HOST ??= '127.0.0.1';
 process.env.PORT ??= '3000';
 process.env.ORIGIN ??= `http://${process.env.HOST}:${process.env.PORT}`;
+// Adapter-node defaults BODY_SIZE_LIMIT to 512K, which blocks legitimate uploads
+// up to the 15 MB asset cap. Keep headroom for multipart overhead.
+process.env.BODY_SIZE_LIMIT ??= '20M';
 
 const mod = await import('../build/index.js');
 

@@ -1,5 +1,6 @@
 import type { RbacRole } from '../../domain/rbac/rbac.types.js';
 import { canAccessPage } from '../../domain/rbac/rbac.policy.js';
+import { authenticatedReader, canRead } from '../../domain/page/page-access.js';
 import { isValidPagePath, normalizePagePath } from '../../domain/page/page-path.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { SlidingWindowRateLimiter } from '../security/rate-limit.js';
@@ -68,7 +69,21 @@ export async function recordPageCopyEvent(
 	const rate = copyEventLimiter.consume(`copy:${workspaceSlug}:${actor.id || 'unknown'}`);
 	if (!rate.allowed) return { recorded: false, reason: 'rate_limited' };
 	const page = await findPageByPath(pagePath, workspaceSlug);
-	if (!page) throw new AnalyticsInputError('Page not found');
+	if (
+		!page ||
+		(actor.rbacRole &&
+			!canRead(
+				authenticatedReader(actor.rbacRole, {
+					workspaceSlug,
+					...(page.workspaceId ? { workspaceId: page.workspaceId } : {}),
+					...(page.organizationId ? { organizationId: page.organizationId } : {})
+				}),
+				page
+			))
+	) {
+		// Same error for missing and inaccessible pages to avoid existence oracles.
+		throw new AnalyticsInputError('Page not found');
+	}
 	const event = await insertDocsEvent({
 		workspaceId: workspaceSlug,
 		eventType: 'copy_markdown',

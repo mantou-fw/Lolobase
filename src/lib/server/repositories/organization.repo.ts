@@ -1,5 +1,7 @@
-import { and, asc, eq } from 'drizzle-orm';
+import { and, asc, eq, isNull } from 'drizzle-orm';
 import { getDb } from '../db/bootstrap.js';
+import { withTx } from '../db/client.js';
+import { runWithTenantContext } from '../db/tenant-context.js';
 import type { Database, DbTransaction } from '../db/client.js';
 import {
 	organizationMembers,
@@ -167,6 +169,64 @@ export async function findOrganizationMembership(
  * newly created Better Auth user. First user becomes admin/owner; later users
  * become editors/members (matching native signup semantics).
  */
+export async function provisionWorkspaceForOrganization(input: {
+	organizationId: string;
+	organizationName?: string;
+	userId: string;
+	now?: Date;
+}): Promise<{ workspaceId: string } | null> {
+	if (!input.organizationId || !input.userId) return null;
+	const now = input.now ?? new Date();
+	return runWithTenantContext({ orgId: input.organizationId, source: 'default' }, () =>
+		withTx(async (tx) => {
+			const [existing] = await tx
+				.select({ id: workspaces.id })
+				.from(workspaces)
+				.where(eq(workspaces.organizationId, input.organizationId))
+				.limit(1);
+			if (existing) return { workspaceId: existing.id };
+			const [created] = await tx
+				.insert(workspaces)
+				.values({
+					organizationId: input.organizationId,
+					slug: 'default',
+					name: input.organizationName || 'Workspace',
+					description: '',
+					icon: '📚',
+					homePath: 'home',
+					showDraftsInSidebar: true,
+					requireApprovalForEdits: false,
+					isDefault: true,
+					createdAt: now,
+					updatedAt: now
+				})
+				.returning({ id: workspaces.id });
+			if (!created) return null;
+			const [adminRole] = await tx
+				.select({ id: roles.id })
+				.from(roles)
+				.where(and(eq(roles.slug, 'admin'), isNull(roles.workspaceId)))
+				.limit(1);
+			if (adminRole) {
+				await tx
+					.insert(workspaceMembers)
+					.values({
+						workspaceId: created.id,
+						userId: input.userId,
+						roleId: adminRole.id,
+						joinedAt: now,
+						createdAt: now,
+						updatedAt: now
+					})
+					.onConflictDoNothing({
+						target: [workspaceMembers.workspaceId, workspaceMembers.userId]
+					});
+			}
+			return { workspaceId: created.id };
+		})
+	);
+}
+
 export async function provisionUserForDefaultOrganization(input: {
 	userId: string;
 	email?: string;

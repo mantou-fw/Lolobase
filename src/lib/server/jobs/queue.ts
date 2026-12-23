@@ -1,6 +1,8 @@
 import { PgBoss } from 'pg-boss';
 import { getServerConfig } from '../config/env.js';
 import { isValidUuid } from '../db/record-id.js';
+import { withTx } from '../db/client.js';
+import { runWithTenantContext } from '../db/tenant-context.js';
 
 export interface BaseJobPayload {
 	/** Mandatory organization/tenant UUID for every job. */
@@ -82,7 +84,7 @@ function getJobState(): JobQueueState {
 
 function seedBuiltinQueues(state: JobQueueState): void {
 	const builtins: Array<[string, QueueConfigOptions]> = [
-		['asset.delete', { retryLimit: 3, retryDelay: 2, retryDelayMax: 120, retryBackoff: true }],
+		['asset.delete', { retryLimit: 10, retryDelay: 1, retryDelayMax: 5, retryBackoff: false }],
 		['asset.reconcile', { retryLimit: 2, retryDelay: 5, retryDelayMax: 300, retryBackoff: true }],
 		['reader.reindex', { retryLimit: 2, retryDelay: 2, retryDelayMax: 60, retryBackoff: true }]
 	];
@@ -231,13 +233,24 @@ async function attachHandlerToBoss(state: JobQueueState, name: string): Promise<
 				});
 				const startedAt = Date.now();
 				try {
-					await registered.handler(payload, {
-						jobId: job.id,
-						name,
-						attempt: job.retryCount,
+					const tenantContext = {
 						orgId: payload.orgId,
+						source: 'default' as const,
 						...(payload.workspaceId ? { workspaceId: payload.workspaceId } : {})
-					});
+					};
+					const { bootstrapDb } = await import('../db/bootstrap.js');
+					await bootstrapDb();
+					await runWithTenantContext(tenantContext, () =>
+						withTx((tx) =>
+							registered.handler(payload, {
+								jobId: job.id,
+								name,
+								attempt: job.retryCount,
+								orgId: payload.orgId,
+								...(payload.workspaceId ? { workspaceId: payload.workspaceId } : {})
+							})
+						)
+					);
 					structuredLog('job.completed', {
 						jobName: name,
 						jobId: job.id,
@@ -306,12 +319,21 @@ export async function startJobQueue(options: StartJobQueueOptions = {}): Promise
 		}
 		if (state.workerEnabled) {
 			try {
-				await boss.schedule(
-					'asset.reconcile',
-					'0 3 * * *',
-					{ orgId: '00000000-0000-4000-8000-000000000001' },
-					{ singletonKey: 'daily-asset-reconcile' }
+				const { bootstrapDb } = await import('../db/bootstrap.js');
+				await bootstrapDb();
+				const { getPool } = await import('../db/client.js');
+				const orgRows = await getPool().query<{ id: string }>(
+					`SELECT id::text AS id FROM organizations ORDER BY created_at, id`
 				);
+				for (const row of orgRows.rows) {
+					if (!isValidUuid(row.id)) continue;
+					await boss.schedule(
+						'asset.reconcile',
+						'0 3 * * *',
+						{ orgId: row.id },
+						{ singletonKey: `daily-asset-reconcile-${row.id}` }
+					);
+				}
 			} catch (error) {
 				structuredLog(
 					'queue.schedule_failed',

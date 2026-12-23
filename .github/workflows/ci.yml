@@ -40,6 +40,9 @@ jobs:
       # tests (T-20261223-05) cannot silently pass via superuser privileges.
       # Dedicated migration/runtime role split env vars belong to T-05.
       DATABASE_URL: postgres://lolobase_app:ci-only-app-password@127.0.0.1:5432/lolobase_test
+      BETTER_AUTH_DATABASE_URL: postgres://lolobase_auth:ci-only-auth-password@127.0.0.1:5432/lolobase_test
+      # Admin connection used ONLY by migrations/seed/grant setup (never tenant queries).
+      MIGRATION_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/lolobase_test
       # Admin connection used ONLY by the setup step below (never by tests).
       ADMIN_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/lolobase_test
       PGVECTOR_ENABLED: 'true'
@@ -79,34 +82,41 @@ jobs:
 
           const APP_ROLE = 'lolobase_app';
           const APP_PASSWORD = 'ci-only-app-password';
-          if (!/^[a-z_][a-z0-9_]*$/.test(APP_ROLE) || !/^[A-Za-z0-9_-]+$/.test(APP_PASSWORD)) {
-            throw new Error('Unsafe CI role credentials');
+          const AUTH_ROLE = 'lolobase_auth';
+          const AUTH_PASSWORD = 'ci-only-auth-password';
+          for (const [role, password] of [[APP_ROLE, APP_PASSWORD], [AUTH_ROLE, AUTH_PASSWORD]]) {
+            if (!/^[a-z_][a-z0-9_]*$/.test(role) || !/^[A-Za-z0-9_-]+$/.test(password)) {
+              throw new Error('Unsafe CI role credentials');
+            }
           }
-          const roleAttrs = `LOGIN PASSWORD '${APP_PASSWORD}' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE`;
+          const roleAttrs = (password) => `LOGIN PASSWORD '${password}' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE`;
 
           const client = new pg.Client({ connectionString: process.env.ADMIN_DATABASE_URL });
           try {
             await client.connect();
-            const existing = await client.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [APP_ROLE]);
-            if (existing.rowCount === 0) {
-              await client.query(`CREATE ROLE ${APP_ROLE} WITH ${roleAttrs}`);
-            } else {
-              await client.query(`ALTER ROLE ${APP_ROLE} WITH ${roleAttrs}`);
+            for (const [role, password] of [[APP_ROLE, APP_PASSWORD], [AUTH_ROLE, AUTH_PASSWORD]]) {
+              const existing = await client.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [role]);
+              if (existing.rowCount === 0) {
+                await client.query(`CREATE ROLE ${role} WITH ${roleAttrs(password)}`);
+              } else {
+                await client.query(`ALTER ROLE ${role} WITH ${roleAttrs(password)}`);
+              }
             }
             await client.query('CREATE EXTENSION IF NOT EXISTS pgcrypto;');
             await client.query('CREATE EXTENSION IF NOT EXISTS pg_trgm;');
             await client.query('CREATE EXTENSION IF NOT EXISTS vector;');
-            await client.query(`ALTER DATABASE lolobase_test OWNER TO ${APP_ROLE};`);
 
-            const { rows } = await client.query(
-              'SELECT rolsuper, rolbypassrls, rolcreatedb, rolcreaterole, rolcanlogin FROM pg_roles WHERE rolname = $1',
-              [APP_ROLE]
-            );
-            const role = rows[0];
-            if (!role || role.rolsuper || role.rolbypassrls || role.rolcreatedb || role.rolcreaterole || !role.rolcanlogin) {
-              throw new Error(`Unexpected app role attributes: ${JSON.stringify(role)}`);
+            for (const role of [APP_ROLE, AUTH_ROLE]) {
+              const { rows } = await client.query(
+                'SELECT rolsuper, rolbypassrls, rolcreatedb, rolcreaterole, rolcanlogin FROM pg_roles WHERE rolname = $1',
+                [role]
+              );
+              const attrs = rows[0];
+              if (!attrs || attrs.rolsuper || attrs.rolbypassrls || attrs.rolcreatedb || attrs.rolcreaterole || !attrs.rolcanlogin) {
+                throw new Error(`Unexpected CI role attributes for ${role}: ${JSON.stringify(attrs)}`);
+              }
+              console.log('Admin setup verified for role:', role, attrs);
             }
-            console.log('Admin setup verified for role:', APP_ROLE, role);
           } catch (error) {
             console.error('Failed to set up CI PostgreSQL role/extensions:', error);
             process.exitCode = 1;

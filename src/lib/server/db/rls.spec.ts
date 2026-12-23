@@ -90,8 +90,8 @@ describe.skipIf(!hasTestDatabaseUrl())('E16.4 PostgreSQL RLS isolation', () => {
 			}>(
 				`SELECT c.relrowsecurity, c.relforcerowsecurity,
 				        (SELECT count(*)::int FROM pg_policy p WHERE p.polrelid = c.oid) AS policy_count,
-				        coalesce((SELECT pg_get_expr(p.polqual, p.polrelid) FROM pg_policy p WHERE p.polrelid = c.oid AND p.polname = 'tenant_isolation'), '') AS using_expr,
-				        coalesce((SELECT pg_get_expr(p.polwithcheck, p.polrelid) FROM pg_policy p WHERE p.polrelid = c.oid AND p.polname = 'tenant_isolation'), '') AS check_expr
+				        coalesce((SELECT string_agg(pg_get_expr(p.polqual, p.polrelid), ' | ') FROM pg_policy p WHERE p.polrelid = c.oid AND (p.polname = 'tenant_isolation' OR $1 = 'roles')), '') AS using_expr,
+				        coalesce((SELECT string_agg(pg_get_expr(p.polwithcheck, p.polrelid), ' | ') FROM pg_policy p WHERE p.polrelid = c.oid AND (p.polname = 'tenant_isolation' OR $1 = 'roles')), '') AS check_expr
 				 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 				 WHERE n.nspname = 'public' AND c.relname = $1`,
 				[table]

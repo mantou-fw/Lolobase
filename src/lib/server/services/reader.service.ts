@@ -183,7 +183,10 @@ export function buildReaderMessages(
 
 function sanitizeAnchor(raw: string): string {
 	const normalized = raw.trim().toLowerCase();
-	return /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(normalized) ? normalized : '';
+	if (!normalized || normalized.length > 200) return '';
+	if (/[^\p{L}\p{N}\p{M}_-]/u.test(normalized)) return '';
+	if (normalized.startsWith('-') || normalized.endsWith('-')) return '';
+	return normalized;
 }
 
 function citedContextIndexes(answer: string, maxIndex: number): number[] {

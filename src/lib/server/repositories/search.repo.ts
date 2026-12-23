@@ -1,7 +1,11 @@
 import { recordEvent } from './events.repo.js';
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
+import { getDb as getBootstrappedDb } from '../db/bootstrap.js';
+import { withTx } from '../db/client.js';
+import { getTenantContext, runWithTenantContext } from '../db/tenant-context.js';
 import { isValidUuid } from '../db/record-id.js';
+import { DEFAULT_ORGANIZATION_ID } from './organization.repo.js';
 import {
 	pages,
 	searchAnalytics,
@@ -143,43 +147,74 @@ export async function searchPageCandidates(
 	}));
 }
 
+async function resolveAnalyticsTenant(workspaceSlug: string): Promise<{
+	orgId: string;
+	source: 'session' | 'default' | 'url' | 'host';
+}> {
+	const current = getTenantContext();
+	if (current?.orgId) return { orgId: current.orgId, source: current.source ?? 'session' };
+	try {
+		const db = await getBootstrappedDb();
+		const result = await db.execute(
+			sql`SELECT * FROM "lolobase_resolve_workspace_slug"(${workspaceSlug})`
+		);
+		const rows = result.rows as Array<{ organization_id?: string }>;
+		if (rows.length === 1 && rows[0]?.organization_id && isValidUuid(rows[0].organization_id)) {
+			return { orgId: rows[0].organization_id, source: 'default' };
+		}
+	} catch {
+		// Fall back to default tenant when migration helper is unavailable.
+	}
+	return { orgId: DEFAULT_ORGANIZATION_ID, source: 'default' };
+}
+
 /** Records every search (including zero-result queries) in search_analytics. */
 export async function recordSearchAnalytics(
 	input: RecordSearchAnalyticsInput
 ): Promise<SearchAnalyticsEntry | null> {
-	const { db, workspaceId: wsUuid } = await findWorkspaceScope(input.workspaceId);
-	if (!wsUuid) return null;
-	const [created] = await db
-		.insert(searchAnalytics)
-		.values({
-			workspaceId: wsUuid,
-			userId: input.userId && isValidUuid(input.userId) ? input.userId : null,
-			query: input.query,
-			scope: input.scope ?? 'all',
-			resultCount: input.resultCount,
-			zeroResult: input.zeroResult ?? input.resultCount === 0,
-			durationMs: input.durationMs ?? null,
-			clickedPageId:
-				input.clickedPageId && isValidUuid(input.clickedPageId) ? input.clickedPageId : null,
-			createdAt: new Date()
-		})
-		.returning();
+	const tenant = await resolveAnalyticsTenant(input.workspaceId);
+	return runWithTenantContext({ orgId: tenant.orgId, source: tenant.source }, () =>
+		withTx(async (tx) => {
+			const db = tx as unknown as Awaited<ReturnType<typeof getBootstrappedDb>>;
+			const { workspaceId: wsUuid } = await findWorkspaceScope(input.workspaceId);
+			if (!wsUuid) return null;
+			const [created] = await db
+				.insert(searchAnalytics)
+				.values({
+					workspaceId: wsUuid,
+					userId: input.userId && isValidUuid(input.userId) ? input.userId : null,
+					query: input.query,
+					scope: input.scope ?? 'all',
+					resultCount: input.resultCount,
+					zeroResult: input.zeroResult ?? input.resultCount === 0,
+					durationMs: input.durationMs ?? null,
+					clickedPageId:
+						input.clickedPageId && isValidUuid(input.clickedPageId)
+							? input.clickedPageId
+							: null,
+					createdAt: new Date()
+				})
+				.returning();
 
-	if (!created) throw new Error('Failed to record search analytics');
-	await recordEvent({
-		workspaceSlug: input.workspaceId,
-		type: 'search',
-		actorKind: input.userId ? 'human' : 'system',
-		actorId: input.userId ?? null,
-		path: '',
-		meta: {
-			scope: input.scope ?? 'all',
-			resultCount: input.resultCount,
-			zeroResult: input.zeroResult ?? input.resultCount === 0,
-			durationMs: input.durationMs ?? null
-		}
-	});
-	return mapAnalyticsRow(created, input.workspaceId);
+			if (!created) throw new Error('Failed to record search analytics');
+			await recordEvent({
+				organizationId: tenant.orgId,
+				workspaceId: wsUuid,
+				workspaceSlug: input.workspaceId,
+				type: 'search',
+				actorKind: input.userId ? 'human' : 'system',
+				actorId: input.userId ?? null,
+				path: '',
+				meta: {
+					scope: input.scope ?? 'all',
+					resultCount: input.resultCount,
+					zeroResult: input.zeroResult ?? input.resultCount === 0,
+					durationMs: input.durationMs ?? null
+				}
+			});
+			return mapAnalyticsRow(created, input.workspaceId);
+		})
+	);
 }
 
 export async function listSearchAnalytics(

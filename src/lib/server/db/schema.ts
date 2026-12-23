@@ -330,6 +330,7 @@ export const sessions = pgTable(
 		lastSeenAt: timestampWithTimezone('last_seen_at').notNull().defaultNow(),
 		userAgent: text('user_agent').notNull().default(''),
 		ipAddress: text('ip_address').notNull().default(''),
+		legacySession: boolean('legacy_session').notNull().default(true),
 		createdAt: timestampWithTimezone('created_at').notNull().defaultNow()
 	},
 	(t) => [

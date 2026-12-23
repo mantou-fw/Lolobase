@@ -104,6 +104,22 @@ export const handle: Handle = async ({ event, resolve }) => {
 	}
 
 	const request = (event as { request?: Request }).request;
+	const hostHeader = request?.headers?.get('host') ?? null;
+	let requestHostname = event.url.hostname;
+	if (hostHeader) {
+		const trimmed = hostHeader.trim();
+		if (trimmed.startsWith('[')) {
+			const end = trimmed.indexOf(']');
+			requestHostname = end > 0 ? trimmed.slice(0, end + 1) : trimmed;
+		} else if (trimmed) {
+			requestHostname = trimmed.split(':')[0] || requestHostname;
+		}
+	}
+	// Host/URL tenant resolution (E16.3). Unknown hosts fall back to the
+	// default organization for single-tenant self-host compatibility. This also
+	// triggers lazy bootstrap before any auth-pool configuration is needed.
+	const org = await resolveTenantContext({ hostname: requestHostname });
+	const tenantContext = { orgId: org.orgId, source: org.source };
 	const cookieHeader = request?.headers?.get('cookie') ?? null;
 	const token = event.cookies.get(AUTH_COOKIE_NAME);
 	const hasBetterAuth = hasBetterAuthCookie(cookieHeader);
@@ -121,12 +137,6 @@ export const handle: Handle = async ({ event, resolve }) => {
 		}
 	}
 	const rawWorkspaceCookie = event.cookies.get(WORKSPACE_COOKIE_NAME);
-
-	// Host/URL tenant resolution (E16.3). Unknown hosts fall back to the
-	// default organization for single-tenant self-host compatibility.
-	const hostname = event.url.hostname;
-	const org = await resolveTenantContext({ hostname });
-	const tenantContext = { orgId: org.orgId, source: org.source };
 
 	let response: Response;
 	try {

@@ -6,9 +6,9 @@ import { getAssetDownload, removeAsset } from '#lib/server/services/asset.servic
 import type { RequestHandler } from './$types';
 
 export const GET: RequestHandler = async ({ params }) => {
-	await assertPermission('pages:read');
+	const actor = await assertPermission('pages:read');
 	const workspace = await resolveActiveWorkspaceSlug();
-	const download = await getAssetDownload(params.id, workspace);
+	const download = await getAssetDownload(params.id, workspace, actor.rbacRole);
 	if (!download) {
 		error(404, 'Asset not found');
 	}
@@ -17,6 +17,9 @@ export const GET: RequestHandler = async ({ params }) => {
 			status: 302,
 			headers: {
 				Location: download.url,
+				'Content-Type': 'application/octet-stream',
+				'Content-Disposition': 'attachment',
+				'Content-Security-Policy': "default-src 'none'; sandbox",
 				'Cache-Control': 'private, no-store',
 				'Referrer-Policy': 'no-referrer',
 				'X-Content-Type-Options': 'nosniff'

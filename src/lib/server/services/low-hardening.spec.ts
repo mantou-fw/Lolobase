@@ -344,7 +344,9 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch B: low-risk hardening', () => {
 	});
 
 	it('L-02: trigram candidate predicates are index-usable (GIN trigram plan)', async () => {
-		const client = await getPool().connect();
+		const { createMigrationPool } = await import('../db/bootstrap.js');
+		const pool = createMigrationPool();
+		const client = await pool.connect();
 		try {
 			// Forced RLS acts as a security barrier for non-leakproof trigram
 			// operators; temporarily bypass FORCE as the table owner inside a
@@ -370,6 +372,7 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch B: low-risk hardening', () => {
 				// Transaction already rolled back.
 			}
 			client.release();
+			await pool.end().catch(() => undefined);
 		}
 	});
 });

@@ -38,7 +38,14 @@ export interface ObjectStore {
 		options: { expiresInSeconds?: number; contentType: string; contentLength: number }
 	): Promise<string | null>;
 	/** Null means the server should stream the object directly. */
-	presignGet(key: string, options?: { expiresInSeconds?: number }): Promise<string | null>;
+	presignGet(
+		key: string,
+		options?: {
+			expiresInSeconds?: number;
+			contentType?: string;
+			contentDisposition?: string;
+		}
+	): Promise<string | null>;
 	/** Optional listing used by reconciliation (S3 prefix / local directory). */
 	listKeys?(prefix: string): Promise<string[]>;
 }
@@ -350,9 +357,19 @@ export function createS3ObjectStore(config: StorageConfig = getStorageConfig()):
 				Math.max(options.expiresInSeconds ?? config.presignGetTtlSeconds, 1),
 				3600
 			);
-			return getSignedUrl(client, new GetObjectCommand({ Bucket: bucket, Key: key }), {
-				expiresIn
-			});
+			return getSignedUrl(
+				client,
+				new GetObjectCommand({
+					Bucket: bucket,
+					Key: key,
+					...(options.contentType ? { ResponseContentType: options.contentType } : {}),
+					...(options.contentDisposition
+						? { ResponseContentDisposition: options.contentDisposition }
+						: {}),
+					ResponseCacheControl: 'private, no-store'
+				}),
+				{ expiresIn }
+			);
 		},
 		async listKeys(prefix) {
 			const keys: string[] = [];

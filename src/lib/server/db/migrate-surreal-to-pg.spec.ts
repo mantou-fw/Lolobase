@@ -39,7 +39,7 @@ describe.skipIf(!hasTestDatabaseUrl())('migrate-surreal-to-pg script', () => {
 		fixture = JSON.parse(await readFile(FIXTURE_PATH, 'utf8'));
 		firstReport = await migrateSurrealToPg({
 			input: fixture,
-			databaseUrl: process.env.DATABASE_URL,
+			databaseUrl: process.env.MIGRATION_DATABASE_URL?.trim() || process.env.DATABASE_URL,
 			sampleSize: 10
 		});
 	});
@@ -258,7 +258,7 @@ describe.skipIf(!hasTestDatabaseUrl())('migrate-surreal-to-pg script', () => {
 	it('is rerunnable without duplicating rows or changing the reconciliation report', async () => {
 		const secondReport = await migrateSurrealToPg({
 			input: fixture,
-			databaseUrl: process.env.DATABASE_URL,
+			databaseUrl: process.env.MIGRATION_DATABASE_URL?.trim() || process.env.DATABASE_URL,
 			sampleSize: 10
 		});
 		expect(secondReport.tableCounts).toEqual(firstReport.tableCounts);

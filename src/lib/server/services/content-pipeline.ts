@@ -403,12 +403,13 @@ function addLink(
 	analysis: PipelineAnalysis,
 	rawHref: string,
 	text: string,
-	options: RenderMarkdownOptions
+	options: RenderMarkdownOptions,
+	indexAsset = true
 ): void {
 	const href = rawHref.trim();
 	if (!href) return;
 	const classified = classifyHref(href, options.workspaceSlug);
-	if (classified.assetId) analysis.assetIds.add(classified.assetId);
+	if (indexAsset && classified.assetId) analysis.assetIds.add(classified.assetId);
 	const link: ContentLink = {
 		kind: classified.kind,
 		href,
@@ -428,6 +429,8 @@ function addRawHtmlAssetsAndLinks(
 	rawHtml: string,
 	options: RenderMarkdownOptions
 ): void {
+	// HTML comments are inert; never index asset refs/links from commented markup.
+	if (rawHtml.trimStart().startsWith('<!--')) return;
 	for (const match of rawHtml.matchAll(HTML_ASSET_RE)) {
 		const id = match[1]?.toLowerCase();
 		if (id && isValidUuid(id)) analysis.assetIds.add(id);
@@ -470,7 +473,7 @@ function annotateMdast(
 					}
 				};
 				state.headingAudit.push({ depth, id, text: auditText, topLevel });
-				if (depth >= 2 && depth <= 4) {
+				if (topLevel && depth >= 2 && depth <= 4) {
 					state.toc.push({ id, text: auditText, depth });
 				}
 				continue;
@@ -557,7 +560,19 @@ function transformMdast(
 					: typeof current.alt === 'string'
 						? current.alt
 						: '';
-			addLink(state.analysis, current.url ?? '', text, options);
+			let indexAsset = true;
+			if (current.type === 'link') {
+				const start = current.position?.start?.offset;
+				const end = current.position?.end?.offset;
+				const raw =
+					typeof start === 'number' && typeof end === 'number'
+						? source.slice(start, end).trim()
+						: '';
+				const url = current.url ?? '';
+				// GFM bare-URL autolinks in prose are not authored asset/link references.
+				if (raw && (raw === url || raw === `<${url}>`)) indexAsset = false;
+			}
+			addLink(state.analysis, current.url ?? '', text, options, indexAsset);
 		} else if (current.type === 'linkReference' || current.type === 'imageReference') {
 			const key = (current.identifier ?? current.label ?? '').trim().toLowerCase();
 			const url = definitions.get(key) ?? '';

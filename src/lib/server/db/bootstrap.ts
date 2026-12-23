@@ -1,13 +1,19 @@
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
+import { drizzle } from 'drizzle-orm/node-postgres';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Pool, type PoolConfig } from 'pg';
+import * as schema from './schema.js';
 import {
 	checkConnection,
+	DEFAULT_SESSION_ORG_ID,
 	getActiveTransaction,
 	getDb as getDrizzleDb,
 	getPool,
+	setDerivedAuthDatabaseUrl,
 	type Database
 } from './client.js';
+import { getServerConfig } from '../config/env.js';
 import { seedDatabase, type SeedSummary } from './seed-data.js';
 
 export const REQUIRED_EXTENSIONS = ['pgcrypto', 'pg_trgm', 'vector'] as const;
@@ -66,8 +72,74 @@ function assertMigrationsFolderExists(folder: string): void {
 	}
 }
 
-async function ensureExtensions(): Promise<string[]> {
-	const pool = getPool();
+/**
+ * Migration/seed connection. Uses a dedicated owner/admin role when provided so
+ * the runtime DATABASE_URL role never owns tables (and cannot DISABLE RLS).
+ */
+export function resolveMigrationDatabaseUrl(): string {
+	return (
+		process.env.MIGRATION_DATABASE_URL?.trim() ||
+		process.env.ADMIN_DATABASE_URL?.trim() ||
+		process.env.DATABASE_ADMIN_URL?.trim() ||
+		process.env.QA_GATE2_ADMIN_DB_URL?.trim() ||
+		process.env.DATABASE_URL?.trim() ||
+		getServerConfig().databaseUrl
+	);
+}
+
+export function createMigrationPool(): Pool {
+	const config = getServerConfig();
+	const url = resolveMigrationDatabaseUrl();
+	const ssl = url.startsWith('postgres://') || url.startsWith('postgresql://');
+	const poolConfig: PoolConfig = {
+		connectionString: url,
+		max: 2,
+		idleTimeoutMillis: 10_000,
+		connectionTimeoutMillis: 10_000,
+		allowExitOnIdle: true,
+		application_name: 'lolobase-migrate',
+		options: `-c app.org_id=${DEFAULT_SESSION_ORG_ID} -c app.migration=on -c app.auth_context=on`,
+		...(ssl && config.pgSslMode === 'disable' ? { ssl: false } : {})
+	};
+	return new Pool(poolConfig);
+}
+
+function quoteLiteral(value: string): string {
+	return `'${value.replaceAll("'", "''")}'`;
+}
+
+function quoteIdent(value: string): string {
+	return `"${value.replaceAll('"', '""')}"`;
+}
+
+function isValidRoleName(value: string): boolean {
+	return /^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(value);
+}
+
+function parseUrlUser(rawUrl: string): { username: string; password: string } | null {
+	try {
+		const parsed = new URL(rawUrl);
+		if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') return null;
+		return {
+			username: decodeURIComponent(parsed.username),
+			password: decodeURIComponent(parsed.password)
+		};
+	} catch {
+		return null;
+	}
+}
+
+function replaceUrlUser(rawUrl: string, newUsername: string): string | null {
+	try {
+		const parsed = new URL(rawUrl);
+		parsed.username = newUsername;
+		return parsed.toString();
+	} catch {
+		return null;
+	}
+}
+
+async function ensureExtensions(pool: Pool): Promise<string[]> {
 	// Avoid requiring superuser/CREATE EXTENSION privileges when a DBA has
 	// already installed the extensions: only attempt creation for missing ones.
 	const existingResult = await pool.query<{ extname: string }>(
@@ -79,7 +151,6 @@ async function ensureExtensions(): Promise<string[]> {
 	for (const extension of REQUIRED_EXTENSIONS) {
 		if (existing.has(extension)) continue;
 		try {
-			// Extension names come from a fixed allowlist, not user input.
 			await pool.query(`CREATE EXTENSION IF NOT EXISTS "${extension}"`);
 		} catch (error) {
 			// Handle a concurrent install between the check and CREATE.
@@ -102,50 +173,240 @@ async function ensureExtensions(): Promise<string[]> {
 	return [...REQUIRED_EXTENSIONS];
 }
 
+async function ensureRoleForAuth(
+	pool: Pool,
+	roleName: string,
+	password: string
+): Promise<boolean> {
+	if (!isValidRoleName(roleName)) return false;
+	const roleAttrs = 'LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE';
+	const existing = await pool.query<{ rolsuper: boolean; rolbypassrls: boolean; rolcanlogin: boolean }>(
+		'SELECT rolsuper, rolbypassrls, rolcanlogin FROM pg_roles WHERE rolname = $1',
+		[roleName]
+	);
+	try {
+		if (existing.rows.length === 0) {
+			await pool.query(
+				`CREATE ROLE ${quoteIdent(roleName)} WITH ${roleAttrs}${
+					password ? ` PASSWORD ${quoteLiteral(password)}` : ''
+				}`
+			);
+		} else {
+			const row = existing.rows[0]!;
+			if (row.rolsuper || row.rolbypassrls || !row.rolcanlogin) {
+				await pool.query(`ALTER ROLE ${quoteIdent(roleName)} WITH ${roleAttrs}`);
+			}
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Applies least-privilege grants after migrations. When a distinct auth role is
+ * configured/derived, the runtime app role loses access to auth credential and
+ * session tables and receives only non-secret columns of `users`; the auth role
+ * receives auth-table access (never tenant business tables).
+ */
+async function applyRuntimeRoleGrants(migrationPool: Pool): Promise<void> {
+	const runtimeUrl =
+		process.env.DATABASE_URL?.trim() || getServerConfig().databaseUrl;
+	const migrationUrl = resolveMigrationDatabaseUrl();
+	const runtimeIdentity = parseUrlUser(runtimeUrl);
+	if (!runtimeIdentity || !isValidRoleName(runtimeIdentity.username)) return;
+	const runtimeRole = runtimeIdentity.username;
+	const migrationIdentity = parseUrlUser(migrationUrl);
+	const migrationRole = migrationIdentity?.username ?? '';
+
+	const roleCaps = await migrationPool.query<{
+		rolsuper: boolean;
+		rolcreaterole: boolean;
+	}>(
+		`SELECT rolsuper, rolcreaterole FROM pg_roles WHERE rolname = current_user`
+	);
+	const canCreateRole = Boolean(roleCaps.rows[0]?.rolsuper || roleCaps.rows[0]?.rolcreaterole);
+
+	let authRole = runtimeRole;
+	let explicitAuthUrl = process.env.BETTER_AUTH_DATABASE_URL?.trim() || '';
+	if (explicitAuthUrl) {
+		const explicitIdentity = parseUrlUser(explicitAuthUrl);
+		if (explicitIdentity && isValidRoleName(explicitIdentity.username)) {
+			if (explicitIdentity.username !== runtimeRole) {
+				authRole = explicitIdentity.username;
+				if (canCreateRole) {
+					await ensureRoleForAuth(migrationPool, authRole, explicitIdentity.password);
+				}
+			} else {
+				authRole = runtimeRole;
+			}
+		}
+	} else if (canCreateRole) {
+		const candidate = `${runtimeRole}_auth`;
+		if (candidate !== runtimeRole && candidate.length <= 63 && isValidRoleName(candidate)) {
+			const created = await ensureRoleForAuth(migrationPool, candidate, runtimeIdentity.password);
+			if (created) {
+				const derived = replaceUrlUser(runtimeUrl, candidate);
+				if (derived) {
+					authRole = candidate;
+					explicitAuthUrl = derived;
+				}
+			}
+		}
+	}
+	if (explicitAuthUrl && authRole !== runtimeRole) {
+		setDerivedAuthDatabaseUrl(explicitAuthUrl);
+	} else {
+		setDerivedAuthDatabaseUrl(null);
+	}
+	const authSeparated = authRole !== runtimeRole;
+	const runtimeSeparated = runtimeRole !== migrationRole;
+
+	// Tenant-derivation triggers must see the referenced workspace across
+	// tenants for validation. With a separate privileged migration role the
+	// SECURITY DEFINER owner can read it; in single-role non-superuser mode
+	// (owner is subject to FORCE RLS) fall back to SECURITY INVOKER so caller
+	// row visibility applies and hidden/cross-tenant workspaces fail closed.
+	try {
+		await migrationPool.query(
+			`ALTER FUNCTION "lolobase_fill_workspace_organization_id"() SECURITY ${
+				runtimeSeparated ? 'DEFINER' : 'INVOKER'
+			}`
+		);
+	} catch {
+		// Older/local schema without the trigger function.
+	}
+
+	const dbName = await migrationPool
+		.query<{ current_database: string }>('SELECT current_database()')
+		.then((r) => r.rows[0]?.current_database ?? '');
+	const rt = quoteIdent(runtimeRole);
+
+	await migrationPool.query(`GRANT USAGE ON SCHEMA public TO ${rt}`);
+	if (dbName) {
+		try {
+			await migrationPool.query(`GRANT CREATE ON DATABASE ${quoteIdent(dbName)} TO ${rt}`);
+		} catch {
+			// Not critical when migration role lacks grant option.
+		}
+	}
+	await migrationPool.query(
+		`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${rt}`
+	);
+	await migrationPool.query(
+		`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${rt}`
+	);
+	await migrationPool.query(`GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO ${rt}`);
+	if (runtimeSeparated) {
+		await migrationPool.query(`REVOKE TRUNCATE ON ALL TABLES IN SCHEMA public FROM ${rt}`);
+		await migrationPool.query(
+			`REVOKE UPDATE, DELETE, TRUNCATE ON TABLE "events" FROM ${rt}`
+		);
+		await migrationPool.query(`GRANT SELECT, INSERT ON TABLE "events" TO ${rt}`);
+	}
+
+	if (authSeparated && runtimeSeparated) {
+		// App runtime role must never read/write auth credentials or sessions.
+		// Auth tables with RLS stay SELECT-able but return 0 rows for the app
+		// role (auth_context off); credential writes are denied at ACL level.
+		for (const table of ['account', 'session', 'verification']) {
+			await migrationPool.query(
+				`REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE ${quoteIdent(table)} FROM ${rt}`
+			);
+			await migrationPool.query(`GRANT SELECT ON TABLE ${quoteIdent(table)} TO ${rt}`);
+		}
+		await migrationPool.query(`REVOKE ALL ON TABLE "sessions" FROM ${rt}`);
+		await migrationPool.query(`REVOKE ALL ON TABLE "users" FROM ${rt}`);
+		await migrationPool.query(
+			`GRANT SELECT (id, email, name, role, avatar_color, email_verified, image, created_at, updated_at) ON TABLE "users" TO ${rt}`
+		);
+		await migrationPool.query(
+			`GRANT UPDATE (email, name, role, avatar_color, email_verified, image, updated_at) ON TABLE "users" TO ${rt}`
+		);
+
+		const at = quoteIdent(authRole);
+		await migrationPool.query(`GRANT USAGE ON SCHEMA public TO ${at}`);
+		await migrationPool.query(
+			`GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "users", "account", "session", "verification", "sessions", "organizations", "member", "invitation" TO ${at}`
+		);
+		await migrationPool.query(
+			`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${at}`
+		);
+		await migrationPool.query(`GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO ${at}`);
+		for (const table of ['member', 'invitation', 'sessions']) {
+			await migrationPool.query(
+				`DROP POLICY IF EXISTS "auth_role_full" ON ${quoteIdent(table)}`
+			);
+			await migrationPool.query(
+				`CREATE POLICY "auth_role_full" ON ${quoteIdent(table)} FOR ALL TO ${at} USING (true) WITH CHECK (true)`
+			);
+		}
+	} else if (migrationRole === runtimeRole) {
+		// Single-role local fallback keeps existing behavior usable.
+		await migrationPool.query(
+			`GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA public TO ${rt}`
+		);
+	} else {
+		await migrationPool.query(
+			`GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "users", "account", "session", "verification", "sessions", "organizations", "member", "invitation" TO ${rt}`
+		);
+	}
+}
+
 export const BOOTSTRAP_ADVISORY_LOCK_KEY = 20261222;
 
 async function runBootstrap(options: BootstrapOptions): Promise<BootstrapResult> {
-	const lockClient = await getPool().connect();
+	const migrationPool = createMigrationPool();
 	try {
-		// Cross-process advisory lock held on one dedicated connection for the
-		// full migrate + seed sequence; released even on failure.
-		await lockClient.query('SELECT pg_advisory_lock($1::bigint)', [
-			BOOTSTRAP_ADVISORY_LOCK_KEY
-		]);
+		const lockClient = await migrationPool.connect();
 		try {
-			const serverVersion = await checkConnection();
-
-			const extensions =
-				options.createExtensions === false ? [] : await ensureExtensions();
-
-			const migrationsFolder = resolveMigrationsFolder(options.migrationsFolder);
-			if (options.runMigrations !== false) {
-				assertMigrationsFolderExists(migrationsFolder);
-				await migrate(getDrizzleDb(), { migrationsFolder });
-			}
-
-			let seed: SeedSummary | null = null;
-			if (options.runSeed !== false) {
-				seed = await seedDatabase(getDrizzleDb());
-			}
-
-			return {
-				serverVersion,
-				migrationsFolder,
-				extensions,
-				seed
-			};
-		} finally {
+			// Cross-process advisory lock held on one dedicated connection for the
+			// full migrate + seed sequence; released even on failure.
+			await lockClient.query('SELECT pg_advisory_lock($1::bigint)', [
+				BOOTSTRAP_ADVISORY_LOCK_KEY
+			]);
 			try {
-				await lockClient.query('SELECT pg_advisory_unlock($1::bigint)', [
-					BOOTSTRAP_ADVISORY_LOCK_KEY
-				]);
-			} catch {
-				// Connection release below also frees the session lock.
+				const serverVersion = await checkConnection();
+
+				const extensions =
+					options.createExtensions === false
+						? []
+						: await ensureExtensions(migrationPool);
+
+				const migrationsFolder = resolveMigrationsFolder(options.migrationsFolder);
+				const migrationDb = drizzle(migrationPool, { schema });
+				if (options.runMigrations !== false) {
+					assertMigrationsFolderExists(migrationsFolder);
+					await migrate(migrationDb, { migrationsFolder });
+				}
+
+				let seed: SeedSummary | null = null;
+				if (options.runSeed !== false) {
+					seed = await seedDatabase(migrationDb);
+				}
+
+				await applyRuntimeRoleGrants(migrationPool);
+
+				return {
+					serverVersion,
+					migrationsFolder,
+					extensions,
+					seed
+				};
+			} finally {
+				try {
+					await lockClient.query('SELECT pg_advisory_unlock($1::bigint)', [
+						BOOTSTRAP_ADVISORY_LOCK_KEY
+					]);
+				} catch {
+					// Connection release below also frees the session lock.
+				}
 			}
+		} finally {
+			lockClient.release();
 		}
 	} finally {
-		lockClient.release();
+		await migrationPool.end().catch(() => undefined);
 	}
 }
 

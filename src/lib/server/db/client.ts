@@ -130,8 +130,8 @@ function getAuthSingletonState(): AuthPgSingletonState {
 
 function buildAuthPoolConfig(): PoolConfig {
 	const config = getServerConfig();
-	const authDatabaseUrl =
-		process.env.BETTER_AUTH_DATABASE_URL?.trim() || config.databaseUrl;
+	const explicitAuthUrl = process.env.BETTER_AUTH_DATABASE_URL?.trim();
+	const authDatabaseUrl = explicitAuthUrl || getDerivedAuthDatabaseUrl() || config.databaseUrl;
 	const sslSettings = resolveSslSettings(config.pgSslMode, authDatabaseUrl);
 	return {
 		...sslSettings,
@@ -139,8 +139,31 @@ function buildAuthPoolConfig(): PoolConfig {
 		idleTimeoutMillis: 30_000,
 		connectionTimeoutMillis: 10_000,
 		allowExitOnIdle: true,
-		application_name: 'lolobase-auth'
+		application_name: 'lolobase-auth',
+		// Single-role fallback keeps tenant-scoped auth tables usable; a dedicated
+		// auth role receives explicit auth-role policies applied by bootstrap.
+		options: `-c app.org_id=${DEFAULT_SESSION_ORG_ID} -c app.auth_context=on -c hnsw.iterative_scan=relaxed_order`
 	};
+}
+
+const GLOBAL_DERIVED_AUTH_URL_KEY = '__lolobaseDerivedAuthDatabaseUrl' as const;
+
+export function setDerivedAuthDatabaseUrl(url: string | null): void {
+	const store = globalThis as Record<string, unknown>;
+	if (url) store[GLOBAL_DERIVED_AUTH_URL_KEY] = url;
+	else delete store[GLOBAL_DERIVED_AUTH_URL_KEY];
+}
+
+export function getDerivedAuthDatabaseUrl(): string | null {
+	const store = globalThis as Record<string, unknown>;
+	const value = store[GLOBAL_DERIVED_AUTH_URL_KEY];
+	return typeof value === 'string' && value.trim() ? value : null;
+}
+
+export function resolveAuthDatabaseUrl(): string {
+	const explicit = process.env.BETTER_AUTH_DATABASE_URL?.trim();
+	if (explicit) return explicit;
+	return getDerivedAuthDatabaseUrl() || getServerConfig().databaseUrl;
 }
 
 /**
@@ -184,12 +207,24 @@ export function getPool(): Pool {
 	pool.on('error', (error) => {
 		console.error('[db] Unexpected idle PostgreSQL client error:', error);
 	});
+	// Route raw `getPool().query()` calls made inside an active withTx()
+	// transaction through that same connection so tenant-local RLS settings and
+	// uncommitted writes are visible (e.g. job handlers, integration probes).
+	const originalQuery = pool.query.bind(pool) as (...args: unknown[]) => unknown;
+	(pool as unknown as { query: (...args: unknown[]) => unknown }).query = (
+		...args: unknown[]
+	) => {
+		const context = transactionStorage.getStore();
+		const client = context?.pgClient;
+		if (client) return client.query(...args);
+		return originalQuery(...args);
+	};
 	state.pool = pool;
 	installShutdownHandlers(state);
 	return pool;
 }
 
-export function getDb(): Database {
+function getPoolDb(): Database {
 	const state = getSingletonState();
 	if (state.db) return state.db;
 	const dbInstance = drizzle(getPool(), { schema });
@@ -215,7 +250,11 @@ export function getActiveTransaction(): DbTransaction | null {
 export function getCurrentDb(): Database {
 	const active = getActiveTransaction();
 	if (active) return active as unknown as Database;
-	return getDb();
+	return getPoolDb();
+}
+
+export function getDb(): Database {
+	return getCurrentDb();
 }
 
 /**
@@ -235,12 +274,72 @@ export const db: Database = new Proxy({} as Database, {
 	}
 });
 
+interface TransactionClientLike {
+	query: (...args: unknown[]) => Promise<unknown>;
+}
+
 interface TransactionContext {
 	tx: DbTransaction;
 	savepointCounter: { value: number };
+	/** Serializes sibling nested withTx calls sharing one PG connection. */
+	savepointQueue: Promise<void>;
+	activeSavepointOwner: symbol | null;
+	/** Underlying pg client used by the active transaction (optional). */
+	pgClient?: TransactionClientLike;
 }
 
 const transactionStorage = new AsyncLocalStorage<TransactionContext>();
+const savepointOwnerStorage = new AsyncLocalStorage<symbol>();
+
+async function executeNestedSavepoint<T>(
+	context: TransactionContext,
+	fn: (tx: DbTransaction) => Promise<T>
+): Promise<T> {
+	const savepoint = `lolobase_sp_${++context.savepointCounter.value}`;
+	await context.tx.execute(sql.raw(`SAVEPOINT ${savepoint}`));
+	try {
+		const tenant = getTenantContext();
+		if (tenant?.orgId) {
+			await context.tx.execute(sql`SELECT set_config('app.org_id', ${tenant.orgId}, true)`);
+		}
+		const result = await fn(context.tx);
+		await context.tx.execute(sql.raw(`RELEASE SAVEPOINT ${savepoint}`));
+		return result;
+	} catch (error) {
+		try {
+			await context.tx.execute(sql.raw(`ROLLBACK TO SAVEPOINT ${savepoint}`));
+			await context.tx.execute(sql.raw(`RELEASE SAVEPOINT ${savepoint}`));
+		} catch {
+			// Preserve the original nested error; outer transaction can still roll back.
+		}
+		throw error;
+	}
+}
+
+async function runSerializedNestedTx<T>(
+	context: TransactionContext,
+	fn: (tx: DbTransaction) => Promise<T>
+): Promise<T> {
+	const currentOwner = savepointOwnerStorage.getStore();
+	if (currentOwner && currentOwner === context.activeSavepointOwner) {
+		// Re-entrant nested call inside an already-owned savepoint chain.
+		return executeNestedSavepoint(context, fn);
+	}
+	const previous = context.savepointQueue;
+	let release!: () => void;
+	context.savepointQueue = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	await previous;
+	const owner = Symbol('savepoint-owner');
+	context.activeSavepointOwner = owner;
+	try {
+		return await savepointOwnerStorage.run(owner, () => executeNestedSavepoint(context, fn));
+	} finally {
+		if (context.activeSavepointOwner === owner) context.activeSavepointOwner = null;
+		release();
+	}
+}
 
 /**
  * Runs `fn` inside a PostgreSQL transaction. Drizzle issues BEGIN on entry,
@@ -252,27 +351,19 @@ const transactionStorage = new AsyncLocalStorage<TransactionContext>();
 export async function withTx<T>(fn: (tx: DbTransaction) => Promise<T>): Promise<T> {
 	const existing = transactionStorage.getStore();
 	if (existing) {
-		const savepoint = `lolobase_sp_${++existing.savepointCounter.value}`;
-		await existing.tx.execute(sql.raw(`SAVEPOINT ${savepoint}`));
-		try {
-			const result = await fn(existing.tx);
-			await existing.tx.execute(sql.raw(`RELEASE SAVEPOINT ${savepoint}`));
-			return result;
-		} catch (error) {
-			try {
-				await existing.tx.execute(sql.raw(`ROLLBACK TO SAVEPOINT ${savepoint}`));
-				await existing.tx.execute(sql.raw(`RELEASE SAVEPOINT ${savepoint}`));
-			} catch {
-				// Preserve the original nested error; outer transaction can still roll back.
-			}
-			throw error;
-		}
+		return runSerializedNestedTx(existing, fn);
 	}
 	return getDb().transaction(async (tx) => {
 		const txTyped = tx as DbTransaction;
+		const sessionClient = (
+			txTyped as unknown as { session?: { client?: TransactionClientLike } }
+		).session?.client;
 		const context: TransactionContext = {
 			tx: txTyped,
-			savepointCounter: { value: 0 }
+			savepointCounter: { value: 0 },
+			savepointQueue: Promise.resolve(),
+			activeSavepointOwner: null,
+			...(sessionClient ? { pgClient: sessionClient } : {})
 		};
 		const tenant = getTenantContext();
 		if (tenant?.orgId) {

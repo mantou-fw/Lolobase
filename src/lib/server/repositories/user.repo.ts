@@ -3,7 +3,7 @@ import { and, asc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
 import type { PublicUser, UserRole } from '../../domain/auth/auth.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { getDb } from '../db/bootstrap.js';
-import { withTx, type Database, type DbTransaction } from '../db/client.js';
+import { getAuthDb, withTx, type Database, type DbTransaction } from '../db/client.js';
 import { isValidUuid } from '../db/record-id.js';
 import {
 	accounts,
@@ -138,25 +138,29 @@ async function insertSessionToken(
 	workspaceId: string,
 	now: Date
 ): Promise<string> {
+	void executor;
 	const accessToken = generateAccessToken();
-	await executor.insert(sessions).values({
+	const authDb = getAuthDb();
+	await authDb.insert(sessions).values({
 		workspaceId,
 		userId,
 		tokenHash: hashAccessToken(accessToken),
 		expiresAt: new Date(now.getTime() + ACCESS_TOKEN_TTL_MS),
 		lastSeenAt: now,
-		createdAt: now
+		createdAt: now,
+		legacySession: false
 	});
 	return accessToken;
 }
 
 async function insertCredentialAccount(
-	executor: UserExecutor,
+	_executor: UserExecutor,
 	userId: string,
 	passwordHash: string,
 	now: Date
 ): Promise<void> {
-	await executor
+	const authDb = getAuthDb();
+	await authDb
 		.insert(accounts)
 		.values({
 			accountId: userId,
@@ -167,6 +171,41 @@ async function insertCredentialAccount(
 			updatedAt: now
 		})
 		.onConflictDoNothing({ target: [accounts.providerId, accounts.accountId] });
+}
+
+const PUBLIC_USER_COLUMNS = {
+	id: users.id,
+	email: users.email,
+	name: users.name,
+	role: users.role,
+	avatarColor: users.avatarColor,
+	createdAt: users.createdAt
+};
+
+async function insertUserViaAppRole(
+	executor: UserExecutor,
+	values: {
+		email: string;
+		name: string;
+		role: UserRole;
+		avatarColor: string;
+		createdAt: Date;
+		updatedAt: Date;
+	}
+): Promise<PublicUser> {
+	const [created] = await executor
+		.insert(users)
+		.values({
+			email: values.email,
+			name: values.name,
+			role: values.role,
+			avatarColor: values.avatarColor,
+			createdAt: values.createdAt,
+			updatedAt: values.updatedAt
+		})
+		.returning(PUBLIC_USER_COLUMNS);
+	if (!created) throw new Error('Failed to register user');
+	return toPublicUser(created);
 }
 
 export async function countUsers(): Promise<number> {
@@ -184,7 +223,7 @@ export async function listPublicUsers(
 ): Promise<PublicUser[]> {
 	const db = await getDb();
 	const rows = await db
-		.select({ user: users, roleSlug: roles.slug })
+		.select({ user: PUBLIC_USER_COLUMNS, roleSlug: roles.slug })
 		.from(workspaceMembers)
 		.innerJoin(users, eq(workspaceMembers.userId, users.id))
 		.innerJoin(workspaces, eq(workspaceMembers.workspaceId, workspaces.id))
@@ -199,7 +238,7 @@ export async function listPublicUsers(
 export async function findPublicUserByEmail(email: string): Promise<PublicUser | null> {
 	const db = await getDb();
 	const [row] = await db
-		.select()
+		.select(PUBLIC_USER_COLUMNS)
 		.from(users)
 		.where(eq(users.email, normalizeEmail(email)))
 		.limit(1);
@@ -209,8 +248,51 @@ export async function findPublicUserByEmail(email: string): Promise<PublicUser |
 export async function findPublicUserById(userId: string): Promise<PublicUser | null> {
 	if (!isValidUuid(userId)) return null;
 	const db = await getDb();
-	const [row] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+	const [row] = await db
+		.select(PUBLIC_USER_COLUMNS)
+		.from(users)
+		.where(eq(users.id, userId))
+		.limit(1);
 	return row ? toPublicUser(row) : null;
+}
+
+async function createCredentialUserViaAuthRole(values: {
+	email: string;
+	name: string;
+	role: UserRole;
+	avatarColor: string;
+	passwordHash: string;
+	now: Date;
+}): Promise<PublicUser> {
+	const authDb = getAuthDb();
+	const created = await authDb.transaction(async (tx) => {
+		const [row] = await tx
+			.insert(users)
+			.values({
+				email: values.email,
+				name: values.name,
+				role: values.role,
+				passwordHash: values.passwordHash,
+				avatarColor: values.avatarColor,
+				createdAt: values.now,
+				updatedAt: values.now
+			})
+			.returning(PUBLIC_USER_COLUMNS);
+		if (!row) throw new Error('Failed to register user');
+		await tx
+			.insert(accounts)
+			.values({
+				accountId: row.id,
+				providerId: 'credential',
+				userId: row.id,
+				password: values.passwordHash,
+				createdAt: values.now,
+				updatedAt: values.now
+			})
+			.onConflictDoNothing({ target: [accounts.providerId, accounts.accountId] });
+		return row;
+	});
+	return toPublicUser(created);
 }
 
 export async function signupNativeUser(input: {
@@ -224,33 +306,26 @@ export async function signupNativeUser(input: {
 	const passwordHash = await hashNativePassword(input.password);
 	const now = new Date();
 
-	// Ensure schema/bootstrap has run before opening the transaction.
+	// Ensure schema/bootstrap has run before opening transactions.
 	await getDb();
 
 	try {
-		return await withTx(async (tx) => {
-			const workspaceId = await requireWorkspaceIdBySlug(tx, DEFAULT_WORKSPACE_SLUG);
-			const [created] = await tx
-				.insert(users)
-				.values({
-					email,
-					name: input.name,
-					role: input.role,
-					passwordHash,
-					avatarColor: input.avatarColor,
-					createdAt: now,
-					updatedAt: now
-				})
-				.returning();
-
-			if (!created) throw new Error('Failed to register user');
-
-			const roleId = await resolveRoleIdBySlug(tx, input.role, workspaceId);
+		const user = await createCredentialUserViaAuthRole({
+			email,
+			name: input.name,
+			role: input.role,
+			avatarColor: input.avatarColor,
+			passwordHash,
+			now
+		});
+		const workspaceId = await withTx(async (tx) => {
+			const wsId = await requireWorkspaceIdBySlug(tx, DEFAULT_WORKSPACE_SLUG);
+			const roleId = await resolveRoleIdBySlug(tx, input.role, wsId);
 			await tx
 				.insert(workspaceMembers)
 				.values({
-					workspaceId,
-					userId: created.id,
+					workspaceId: wsId,
+					userId: user.id,
 					roleId,
 					joinedAt: now,
 					createdAt: now,
@@ -260,15 +335,14 @@ export async function signupNativeUser(input: {
 					target: [workspaceMembers.workspaceId, workspaceMembers.userId],
 					set: { roleId, updatedAt: now }
 				});
-
-			await insertCredentialAccount(tx, created.id, passwordHash, now);
 			await ensureOrganizationMember(tx, {
-				userId: created.id,
+				userId: user.id,
 				role: input.role === 'admin' ? 'owner' : 'member'
 			});
-			const accessToken = await insertSessionToken(tx, created.id, workspaceId, now);
-			return { accessToken, user: toPublicUser(created) };
+			return wsId;
 		});
+		const accessToken = await insertSessionToken(undefined as never, user.id, workspaceId, now);
+		return { accessToken, user };
 	} catch (error) {
 		if (isUniqueViolation(error)) {
 			throw new Error('An account with this email already exists');
@@ -293,13 +367,13 @@ export async function registerNativeUser(input: {
 	await getDb();
 
 	try {
-		return await withTx(async (tx) => {
+		const authDb = getAuthDb();
+		const registered = await authDb.transaction(async (tx) => {
 			await tx.execute(sql`SELECT pg_advisory_xact_lock(${REGISTRATION_LOCK_KEY})`);
 			const [countRow] = await tx
 				.select({ count: sql<number>`count(*)::int` })
 				.from(users);
 			const role: UserRole = Number(countRow?.count ?? 0) === 0 ? 'admin' : 'editor';
-			const workspaceId = await requireWorkspaceIdBySlug(tx, DEFAULT_WORKSPACE_SLUG);
 			const [created] = await tx
 				.insert(users)
 				.values({
@@ -311,15 +385,30 @@ export async function registerNativeUser(input: {
 					createdAt: now,
 					updatedAt: now
 				})
-				.returning();
+				.returning(PUBLIC_USER_COLUMNS);
 			if (!created) throw new Error('Failed to register user');
-
-			const roleId = await resolveRoleIdBySlug(tx, role, workspaceId);
+			await tx
+				.insert(accounts)
+				.values({
+					accountId: created.id,
+					providerId: 'credential',
+					userId: created.id,
+					password: passwordHash,
+					createdAt: now,
+					updatedAt: now
+				})
+				.onConflictDoNothing({ target: [accounts.providerId, accounts.accountId] });
+			return { user: toPublicUser(created), role };
+		});
+		const user = registered.user;
+		const workspaceId = await withTx(async (tx) => {
+			const wsId = await requireWorkspaceIdBySlug(tx, DEFAULT_WORKSPACE_SLUG);
+			const roleId = await resolveRoleIdBySlug(tx, registered.role, wsId);
 			await tx
 				.insert(workspaceMembers)
 				.values({
-					workspaceId,
-					userId: created.id,
+					workspaceId: wsId,
+					userId: user.id,
 					roleId,
 					joinedAt: now,
 					createdAt: now,
@@ -329,15 +418,14 @@ export async function registerNativeUser(input: {
 					target: [workspaceMembers.workspaceId, workspaceMembers.userId],
 					set: { roleId, updatedAt: now }
 				});
-
-			await insertCredentialAccount(tx, created.id, passwordHash, now);
 			await ensureOrganizationMember(tx, {
-				userId: created.id,
-				role: role === 'admin' ? 'owner' : 'member'
+				userId: user.id,
+				role: registered.role === 'admin' ? 'owner' : 'member'
 			});
-			const accessToken = await insertSessionToken(tx, created.id, workspaceId, now);
-			return { accessToken, user: toPublicUser(created) };
+			return wsId;
 		});
+		const accessToken = await insertSessionToken(undefined as never, user.id, workspaceId, now);
+		return { accessToken, user };
 	} catch (error) {
 		if (isUniqueViolation(error)) {
 			throw new Error('An account with this email already exists');
@@ -350,9 +438,9 @@ export async function signinNativeUser(
 	email: string,
 	password: string
 ): Promise<NativeAuthResult> {
-	const db = await getDb();
+	const authDb = getAuthDb();
 	const normalizedEmail = normalizeEmail(email);
-	const [row] = await db
+	const [row] = await authDb
 		.select()
 		.from(users)
 		.where(eq(users.email, normalizedEmail))
@@ -365,7 +453,7 @@ export async function signinNativeUser(
 	}
 	let effectiveHash = row.passwordHash;
 	if (!effectiveHash) {
-		const [credential] = await db
+		const [credential] = await authDb
 			.select({ password: accounts.password })
 			.from(accounts)
 			.where(
@@ -386,10 +474,11 @@ export async function signinNativeUser(
 	const now = new Date();
 	// Session rows carry a workspace hint only. Authorization always resolves the
 	// user's workspace_members membership; login never auto-provisions membership.
+	const db = await getDb();
 	const primaryWorkspaceId =
 		(await resolvePrimaryWorkspaceId(db, row.id)) ??
 		(await requireWorkspaceIdBySlug(db, DEFAULT_WORKSPACE_SLUG));
-	const accessToken = await insertSessionToken(db, row.id, primaryWorkspaceId, now);
+	const accessToken = await insertSessionToken(undefined as never, row.id, primaryWorkspaceId, now);
 	return { accessToken, user: toPublicUser(row) };
 }
 
@@ -397,14 +486,22 @@ export async function authenticateNativeToken(accessToken: string): Promise<Publ
 	if (!accessToken) return null;
 
 	try {
-		const db = await getDb();
+		const db = getAuthDb();
 		const tokenHash = hashAccessToken(accessToken);
 		const now = new Date();
 		const [row] = await db
-			.select({ user: users })
+			.select({
+				user: PUBLIC_USER_COLUMNS
+			})
 			.from(sessions)
 			.innerJoin(users, eq(sessions.userId, users.id))
-			.where(and(eq(sessions.tokenHash, tokenHash), gt(sessions.expiresAt, now)))
+			.where(
+				and(
+					eq(sessions.tokenHash, tokenHash),
+					gt(sessions.expiresAt, now),
+					eq(sessions.legacySession, false)
+				)
+			)
 			.limit(1);
 
 		if (!row) return null;
@@ -428,7 +525,7 @@ export async function updateUserRoleRecord(
 	return withTx(async (tx) => {
 		const now = new Date();
 		const [existing] = await tx
-			.select()
+			.select(PUBLIC_USER_COLUMNS)
 			.from(users)
 			.where(eq(users.id, userId))
 			.limit(1);

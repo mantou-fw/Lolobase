@@ -401,7 +401,7 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch A: service hardening', () => {
 			resolveUploadMime('image/png', 'spoof.png', Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>'))
 		).toThrow(/SVG uploads are not allowed/);
 
-		const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+		const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]);
 		expect(resolveUploadMime('image/png', 'safe.png', pngBytes)).toBe('image/png');
 		expect(resolveUploadMime('application/octet-stream', 'safe.png', pngBytes)).toBe('image/png');
 		expect(() => resolveUploadMime('image/jpeg', 'wrong.jpg', pngBytes)).toThrow(

@@ -11,6 +11,8 @@ import type { AuthenticatedMcpContext } from '../services/mcp-token.service.js';
 import { mcpReader } from '../../domain/page/page-access.js';
 import { hasAllTokenScopes, mayCallMcpTool, McpToolError } from './context.js';
 import { MCP_TOOLS } from './tools.js';
+import { withTx } from '../db/client.js';
+import { runWithTenantContext } from '../db/tenant-context.js';
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
 
@@ -94,13 +96,13 @@ async function handleToolCall(
 		}
 	} finally {
 		if (name) {
-			void recordMcpToolCall({
+			await recordMcpToolCall({
 				workspaceSlug: ctx.workspaceId,
 				toolName: name.slice(0, 100),
 				success,
 				durationMs: Date.now() - startedAt
 			}).catch(() => {
-				// Analytics is fire-and-forget and must never affect the MCP tool response.
+				// Analytics is best-effort and must never affect the MCP tool response.
 			});
 		}
 	}
@@ -119,6 +121,7 @@ async function handleResourcesList(ctx: AuthenticatedMcpContext) {
 	}
 	const reader = mcpReader(ctx.role, ctx.token.scopes, {
 		workspaceSlug: ctx.workspaceId,
+		organizationId: ctx.organizationId,
 		userId: ctx.user.id
 	});
 	const pages = await listPageSummaries(ctx.workspaceId, ctx.role, reader);
@@ -168,6 +171,7 @@ async function handleResourceRead(
 	}
 	const reader = mcpReader(ctx.role, ctx.token.scopes, {
 		workspaceSlug: ctx.workspaceId,
+		organizationId: ctx.organizationId,
 		userId: ctx.user.id
 	});
 	const page = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role, reader);
@@ -217,7 +221,7 @@ function handlePromptGet(params: Record<string, unknown> | undefined) {
 	};
 }
 
-export async function handleMcpRpcMessage(
+async function handleMcpRpcMessageInner(
 	ctx: AuthenticatedMcpContext,
 	rawBody: unknown
 ): Promise<JsonRpcResponse | null> {
@@ -301,4 +305,17 @@ export async function handleMcpRpcMessage(
 	}
 
 	return errorResponse(id, -32601, `Method not found: ${req.method}`);
+}
+
+export async function handleMcpRpcMessage(
+	ctx: AuthenticatedMcpContext,
+	rawBody: unknown
+): Promise<JsonRpcResponse | null> {
+	if (ctx.organizationId) {
+		return runWithTenantContext(
+			{ orgId: ctx.organizationId, source: 'session' },
+			() => withTx(() => handleMcpRpcMessageInner(ctx, rawBody))
+		);
+	}
+	return handleMcpRpcMessageInner(ctx, rawBody);
 }

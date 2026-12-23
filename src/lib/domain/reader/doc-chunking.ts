@@ -125,6 +125,10 @@ function splitText(text: string, maxChars: number, overlapChars: number): string
 	return chunks;
 }
 
+function escapeBareAmpersands(raw: string): string {
+	return raw.replace(/&(?!(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]+);)/gi, '&amp;');
+}
+
 function parseMarkdownRoot(content: string): MdNode {
 	const processor = unified().use(remarkParse).use(remarkGfm);
 	return processor.parse(content) as unknown as MdNode;
@@ -175,7 +179,9 @@ export function chunkMarkdownDocument(
 			pushSection(startOffset);
 			const depth = Math.max(1, Math.min(6, child.depth ?? 1));
 			const headingText = extractAstHeadingText(child);
-			const base = slugifyTitle(headingText) || 'section';
+			// Match the renderer's slug text normalization (bare ampersands are
+			// normalized to &amp; before slugification by the unified pipeline).
+			const base = slugifyTitle(escapeBareAmpersands(headingText)) || 'section';
 			const seen = slugCounts.get(base) ?? 0;
 			slugCounts.set(base, seen + 1);
 			currentAnchor = seen === 0 ? base : `${base}-${seen}`;

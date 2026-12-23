@@ -1,6 +1,8 @@
 import { asc, desc, eq } from 'drizzle-orm';
 import type { WorkspaceSummary } from '../../domain/workspace/workspace.types.js';
 import { getDb } from '../db/bootstrap.js';
+import { withTx } from '../db/client.js';
+import { getTenantContext } from '../db/tenant-context.js';
 import { isValidUuid } from '../db/record-id.js';
 import { workspaceMembers, workspaces, type WorkspaceRow } from '../db/schema.js';
 import { ensureDefaultOrganization } from './organization.repo.js';
@@ -122,13 +124,17 @@ export async function findPublicWorkspaceCacheInfo(
 }
 
 export async function findWorkspaceBySlug(slug: string): Promise<WorkspaceSummary | null> {
-	const db = await getDb();
-	const [row] = await db
-		.select()
-		.from(workspaces)
-		.where(eq(workspaces.slug, slug))
-		.limit(1);
-	return row ? mapRowToWorkspace(row) : null;
+	const run = async () => {
+		const db = await getDb();
+		const [row] = await db
+			.select()
+			.from(workspaces)
+			.where(eq(workspaces.slug, slug))
+			.limit(1);
+		return row ? mapRowToWorkspace(row) : null;
+	};
+	// Honor an explicit TenantContext even when callers did not start withTx.
+	return getTenantContext()?.orgId ? withTx(run) : run();
 }
 
 export async function insertWorkspace(input: InsertWorkspaceInput): Promise<WorkspaceSummary> {

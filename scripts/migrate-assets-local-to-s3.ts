@@ -146,7 +146,7 @@ export async function migrateAssetsLocalToS3(options: CliOptions): Promise<{
 					        a.stored_name, a.object_key, a.mime_type, a.sha256, a.status
 					 FROM assets a
 					 JOIN workspaces w ON w.id = a.workspace_id
-					 WHERE a.driver = 'local' AND a.organization_id = $1
+					 WHERE a.driver = 'local' AND a.organization_id = $1 AND a.status = 'ready'
 					 ORDER BY a.created_at
 					 LIMIT $2
 					 FOR UPDATE OF a`,

@@ -31,6 +31,7 @@ import {
 
 export interface PageRow extends PageSummary {
 	workspaceId: string;
+	organizationId?: string;
 	content: string;
 	visibility: PageVisibility;
 	frontmatter: PageFrontmatter;
@@ -194,6 +195,7 @@ async function hydratePageRows(
 	return rows.map((row) => ({
 		id: row.id,
 		workspaceId: workspaceSlug,
+		organizationId: row.organizationId ?? undefined,
 		path: row.slug,
 		title: row.title,
 		description: row.description ?? '',

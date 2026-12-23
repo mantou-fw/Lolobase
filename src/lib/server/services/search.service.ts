@@ -39,7 +39,8 @@ function canViewPageByVisibility(
 		path: row.path,
 		visibility: row.visibility,
 		publishState: row.publishState,
-		status: row.publishState
+		status: row.publishState,
+		organizationId: row.organizationId
 	});
 }
 

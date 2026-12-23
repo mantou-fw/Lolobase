@@ -1,5 +1,5 @@
-import { bootstrapDb, resetBootstrapState } from './bootstrap.js';
-import { closePool, getPool } from './client.js';
+import { bootstrapDb, createMigrationPool, resetBootstrapState } from './bootstrap.js';
+import { closePool } from './client.js';
 
 let envLoadAttempted = false;
 
@@ -53,15 +53,19 @@ export async function resetTestDatabase(): Promise<void> {
 	resetBootstrapState();
 	await bootstrapDb();
 
-	const pool = getPool();
-	const tables = await pool.query<{ tablename: string }>(
-		`SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`
-	);
-	if (tables.rows.length > 0) {
-		const quoted = tables.rows
-			.map((row) => `"public"."${row.tablename.replaceAll('"', '""')}"`)
-			.join(', ');
-		await pool.query(`TRUNCATE TABLE ${quoted} RESTART IDENTITY CASCADE`);
+	const truncatePool = createMigrationPool();
+	try {
+		const tables = await truncatePool.query<{ tablename: string }>(
+			`SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`
+		);
+		if (tables.rows.length > 0) {
+			const quoted = tables.rows
+				.map((row) => `"public"."${row.tablename.replaceAll('"', '""')}"`)
+				.join(', ');
+			await truncatePool.query(`TRUNCATE TABLE ${quoted} RESTART IDENTITY CASCADE`);
+		}
+	} finally {
+		await truncatePool.end().catch(() => undefined);
 	}
 
 	resetBootstrapState();

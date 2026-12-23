@@ -2,7 +2,8 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { getBetterAuth, resetBetterAuthForTests } from '../auth.js';
-import { getPool } from '../db/client.js';
+import { getAuthPool, getPool } from '../db/client.js';
+import { createMigrationPool } from '../db/bootstrap.js';
 import {
 	closeTestDatabase,
 	hasTestDatabaseUrl,
@@ -61,14 +62,14 @@ describe.skipIf(!hasTestDatabaseUrl())('E16 Better Auth + organization integrati
 		expect(legacy.user.role).toBe('admin');
 		legacyUserId = legacy.user.id;
 
-		const dbUser = await getPool().query<{ password_hash: string; role: string }>(
+		const dbUser = await getAuthPool().query<{ password_hash: string; role: string }>(
 			'SELECT password_hash, role FROM users WHERE id = $1',
 			[legacy.user.id]
 		);
 		expect(dbUser.rows[0]?.password_hash).toMatch(/^scrypt\$/);
 		expect(await verifyNativePassword('password123', dbUser.rows[0]?.password_hash)).toBe(true);
 
-		const account = await getPool().query<{ provider_id: string; password: string }>(
+		const account = await getAuthPool().query<{ provider_id: string; password: string }>(
 			'SELECT provider_id, password FROM account WHERE user_id = $1',
 			[legacy.user.id]
 		);
@@ -124,7 +125,7 @@ describe.skipIf(!hasTestDatabaseUrl())('E16 Better Auth + organization integrati
 			/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 		);
 
-		const account = await getPool().query<{ password: string }>(
+		const account = await getAuthPool().query<{ password: string }>(
 			`SELECT password FROM account WHERE user_id = $1 AND provider_id = 'credential'`,
 			[userId]
 		);
@@ -178,7 +179,7 @@ describe.skipIf(!hasTestDatabaseUrl())('E16 Better Auth + organization integrati
 		const organizations = (await list.json()) as Array<{ slug: string; id: string }>;
 		expect(organizations.map((org) => org.slug)).toContain('org-two');
 
-		const member = await getPool().query<{ role: string }>(
+		const member = await getAuthPool().query<{ role: string }>(
 			`SELECT role FROM member WHERE organization_id = $1 AND user_id = $2`,
 			[created.id, legacyUserId]
 		);
@@ -217,7 +218,12 @@ describe.skipIf(!hasTestDatabaseUrl())('E16 Better Auth + organization integrati
 			path.resolve('drizzle/0010_phase0_e16_multitenant_auth.sql'),
 			'utf8'
 		);
-		await getPool().query(migration);
+		const migrationPool = createMigrationPool();
+		try {
+			await migrationPool.query(migration);
+		} finally {
+			await migrationPool.end().catch(() => undefined);
+		}
 		const afterRerun = await getPool().query<{ count: number }>(
 			`SELECT count(*)::int AS count FROM organizations WHERE slug = 'default'`
 		);
