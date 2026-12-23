@@ -198,8 +198,13 @@ export const handle: Handle = async ({ event, resolve }) => {
 
 	const headers = new Headers(response.headers);
 	const isAuthenticated = Boolean(event.locals.user);
+	// /w/{ws}/mcp is the anonymous MCP transport, not a docs HTML page: it
+	// manages its own no-store/CORS headers and must never be HTML-cached
+	// (PHASE1-SPEC E4.1.4).
+	const isPublicMcpRoute = /^\/w\/[^/]+\/mcp\/?$/.test(pathname);
 	const isDocsHtmlRoute =
 		(pathname === '/w' || pathname.startsWith('/w/')) &&
+		!isPublicMcpRoute &&
 		!pathname.endsWith('.md') &&
 		!pathname.includes('/_assets/') &&
 		!/\/_api(?:\/|$)/.test(pathname);

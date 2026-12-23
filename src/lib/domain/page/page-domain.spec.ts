@@ -22,11 +22,16 @@ describe('page-path domain utilities', () => {
 		expect(slugifyTitle('Hello, World! 2026')).toBe('hello-world-2026');
 	});
 
-	it('blocks reserved underscore root paths', () => {
+	it('blocks reserved underscore and public route root paths', () => {
 		expect(isReservedPath('_settings')).toBe(true);
 		expect(isReservedPath('/_api/assets')).toBe(true);
+		expect(isReservedPath('w/default/mcp')).toBe(true);
+		expect(isReservedPath('mcp')).toBe(true);
+		expect(isReservedPath('mcp/tools')).toBe(true);
+		expect(isReservedPath('mcp-guide/intro')).toBe(false);
 		expect(isReservedPath('guides/intro')).toBe(false);
 		expect(isValidPagePath('_new')).toBe(false);
+		expect(isValidPagePath('mcp/tools')).toBe(false);
 		expect(isValidPagePath('guides/intro')).toBe(true);
 	});
 

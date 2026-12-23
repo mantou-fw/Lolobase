@@ -10,7 +10,7 @@ export const pagePathSchema = z
 	.max(255, 'Path is too long')
 	.transform((value) => normalizePagePath(value))
 	.refine((value) => value.length > 0, 'Path must contain letters or numbers')
-	.refine((value) => !isReservedPath(value), 'Paths starting with "_" are reserved')
+	.refine((value) => !isReservedPath(value), 'Path is reserved (leading "_" or a reserved route segment)')
 	.refine((value) => isValidPagePath(value), 'Path must be a canonical wiki page path');
 
 export const tagListSchema = z
