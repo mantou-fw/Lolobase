@@ -1,5 +1,6 @@
 import { Parser } from 'htmlparser2';
-import { fromMarkdown } from 'mdast-util-from-markdown';
+import { unified } from 'unified';
+import remarkParse from 'remark-parse';
 import { scanWikiLinks } from '../../domain/page/page-links.js';
 
 export interface MarkdownAstPoint {
@@ -573,7 +574,7 @@ export function parseMarkdownAst(
 	if (precheck.error) return { ok: false, error: precheck.error };
 	let root: MarkdownAstNode;
 	try {
-		root = fromMarkdown(prepared) as unknown as MarkdownAstNode;
+		root = unified().use(remarkParse).parse(prepared) as unknown as MarkdownAstNode;
 	} catch (error) {
 		return {
 			ok: false,

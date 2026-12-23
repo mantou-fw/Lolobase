@@ -1,3 +1,6 @@
+import { unified } from 'unified';
+import remarkGfm from 'remark-gfm';
+import remarkParse from 'remark-parse';
 import { slugifyTitle } from '../page/page-path.js';
 
 export interface DocChunkPlan {
@@ -17,6 +20,19 @@ export interface DocChunkingOptions {
 const DEFAULT_MAX_CHARS = 1200;
 const DEFAULT_OVERLAP_CHARS = 150;
 
+interface MdPosition {
+	start: { offset?: number };
+	end: { offset?: number };
+}
+
+interface MdNode {
+	type?: string;
+	depth?: number;
+	value?: string;
+	position?: MdPosition;
+	children?: MdNode[];
+}
+
 interface HeadingFrame {
 	depth: number;
 	text: string;
@@ -25,7 +41,40 @@ interface HeadingFrame {
 interface SectionDraft {
 	headingPath: string[];
 	anchor: string;
-	lines: string[];
+	content: string;
+}
+
+function extractAstHeadingText(node: MdNode): string {
+	const parts: string[] = [];
+	const stack: MdNode[] = [];
+	for (let index = (node.children?.length ?? 0) - 1; index >= 0; index -= 1) {
+		stack.push(node.children![index]!);
+	}
+	while (stack.length > 0) {
+		const current = stack.pop()!;
+		if (
+			current.type === 'text' ||
+			current.type === 'inlineCode' ||
+			current.type === 'inlineMath' ||
+			current.type === 'math'
+		) {
+			if (typeof current.value === 'string') parts.push(current.value);
+			continue;
+		}
+		if (current.type === 'html' || current.type === 'image' || current.type === 'imageReference') {
+			continue;
+		}
+		if (current.type === 'break') {
+			parts.push(' ');
+			continue;
+		}
+		if (current.children && current.children.length > 0) {
+			for (let index = current.children.length - 1; index >= 0; index -= 1) {
+				stack.push(current.children[index]!);
+			}
+		}
+	}
+	return parts.join('').replace(/\s+/g, ' ').trim();
 }
 
 function stripInlineMarkdown(raw: string): string {
@@ -76,10 +125,15 @@ function splitText(text: string, maxChars: number, overlapChars: number): string
 	return chunks;
 }
 
+function parseMarkdownRoot(content: string): MdNode {
+	const processor = unified().use(remarkParse).use(remarkGfm);
+	return processor.parse(content) as unknown as MdNode;
+}
+
 /**
- * Heading-aware Markdown chunking. Anchors match the renderer's heading slug
- * algorithm (slugifyTitle + duplicate suffix per page) so citations deep-link
- * to the rendered heading.
+ * Heading-aware Markdown chunking built on the shared remark AST.
+ * Anchors use the same slug algorithm as the renderer (slugifyTitle +
+ * duplicate suffix per page) so citations deep-link to rendered headings.
  */
 export function chunkMarkdownDocument(
 	content: string,
@@ -90,63 +144,55 @@ export function chunkMarkdownDocument(
 		0,
 		Math.min(maxChars - 1, Math.floor(options.overlapChars ?? DEFAULT_OVERLAP_CHARS))
 	);
-	const lines = content.replace(/\r\n/g, '\n').split('\n');
+	const normalizedContent = content.replace(/\r\n/g, '\n');
+	const root = parseMarkdownRoot(normalizedContent);
+	const children = root.children ?? [];
 	const slugCounts = new Map<string, number>();
 	const headingStack: HeadingFrame[] = [];
 	const sections: SectionDraft[] = [];
-	let current: SectionDraft = { headingPath: [], anchor: '', lines: [] };
-	let fenceMarker: string | null = null;
+	let currentHeadingPath: string[] = [];
+	let currentAnchor = '';
+	let sectionStart = 0;
 
-	const flush = () => {
-		if (current.lines.some((line) => line.trim().length > 0)) {
-			sections.push(current);
+	const pushSection = (endOffset: number): void => {
+		const body = normalizedContent
+			.slice(sectionStart, Math.max(sectionStart, endOffset))
+			.trim();
+		if (body) {
+			sections.push({
+				headingPath: [...currentHeadingPath],
+				anchor: currentAnchor,
+				content: body
+			});
 		}
 	};
 
-	for (const line of lines) {
-		const trimmedStart = line.trimStart();
-		const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmedStart);
-		if (fenceMatch) {
-			const marker = fenceMatch[1]![0]!;
-			if (!fenceMarker) fenceMarker = marker;
-			else if (fenceMarker === marker) fenceMarker = null;
-			current.lines.push(line);
-			continue;
+	for (const child of children) {
+		const startOffset = child.position?.start.offset;
+		const endOffset = child.position?.end.offset;
+		if (typeof startOffset !== 'number' || typeof endOffset !== 'number') continue;
+		if (child.type === 'heading') {
+			pushSection(startOffset);
+			const depth = Math.max(1, Math.min(6, child.depth ?? 1));
+			const headingText = extractAstHeadingText(child);
+			const base = slugifyTitle(headingText) || 'section';
+			const seen = slugCounts.get(base) ?? 0;
+			slugCounts.set(base, seen + 1);
+			currentAnchor = seen === 0 ? base : `${base}-${seen}`;
+			while (headingStack.length > 0 && headingStack[headingStack.length - 1]!.depth >= depth) {
+				headingStack.pop();
+			}
+			headingStack.push({ depth, text: headingText });
+			currentHeadingPath = headingStack.map((item) => item.text);
+			sectionStart = endOffset;
 		}
-		if (fenceMarker) {
-			current.lines.push(line);
-			continue;
-		}
-		const headingMatch = /^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$/.exec(line);
-		if (!headingMatch) {
-			current.lines.push(line);
-			continue;
-		}
-		flush();
-		const depth = headingMatch[1]!.length;
-		const text = stripInlineMarkdown(headingMatch[2] ?? '');
-		const base = slugifyTitle(text) || 'section';
-		const seen = slugCounts.get(base) ?? 0;
-		slugCounts.set(base, seen + 1);
-		const anchor = seen === 0 ? base : `${base}-${seen}`;
-		while (headingStack.length > 0 && headingStack[headingStack.length - 1]!.depth >= depth) {
-			headingStack.pop();
-		}
-		headingStack.push({ depth, text });
-		current = {
-			headingPath: headingStack.map((item) => item.text),
-			anchor,
-			lines: []
-		};
 	}
-	flush();
+	pushSection(normalizedContent.length);
 
 	const plans: DocChunkPlan[] = [];
 	let chunkIndex = 0;
 	for (const section of sections) {
-		const body = section.lines.join('\n').trim();
-		if (!body) continue;
-		for (const piece of splitText(body, maxChars, overlapChars)) {
+		for (const piece of splitText(section.content, maxChars, overlapChars)) {
 			plans.push({
 				chunkIndex,
 				content: piece,
@@ -159,4 +205,9 @@ export function chunkMarkdownDocument(
 		}
 	}
 	return plans;
+}
+
+/** Exported for heading/anchor compatibility tests. */
+export function plainHeadingTextFromMarkdown(rawHeading: string): string {
+	return stripInlineMarkdown(rawHeading);
 }

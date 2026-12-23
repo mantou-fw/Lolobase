@@ -45,6 +45,8 @@ export interface MdxRenderContext {
 		depth: number,
 		budget: MdxBudget
 	) => string;
+	/** Optional pipeline hook collecting safe component link targets (e.g. Card href). */
+	linkCollector?: (href: string) => void;
 }
 
 const MAX_MDX_COMPONENT_DEPTH = 64;
@@ -438,6 +440,7 @@ export function processMdxComponents(rawMarkdown: string, initial: MdxRenderCont
 				case 'Card': {
 					const hrefRaw = attrs.href ?? attrs.url ?? '';
 					const href = hrefRaw && isSafeHref(hrefRaw) ? hrefRaw.trim() : '';
+					if (href) context.linkCollector?.(href);
 					const head = [
 						icon ? `<span class="mdx-card-icon">${escapeText(icon)}</span>` : '',
 						title ? `<div class="mdx-card-title">${escapeText(title)}</div>` : ''

@@ -1,0 +1,212 @@
+import { describe, expect, it } from 'vitest';
+import { processMarkdownContent } from './content-pipeline.js';
+
+const ZH_TW_DOC = `---
+title: Lolobase 開發者文件
+description: 繁體中文與 English 混合文件
+tags: [docs, zh-TW]
+---
+
+# Lolobase 開發者文件
+
+歡迎閱讀 [[guides/install|安裝指南]] 與 [[api/reference|API 參考]]。
+
+<Callout type="warning" title="注意" icon="!">
+請先閱讀 **快速開始**，再查看 [官方文件](https://docs.example/guide)。
+</Callout>
+
+## 快速開始
+
+Inline math $E = mc^2$ and display math:
+
+$$\\sqrt{\\pi} = \\frac{1}{2}$$
+
+<Steps>
+<Step title="第一步">安裝相依套件</Step>
+<Step title="第二個步驟">設定環境變數</Step>
+</Steps>
+
+## 安裝與設定
+
+\`\`\`ts
+const answer = 42;
+\`\`\`
+
+\`\`\`mermaid
+flowchart LR
+  A --> B
+\`\`\`
+
+<Tabs labels="JavaScript,Python">
+<Tab label="JavaScript">JS pane</Tab>
+<Tab label="Python">PY pane</Tab>
+</Tabs>
+
+<CodeGroup title="Shell">
+<pre><code>echo ok</code></pre>
+</CodeGroup>
+
+<CardGroup>
+<Card title="安裝指南" href="/guides/install" icon="📘">完整安裝步驟</Card>
+<Card title="外部連結" href="https://example.com" />
+</CardGroup>
+
+<Accordion title="常見問題">
+<AccordionItem title="如何部署？">使用 Docker Compose。</AccordionItem>
+</Accordion>
+
+<Snippet name="shared-note" />
+
+![架構圖](/_api/assets/11111111-1111-4111-8111-111111111111)
+
+## API Reference
+
+### Authentication
+
+Request example with [reference](/api/reference#authentication) and ![diagram](/w/docs-assets/_assets/22222222-2222-4222-8222-222222222222?v=1#top).
+`;
+
+const EN_DOC = `# Developer Guide
+
+English content with [[guides/install|Install guide]] and [API](/api/reference).
+
+## Getting Started
+
+<Callout type="success" title="Ready">Follow the steps.</Callout>
+
+### Configuration
+
+\`\`\`json
+{"enabled": true}
+\`\`\`
+
+## API Reference
+
+See [Authentication](/api/reference#authentication).
+`;
+
+describe('F1 unified remark/rehype content pipeline', () => {
+	it('produces consistent HTML, plain Markdown, chunks, TOC and asset refs for zh-TW/English', () => {
+		const options = {
+			publicDocs: true,
+			workspaceSlug: 'docs-assets',
+			siteOrigin: 'https://docs.example',
+			snippets: {
+				'shared-note': 'Shared **snippet** body with [[guides/install|安裝]].'
+			}
+		};
+		const result = processMarkdownContent(ZH_TW_DOC, options);
+		expect(result.complexityError).toBeUndefined();
+		expect(result.frontmatter.title).toBe('Lolobase 開發者文件');
+		expect(result.html).toContain('mdx-callout');
+		expect(result.html).toContain('mdx-steps');
+		expect(result.html).toContain('mdx-step');
+		expect(result.html).toContain('mdx-tabs');
+		expect(result.html).toContain('mdx-tab');
+		expect(result.html).toContain('mdx-code-group');
+		expect(result.html).toContain('mdx-card-group');
+		expect(result.html).toContain('mdx-card');
+		expect(result.html).toContain('mdx-accordion');
+		expect(result.html).toContain('mdx-accordion-body');
+		expect(result.html).toContain('Shared <strong>snippet</strong> body');
+		expect(result.html).toContain('wiki-katex-inline');
+		expect(result.html).toContain('wiki-katex-display');
+		expect(result.html).toContain('wiki-mermaid');
+		expect(result.html).not.toContain('data-mdx-placeholder');
+
+		// TOC and heading audit IDs match rendered HTML and are deterministic.
+		expect(result.toc.length).toBeGreaterThanOrEqual(4);
+		for (const item of result.toc) {
+			expect(result.html).toContain(`id="${item.id}"`);
+			expect(result.html).toContain(`>${item.text.split(' ')[0]}`);
+		}
+		expect(result.toc.some((item) => item.text.includes('快速開始'))).toBe(true);
+		expect(result.toc.some((item) => item.text.includes('API Reference'))).toBe(true);
+		expect(result.toc.some((item) => item.text.includes('Authentication'))).toBe(true);
+
+		// Chunk anchors are consistent with rendered heading anchors.
+		const headingIds = new Set(result.headings.map((heading) => heading.id));
+		for (const chunk of result.chunks) {
+			if (chunk.anchor) expect(headingIds.has(chunk.anchor)).toBe(true);
+		}
+		expect(result.chunks.some((chunk) => chunk.anchor === 'authentication')).toBe(true);
+		expect(result.chunks.some((chunk) => chunk.content.includes('安裝相依套件'))).toBe(true);
+
+		// Link graph and referenced asset UUIDs come from the same pass.
+		expect(result.links.some((link) => link.kind === 'internal' && link.targetPath === 'guides/install')).toBe(true);
+		expect(result.links.some((link) => link.kind === 'external' && link.href === 'https://example.com')).toBe(true);
+		expect(result.assetIds.sort()).toEqual([
+			'11111111-1111-4111-8111-111111111111',
+			'22222222-2222-4222-8222-222222222222'
+		]);
+		expect(result.html).toContain(
+			'src="/w/docs-assets/_assets/11111111-1111-4111-8111-111111111111"'
+		);
+		expect(result.html).toContain(
+			'src="/w/docs-assets/_assets/22222222-2222-4222-8222-222222222222?v=1#top"'
+		);
+
+		// Idempotent deterministic output and plain Markdown normalization.
+		const second = processMarkdownContent(ZH_TW_DOC, options);
+		expect(second).toEqual(result);
+		expect(result.markdown).toContain('# Lolobase 開發者文件');
+		expect(result.markdown).toContain('[安裝指南](/w/docs-assets/guides/install)');
+		expect(result.markdown).not.toContain('---\ntitle: Lolobase');
+
+		const english = processMarkdownContent(EN_DOC);
+		expect(english.html).toContain('id="developer-guide"');
+		expect(english.html).toContain('mdx-callout');
+		expect(english.toc.map((item) => item.id)).toEqual([
+			'getting-started',
+			'configuration',
+			'api-reference'
+		]);
+
+		expect({
+			toc: result.toc,
+			headings: result.headings,
+			chunks: result.chunks.map((chunk) => ({ ...chunk })),
+			links: result.links,
+			assetIds: result.assetIds,
+			markdown: result.markdown
+		}).toMatchSnapshot();
+
+		expect(result.html).toMatchSnapshot('zh-tw-html');
+		expect(english.html).toMatchSnapshot('en-html');
+	});
+
+	it('sanitizes malicious MDX props, unknown tags, scripts and dangerous protocols', () => {
+		const malicious = [
+			'# XSS Guard',
+			'',
+			'<Callout type="info" title="<script>alert(1)</script>" onclick="alert(2)">',
+			'<img src="x" onerror="alert(3)">',
+			'<script>alert(4)</script>',
+			'</Callout>',
+			'',
+			'<CustomEvil onload="alert(5)">unknown body</CustomEvil>',
+			'',
+			'<Card href="javascript:alert(6)" title="Bad Link">bad card</Card>',
+			'<Card href="data:text/html,<script>alert(7)</script>" title="Data Link">data card</Card>',
+			'<Tabs labels="<img src=x onerror=alert(8)>">tab body</Tabs>',
+			'<Accordion title="<svg onload=alert(9)>">body</Accordion>',
+			'<iframe src="javascript:alert(10)"></iframe>',
+			'',
+			'<Snippet name="evil" />'
+		].join('\n');
+		const result = processMarkdownContent(malicious, {
+			snippets: { evil: '<script>alert(11)</script>\n\n**safe bold**' }
+		});
+		expect(result.html).not.toContain('<script');
+		expect(result.html).not.toContain('<iframe');
+		expect(result.html).not.toMatch(/<[^>]+\son(?:click|error|load|focus|mouseover)\s*=/i);
+		const htmlWithoutEscapedText = result.html.replace(/&lt;[\s\S]*?&gt;/g, '');
+		expect(htmlWithoutEscapedText).not.toMatch(/\son\w+\s*=/i);
+		expect(result.html).not.toContain('javascript:');
+		expect(result.html).not.toContain('data:text/html');
+		expect(result.html).toContain('&lt;script&gt;');
+		expect(result.html).toContain('&lt;CustomEvil');
+		expect(result.html).toContain('unknown body');
+		expect(result.html).toContain('<strong>safe bold</strong>');
+	});
+});
