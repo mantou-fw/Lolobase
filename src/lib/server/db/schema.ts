@@ -848,6 +848,13 @@ export const docChunks = pgTable(
 			.notNull()
 			.default('workspace'),
 		metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
+		/** Lexical FTS vector over heading (A) + content (B), maintained by trigger. */
+		searchVector: tsvector('search_vector'),
+		/** CJK bigrams from heading/content (tokenizeSearchQuery-compatible), maintained by trigger. */
+		contentBigrams: text('content_bigrams')
+			.array()
+			.notNull()
+			.default(sql`'{}'::text[]`),
 		createdAt: timestampWithTimezone('created_at').notNull().defaultNow(),
 		updatedAt: timestampWithTimezone('updated_at').notNull().defaultNow()
 	},
@@ -856,7 +863,13 @@ export const docChunks = pgTable(
 		index('doc_chunks_workspace_visibility_idx').on(t.workspaceId, t.visibility),
 		index('doc_chunks_workspace_page_path_idx').on(t.workspaceId, t.pagePath),
 		index('doc_chunks_page_idx').on(t.pageId),
-		index('doc_chunks_embedding_hnsw_idx').using('hnsw', t.embedding.op('vector_cosine_ops'))
+		index('doc_chunks_embedding_hnsw_idx').using('hnsw', t.embedding.op('vector_cosine_ops')),
+		index('doc_chunks_search_vector_gin_idx').using('gin', t.searchVector),
+		index('doc_chunks_content_bigrams_gin_idx').using('gin', t.contentBigrams),
+		index('doc_chunks_content_trgm_idx').using(
+			'gin',
+			sql`(coalesce(${t.heading}, '') || ' ' || ${t.content}) gin_trgm_ops`
+		)
 	]
 );
 

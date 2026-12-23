@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { estimateReadingTime } from '../../domain/format.js';
 import { extractInternalLinks } from '../../domain/page/page-links.js';
 import { buildPageTree } from '../../domain/page/page-tree.js';
@@ -23,8 +24,57 @@ import {
 } from '../repositories/page.repo.js';
 import { readWorkspaceSettings } from '../repositories/settings.repo.js';
 import { listVersionsByPageId } from '../repositories/version.repo.js';
+import { findWorkspaceTenantScopeBySlug } from '../repositories/workspace.repo.js';
+import { enqueueJob } from '../jobs/queue.js';
 import { getWorkspaceDocsSnippetMap } from './docs-snippet.service.js';
 import { renderMarkdownDocument } from './markdown.service.js';
+
+type ReaderReindexReason = 'page.created' | 'page.updated' | 'page.deleted';
+
+function readerReindexSingletonKey(workspaceId: string, pagePath: string): string {
+	const digest = createHash('sha256').update(pagePath).digest('hex').slice(0, 24);
+	return `reader-reindex:${workspaceId}:${digest}`;
+}
+
+/**
+ * Best-effort enqueue of the `reader.reindex` worker for page paths affected by
+ * a publish/update/delete. Duplicate queued entries for the same page collapse
+ * via singletonKey, and a queue failure never fails the page write: the worker
+ * is idempotent and a later page change re-enqueues.
+ */
+async function enqueueReaderReindex(
+	workspaceSlug: string,
+	pagePaths: string[],
+	reason: ReaderReindexReason
+): Promise<void> {
+	const paths = [...new Set(pagePaths.filter((pagePath) => typeof pagePath === 'string' && pagePath))];
+	if (paths.length === 0) return;
+	try {
+		const scope = await findWorkspaceTenantScopeBySlug(workspaceSlug);
+		if (!scope) return;
+		for (const pagePath of paths) {
+			await enqueueJob(
+				'reader.reindex',
+				{
+					orgId: scope.organizationId,
+					workspaceId: scope.workspaceId,
+					pagePaths: [pagePath],
+					reason
+				},
+				{ singletonKey: readerReindexSingletonKey(scope.workspaceId, pagePath) }
+			);
+		}
+	} catch (error) {
+		console.error(
+			JSON.stringify({
+				component: 'page-service',
+				event: 'reader.reindex.enqueue_failed',
+				workspaceSlug,
+				error: error instanceof Error ? error.message : String(error)
+			})
+		);
+	}
+}
 
 async function hydratePageDetail(
 	row: PageRow,
@@ -144,6 +194,9 @@ export async function createPage(
 		reason: input.reason || 'Initial version'
 	});
 
+	if (created.publishState === 'published') {
+		await enqueueReaderReindex(workspaceId, [created.path], 'page.created');
+	}
 	return hydratePageDetail(created);
 }
 
@@ -185,6 +238,15 @@ export async function updatePage(
 		reason: input.reason || (isMoved ? `Moved from ${input.currentPath}` : 'Updated content')
 	});
 
+	// Reindex the new path on publish/update and the old path when a page was
+	// unpublished or moved so stale chunks are pruned.
+	if (existing.publishState === 'published' || updated.publishState === 'published') {
+		await enqueueReaderReindex(
+			workspaceId,
+			isMoved ? [existing.path, updated.path] : [updated.path],
+			'page.updated'
+		);
+	}
 	return hydratePageDetail(updated);
 }
 
@@ -247,5 +309,8 @@ export async function deletePage(
 	// via page_links.target_page_id ON DELETE SET NULL.
 	await deleteCommentsByPageId(existing.id, workspaceId);
 	await deletePageById(existing.id, workspaceId);
+	if (existing.publishState === 'published') {
+		await enqueueReaderReindex(workspaceId, [existing.path], 'page.deleted');
+	}
 	return { deletedPath: pagePath };
 }

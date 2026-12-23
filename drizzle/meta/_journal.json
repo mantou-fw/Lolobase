@@ -120,6 +120,13 @@
 			"when": 1798000000006,
 			"tag": "0016_phase0_round2_hardening",
 			"breakpoints": true
+		},
+		{
+			"idx": 17,
+			"version": "7",
+			"when": 1798000000007,
+			"tag": "0017_phase1_search_index",
+			"breakpoints": true
 		}
 	]
 }

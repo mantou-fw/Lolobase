@@ -1,8 +1,14 @@
 import { createHash } from 'node:crypto';
 import { isValidPagePath, normalizePagePath } from '../../domain/page/page-path.js';
 import { chunkMarkdownDocument } from '../../domain/reader/doc-chunking.js';
-import type { ReaderProviderConfig } from '../config/reader-config.js';
-import { findWorkspaceBySlug } from '../repositories/workspace.repo.js';
+import { isEmbeddingConfigured, type ReaderProviderConfig } from '../config/reader-config.js';
+import { getActiveTransaction, withTx } from '../db/client.js';
+import { isValidUuid } from '../db/record-id.js';
+import { getTenantContext, runWithTenantContext } from '../db/tenant-context.js';
+import {
+	findWorkspaceBySlug,
+	findWorkspaceTenantScopeById
+} from '../repositories/workspace.repo.js';
 import {
 	applyDocChunkReindex,
 	listDocChunkIndexState,
@@ -173,4 +179,99 @@ export async function reindexWorkspaceDocs(
 		chunksInserted: writeResult.insertedCount,
 		chunksDeleted: writeResult.deletedCount
 	};
+}
+
+/** Payload accepted by the `reader.reindex` pg-boss queue. */
+export interface ReaderReindexJobPayload {
+	orgId: string;
+	workspaceId: string;
+	/** Incremental page paths; when omitted the whole workspace is reindexed. */
+	pagePaths?: string[];
+}
+
+export type ReaderReindexJobResult =
+	| ({ status: 'indexed' } & ReindexDocsReport)
+	| {
+			status: 'skipped';
+			reason: 'embedding_provider_unconfigured' | 'workspace_not_found';
+			workspaceSlug?: string;
+	  };
+
+/**
+ * Validates the tenant-scoped `reader.reindex` payload. `orgId` and
+ * `workspaceId` are both mandatory (unlike the generic BaseJobPayload, a
+ * workspace-scoped reindex cannot run without a workspace).
+ */
+export function assertReaderReindexJobPayload(
+	payload: unknown
+): asserts payload is ReaderReindexJobPayload {
+	if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+		throw new Error('reader.reindex payload must be an object with orgId and workspaceId');
+	}
+	const candidate = payload as Record<string, unknown>;
+	if (typeof candidate.orgId !== 'string' || !isValidUuid(candidate.orgId)) {
+		throw new Error('reader.reindex payload requires a valid UUID orgId');
+	}
+	if (typeof candidate.workspaceId !== 'string' || !isValidUuid(candidate.workspaceId)) {
+		throw new Error('reader.reindex payload requires a valid UUID workspaceId');
+	}
+	if (
+		candidate.pagePaths !== undefined &&
+		(!Array.isArray(candidate.pagePaths) ||
+			candidate.pagePaths.length === 0 ||
+			candidate.pagePaths.some((path) => typeof path !== 'string' || !path.trim()))
+	) {
+		throw new Error('reader.reindex pagePaths must be a non-empty array of page paths when provided');
+	}
+}
+
+/**
+ * Worker implementation for `reader.reindex`: resolves the workspace under the
+ * payload's TenantContext, verifies it belongs to `orgId`, and reindexes public
+ * docs chunks. When no embedding provider is configured the job succeeds as a
+ * no-op so lexical-only deployments do not accumulate retry storms.
+ */
+export async function processReaderReindexJob(
+	payload: ReaderReindexJobPayload,
+	options: ReindexDocsOptions = {}
+): Promise<ReaderReindexJobResult> {
+	assertReaderReindexJobPayload(payload);
+
+	const activeTenant = getTenantContext();
+	if (activeTenant?.orgId && activeTenant.orgId !== payload.orgId) {
+		throw new Error('reader.reindex payload orgId does not match the active tenant context');
+	}
+
+	const run = async (): Promise<ReaderReindexJobResult> => {
+		const scope = await findWorkspaceTenantScopeById(payload.workspaceId);
+		if (!scope) {
+			return { status: 'skipped', reason: 'workspace_not_found' };
+		}
+		if (scope.organizationId !== payload.orgId) {
+			throw new Error('reader.reindex payload workspaceId does not belong to orgId');
+		}
+		const config = options.config ?? getReaderProviderConfig();
+		if (!isEmbeddingConfigured(config)) {
+			return {
+				status: 'skipped',
+				reason: 'embedding_provider_unconfigured',
+				workspaceSlug: scope.slug
+			};
+		}
+		const report = await reindexWorkspaceDocs(scope.slug, {
+			...options,
+			...(payload.pagePaths ? { pagePaths: payload.pagePaths } : {})
+		});
+		return { status: 'indexed', ...report };
+	};
+
+	// Queue workers already run inside runWithTenantContext + withTx; keep that
+	// transaction so RLS settings and the job's retry semantics stay intact.
+	if (getActiveTransaction() && activeTenant?.orgId === payload.orgId) {
+		return run();
+	}
+	return runWithTenantContext(
+		{ orgId: payload.orgId, workspaceId: payload.workspaceId, source: 'default' },
+		() => withTx(run)
+	);
 }

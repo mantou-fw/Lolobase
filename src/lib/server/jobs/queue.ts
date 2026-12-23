@@ -3,6 +3,7 @@ import { getServerConfig } from '../config/env.js';
 import { isValidUuid } from '../db/record-id.js';
 import { withTx } from '../db/client.js';
 import { runWithTenantContext } from '../db/tenant-context.js';
+import type { ReaderReindexJobPayload } from '../services/reader-index.service.js';
 
 export interface BaseJobPayload {
 	/** Mandatory organization/tenant UUID for every job. */
@@ -111,7 +112,15 @@ function seedBuiltinQueues(state: JobQueueState): void {
 								dryRun: Boolean(payload.dryRun)
 							});
 						}
-					: async () => undefined;
+					: name === 'reader.reindex'
+						? async (payload) => {
+								const mod = await import('../services/reader-index.service.js');
+								// The worker validates that workspaceId is present (mandatory for reindex).
+								await mod.processReaderReindexJob(
+									payload as unknown as ReaderReindexJobPayload
+								);
+							}
+						: async () => undefined;
 		state.handlers.set(name, { handler, queueOptions });
 	}
 }
