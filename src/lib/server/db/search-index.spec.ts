@@ -142,21 +142,36 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 1 E3 lexical search index on doc_c
 		}
 	});
 
-	it('uses the trigram GIN index for lexical matching', async () => {
+	it('can use the FTS, CJK bigram and trigram GIN indexes in query plans', async () => {
 		// Explain as the migration/table owner: for the runtime role the forced
 		// RLS tenant predicate makes the planner prefer the organization index,
-		// but the trigram expression index must still be a valid plan choice.
+		// but each lexical index must still be a valid plan choice for its
+		// operator class (AMB-P1-10 index-plan requirement).
+		const cases: Array<{ indexName: string; query: string }> = [
+			{
+				indexName: 'doc_chunks_search_vector_gin_idx',
+				query: `SELECT id FROM doc_chunks WHERE search_vector @@ to_tsquery('simple', 'install')`
+			},
+			{
+				indexName: 'doc_chunks_content_bigrams_gin_idx',
+				query: `SELECT id FROM doc_chunks WHERE content_bigrams && ARRAY['安裝']::text[]`
+			},
+			{
+				indexName: 'doc_chunks_content_trgm_idx',
+				query: `SELECT id FROM doc_chunks WHERE (coalesce(heading, '') || ' ' || content) ILIKE '%instal%'`
+			}
+		];
 		const pool = createMigrationPool();
 		try {
 			await pool.query('BEGIN');
 			await pool.query('SET LOCAL enable_seqscan = off');
-			const plan = await pool.query<{ 'QUERY PLAN': string }>(
-				`EXPLAIN (COSTS OFF)
-				 SELECT id FROM doc_chunks
-				 WHERE (coalesce(heading, '') || ' ' || content) ILIKE '%instal%'`
-			);
-			const planText = plan.rows.map((row) => row['QUERY PLAN']).join('\n');
-			expect(planText).toContain('doc_chunks_content_trgm_idx');
+			for (const testCase of cases) {
+				const plan = await pool.query<{ 'QUERY PLAN': string }>(
+					`EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, TIMING OFF) ${testCase.query}`
+				);
+				const planText = plan.rows.map((row) => row['QUERY PLAN']).join('\n');
+				expect(planText, testCase.query).toContain(testCase.indexName);
+			}
 			await pool.query('ROLLBACK');
 		} finally {
 			await pool.end().catch(() => undefined);
