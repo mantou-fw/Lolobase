@@ -45,6 +45,8 @@ export type EventActorKind = 'human' | 'ai_agent' | 'bot' | 'system';
 export type ReaderEscalationStatus = 'open' | 'triaged' | 'closed';
 export type GitHubDeliveryStatus = 'processing' | 'completed' | 'failed';
 export type WorkspaceSourceOfTruth = 'database' | 'git';
+export type AssetStorageDriver = 'local' | 's3';
+export type AssetLifecycleStatus = 'pending' | 'ready' | 'deleting' | 'failed';
 
 export interface PageFrontmatter {
 	[key: string]: unknown;
@@ -604,17 +606,31 @@ export const assets = pgTable(
 		workspaceId: uuid('workspace_id')
 			.notNull()
 			.references(() => workspaces.id, { onDelete: 'cascade' }),
+		organizationId: uuid('organization_id')
+			.notNull()
+			.default(sql`NULL::uuid`)
+			.references(() => organizations.id, { onDelete: 'cascade' }),
 		fileName: text('file_name').notNull(),
 		storedName: text('stored_name').notNull(),
 		mimeType: text('mime_type').notNull(),
 		kind: text('kind').notNull(),
 		sizeBytes: integer('size_bytes').notNull().default(0),
+		/** ObjectStore driver and formal/temporary object key. */
+		driver: text('driver').$type<AssetStorageDriver>().notNull().default('local'),
+		objectKey: text('object_key').notNull().default(''),
+		status: text('status').$type<AssetLifecycleStatus>().notNull().default('ready'),
+		sha256: text('sha256'),
+		etag: text('etag'),
+		readyAt: timestampWithTimezone('ready_at'),
 		uploadedBy: uuid('uploaded_by').references(() => users.id, { onDelete: 'set null' }),
 		createdAt: timestampWithTimezone('created_at').notNull().defaultNow()
 	},
 	(t) => [
 		uniqueIndex('assets_stored_name_unique').on(t.storedName),
-		index('assets_workspace_idx').on(t.workspaceId)
+		index('assets_workspace_idx').on(t.workspaceId),
+		index('assets_status_idx').on(t.status),
+		index('assets_workspace_status_idx').on(t.workspaceId, t.status),
+		index('assets_driver_object_key_idx').on(t.driver, t.objectKey)
 	]
 );
 

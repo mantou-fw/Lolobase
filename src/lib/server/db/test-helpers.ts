@@ -69,6 +69,14 @@ export async function resetTestDatabase(): Promise<void> {
 }
 
 export async function closeTestDatabase(): Promise<void> {
+	try {
+		const jobs = await import('../jobs/queue.js');
+		await jobs.stopJobQueue({ graceful: true, timeout: 3000 });
+		await jobs.stopJobQueue({ graceful: false });
+		jobs.resetJobQueueStateForTests();
+	} catch {
+		// Job queue was not started in this test file.
+	}
 	await closePool();
 	resetBootstrapState();
 }

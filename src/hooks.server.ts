@@ -7,6 +7,7 @@ import { PUBLIC_DOCS_HTML_CACHE_CONTROL } from '#lib/server/services/public-docs
 import { resolveActiveWorkspaceMembership } from '#lib/server/repositories/membership.repo.js';
 import { findPublicUserById } from '#lib/server/repositories/user.repo.js';
 import { getBetterAuth } from '#lib/server/auth.js';
+import { getAssetStorageCspOrigins } from '#lib/server/storage/object-store.js';
 
 function hasBetterAuthCookie(cookieHeader: string | null): boolean {
 	if (!cookieHeader) return false;
@@ -98,6 +99,14 @@ export const handle: Handle = async ({ event, resolve }) => {
 			headers.set('Vary', 'Cookie');
 		} else if (response.status === 200) {
 			headers.set('Cache-Control', PUBLIC_DOCS_HTML_CACHE_CONTROL);
+		}
+		const storageOrigins = getAssetStorageCspOrigins();
+		if (storageOrigins.length > 0) {
+			const origins = storageOrigins.join(' ');
+			headers.set(
+				'Content-Security-Policy',
+				`img-src 'self' data: blob: ${origins}; connect-src 'self' ${origins}`
+			);
 		}
 		return new Response(response.body, {
 			status: response.status,

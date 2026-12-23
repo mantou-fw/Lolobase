@@ -61,6 +61,15 @@ Owner: **Dev Bot** (DevOps Bot owns deployment/infra sections).
 - All read channels route through `canRead`: public HTML/Markdown/llms/sitemap/public search/public assets (anonymous), internal pages/tags/graph/search (authenticated/internal), MCP tools/resources (MCP reader with token scopes), and Reader Assistant retrieval.
 - Migration `drizzle/0013_phase0_f3_source_of_truth.sql` adds `workspaces.source_of_truth` (`database` | `git`, default `database`, CHECK constrained), exposed in workspace summaries and update workspace schema (D-20261223-04).
 
+## Object Storage (E17)
+
+- `src/lib/server/storage/object-store.ts` defines `ObjectStore` (`put/get/head/copy/delete/presignPut/presignGet`, optional `listKeys`) with `local` (zero-config flat-file preserving legacy disk behavior) and `s3` (AWS SDK, private bucket, 300s presigned PUT signing content-type + content-length, 60s presigned GET) drivers. Config via `ASSET_STORAGE_DRIVER` / `S3_*` env; helper `getAssetStorageCspOrigins()` adds the bucket/endpoint origin to docs CSP when S3 is enabled.
+- Migration `drizzle/0014_phase0_e17_asset_storage.sql` adds `assets.driver`, `object_key`, `status` (`pending|ready|deleting|failed`), `sha256`, `etag`, `ready_at`, checks and indexes; legacy local rows backfill `object_key = stored_name`.
+- Two-phase API: `POST /_api/assets/initiate` -> pending row + presigned PUT to `tmp/{orgId}/{wsId}/{assetId}` (or `PUT /_api/assets/:id/upload` for local); `POST /_api/assets/:id/complete` (idempotent) verifies remote head/size, `sniffAssetMime`/SVG/spoof checks via `resolveUploadMime`, SHA-256, copies to formal `org/{orgId}/ws/{wsId}/{assetId}`, marks `ready`, deletes tmp; `DELETE /_api/assets/:id/complete` aborts.
+- Private download `GET /_api/assets/:id` requires `pages:read` + active workspace; S3 returns 302 to a 60s presigned GET with `Cache-Control: private, no-store`; local streams with the same no-store cache policy. Public assets remain workspace-scoped & `canRead`-filtered.
+- Deletion: `removeAsset` sets `status=deleting` and enqueues `asset.delete` pg-boss job (worker deletes object before DB row); `deleteWorkspace` enqueues cleanup jobs for all assets before cascade. Daily `asset.reconcile` cron (pg-boss schedule) purges expired pending rows/objects, deletes orphan objects under org prefixes, and logs/alerts ready rows missing objects.
+- `scripts/migrate-assets-local-to-s3.ts` (`pnpm assets:migrate-s3`) copies local files to S3 formal keys, verifies SHA-256/HEAD, flips `driver='s3'`, and retains local copies.
+
 ## In Progress (Phase 0)
 
-- T-20261223-03 (withTx binding), T-20261223-04 (E16 Part 1), T-20261223-05 (E16 Part 2 RLS), T-20261223-06 (F3 visibility), T-20261223-07 (F1 pipeline), and T-20261223-08 (F2/F4 jobs & events) implemented and verified; remaining Phase 0 tasks (E17 S3, E18 caching) tracked in `company/TASKS.md`.
+- T-20261223-03 (withTx binding), T-20261223-04 (E16 Part 1), T-20261223-05 (E16 Part 2 RLS), T-20261223-06 (F3 visibility), T-20261223-07 (F1 pipeline), T-20261223-08 (F2/F4 jobs & events), and T-20261223-09 (E17 S3 storage) implemented and verified; remaining Phase 0 task E18 caching tracked in `company/TASKS.md`.

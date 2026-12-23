@@ -88,12 +88,29 @@ function seedBuiltinQueues(state: JobQueueState): void {
 	];
 	for (const [name, queueOptions] of builtins) {
 		state.queueNames.add(name);
-		if (!state.handlers.has(name)) {
-			state.handlers.set(name, {
-				handler: async () => undefined,
-				queueOptions
-			});
-		}
+		if (state.handlers.has(name)) continue;
+		const handler: JobHandler =
+			name === 'asset.delete'
+				? async (payload) => {
+						const mod = await import('../services/asset.service.js');
+						await mod.processAssetDeleteJob(payload as {
+							orgId: string;
+							workspaceId?: string;
+							assetId: string;
+							objectKey?: string;
+							driver?: 'local' | 's3';
+						});
+					}
+				: name === 'asset.reconcile'
+					? async (payload) => {
+							const mod = await import('../services/asset.service.js');
+							await mod.reconcileAssets({
+								orgId: payload.orgId,
+								dryRun: Boolean(payload.dryRun)
+							});
+						}
+					: async () => undefined;
+		state.handlers.set(name, { handler, queueOptions });
 	}
 }
 
@@ -286,6 +303,22 @@ export async function startJobQueue(options: StartJobQueueOptions = {}): Promise
 		state.boss = boss;
 		for (const name of state.queueNames) {
 			await attachHandlerToBoss(state, name);
+		}
+		if (state.workerEnabled) {
+			try {
+				await boss.schedule(
+					'asset.reconcile',
+					'0 3 * * *',
+					{ orgId: '00000000-0000-4000-8000-000000000001' },
+					{ singletonKey: 'daily-asset-reconcile' }
+				);
+			} catch (error) {
+				structuredLog(
+					'queue.schedule_failed',
+					{ jobName: 'asset.reconcile', error: error instanceof Error ? error.message : String(error) },
+					'error'
+				);
+			}
 		}
 		state.started = true;
 		structuredLog('queue.started', { schema, workerEnabled: state.workerEnabled });

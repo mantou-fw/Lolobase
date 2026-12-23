@@ -129,9 +129,15 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch B: low-risk hardening', () => {
 			expect((await readdir(tempDir)).length).toBe(1);
 			const removed = await removeAsset(saved.id, 'default');
 			expect(removed.deletedId).toBe(saved.id);
-			expect(await readdir(tempDir)).toEqual([]);
-			const rows = await getPool().query('SELECT id FROM assets WHERE id = $1', [saved.id]);
+			// Deletion is asynchronous via the asset.delete pg-boss job; wait for
+			// the worker to remove the object before the DB row.
+			let rows = await getPool().query('SELECT id FROM assets WHERE id = $1', [saved.id]);
+			for (let attempt = 0; attempt < 80 && rows.rows.length > 0; attempt += 1) {
+				await new Promise((resolve) => setTimeout(resolve, 100));
+				rows = await getPool().query('SELECT id FROM assets WHERE id = $1', [saved.id]);
+			}
 			expect(rows.rows).toHaveLength(0);
+			expect(await readdir(tempDir)).toEqual([]);
 		} finally {
 			if (previousAssetsDir === undefined) delete process.env.WIKI_ASSETS_DIR;
 			else process.env.WIKI_ASSETS_DIR = previousAssetsDir;
