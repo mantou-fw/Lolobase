@@ -165,7 +165,7 @@ The baseline audit at commit `8c603c6` identified 5 gaps that differed from the 
 - Add `.github/workflows/ci.yml` running on PRs and `main` pushes:
   - `pnpm install --frozen-lockfile`
   - `pnpm check` (SvelteKit sync + TypeScript check)
-  - `pnpm test:unit -- --run` (fix `package.json` `"test"` script inconsistency where it shells out to `npm`)
+  - `pnpm test` (fix `package.json` `"test"` script inconsistency where it shells out to `npm`)
   - `pnpm docs:check`
   - `pnpm build`
   - PostgreSQL service container for DB/RLS integration tests.
