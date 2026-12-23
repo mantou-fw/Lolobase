@@ -5,7 +5,9 @@ import { getPublicReaderSettings } from '#lib/server/services/reader-provider.se
 
 export const load: LayoutServerLoad = async ({ params, url, locals }) => {
 	const slug = normalizeSegment(params.workspace ?? '');
-	const docsShell = slug ? await getPublicDocsShell(slug, url.origin) : null;
+	const docsShell = slug
+		? await getPublicDocsShell(slug, url.origin, { bypassCache: Boolean(locals.user) })
+		: null;
 	let reader = { enabled: false, maxQuestionChars: 1000 };
 	try {
 		reader = getPublicReaderSettings();

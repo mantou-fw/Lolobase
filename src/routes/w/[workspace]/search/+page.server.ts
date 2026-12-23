@@ -9,7 +9,9 @@ import type { PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async ({ params, url, setHeaders, locals }) => {
 	const slug = normalizeSegment(params.workspace ?? '');
-	const shell = slug ? await getPublicDocsShell(slug, url.origin) : null;
+	const shell = slug
+		? await getPublicDocsShell(slug, url.origin, { bypassCache: Boolean(locals.user) })
+		: null;
 	if (!shell) error(404, 'Not found');
 	const query = (url.searchParams.get('q') ?? '').trim().slice(0, 200);
 	const results = query ? await searchPublicDocs(slug, query) : [];

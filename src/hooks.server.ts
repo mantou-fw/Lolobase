@@ -3,7 +3,8 @@ import type { Handle } from '@sveltejs/kit/hooks';
 import { AUTH_COOKIE_NAME } from '#lib/server/security/auth-guard.js';
 import { WORKSPACE_COOKIE_NAME } from '#lib/server/security/workspace-context.js';
 import { verifyNativeAccessToken } from '#lib/server/services/auth.service.js';
-import { PUBLIC_DOCS_HTML_CACHE_CONTROL } from '#lib/server/services/public-docs.service.js';
+import { PUBLIC_DOCS_HTML_CACHE_CONTROL, resolvePublicDocsHtmlCacheControl } from '#lib/server/services/public-docs.service.js';
+import { runWithRequestCache } from '#lib/server/cache/request-cache.js';
 import { resolveActiveWorkspaceMembership } from '#lib/server/repositories/membership.repo.js';
 import { findPublicUserById } from '#lib/server/repositories/user.repo.js';
 import { getBetterAuth } from '#lib/server/auth.js';
@@ -82,7 +83,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 		redirect(303, `/_auth?${query}`);
 	}
 
-	const response = await resolve(event);
+	const response = await runWithRequestCache(() => resolve(event));
 	const pathname = event.url.pathname;
 	const isDocsHtmlRoute =
 		(pathname === '/w' || pathname.startsWith('/w/')) &&
@@ -98,7 +99,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 			headers.set('Cache-Control', 'no-store');
 			headers.set('Vary', 'Cookie');
 		} else if (response.status === 200) {
-			headers.set('Cache-Control', PUBLIC_DOCS_HTML_CACHE_CONTROL);
+			headers.set('Cache-Control', resolvePublicDocsHtmlCacheControl());
 		}
 		const storageOrigins = getAssetStorageCspOrigins();
 		if (storageOrigins.length > 0) {
@@ -108,6 +109,23 @@ export const handle: Handle = async ({ event, resolve }) => {
 				`img-src 'self' data: blob: ${origins}; connect-src 'self' ${origins}`
 			);
 		}
+		return new Response(response.body, {
+			status: response.status,
+			statusText: response.statusText,
+			headers
+		});
+	}
+	if (
+		event.locals.user &&
+		(pathname === '/llms.txt' ||
+			pathname === '/llms-full.txt' ||
+			pathname === '/sitemap.xml' ||
+			pathname.startsWith('/w/') ||
+			pathname.startsWith('/_api/'))
+	) {
+		const headers = new Headers(response.headers);
+		headers.set('Cache-Control', 'private, no-store');
+		headers.set('Vary', 'Cookie');
 		return new Response(response.body, {
 			status: response.status,
 			statusText: response.statusText,

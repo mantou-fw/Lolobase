@@ -77,6 +77,50 @@ export async function listWorkspacesByUser(userId: string): Promise<WorkspaceSum
 	return rows.map((row) => mapRowToWorkspace(row.workspace));
 }
 
+export interface PublicWorkspaceCacheInfo {
+	id: string;
+	organizationId: string;
+	slug: string;
+	name: string;
+	description: string;
+	icon: string;
+	homePath: string;
+	showDraftsInSidebar: boolean;
+	contentRevision: number;
+	docsManifest: unknown;
+	isDefault: boolean;
+	createdAt: Date;
+	updatedAt: Date;
+}
+
+/** Single-query workspace metadata + revision check for public docs caching. */
+export async function findPublicWorkspaceCacheInfo(
+	slug: string
+): Promise<PublicWorkspaceCacheInfo | null> {
+	const db = await getDb();
+	const [row] = await db
+		.select({
+			id: workspaces.id,
+			organizationId: workspaces.organizationId,
+			slug: workspaces.slug,
+			name: workspaces.name,
+			description: workspaces.description,
+			icon: workspaces.icon,
+			homePath: workspaces.homePath,
+			showDraftsInSidebar: workspaces.showDraftsInSidebar,
+			contentRevision: workspaces.contentRevision,
+			docsManifest: workspaces.docsManifest,
+			isDefault: workspaces.isDefault,
+			createdAt: workspaces.createdAt,
+			updatedAt: workspaces.updatedAt
+		})
+		.from(workspaces)
+		.where(eq(workspaces.slug, slug))
+		.limit(1);
+	if (!row) return null;
+	return { ...row, contentRevision: Number(row.contentRevision) || 1 };
+}
+
 export async function findWorkspaceBySlug(slug: string): Promise<WorkspaceSummary | null> {
 	const db = await getDb();
 	const [row] = await db

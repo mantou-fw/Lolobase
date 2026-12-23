@@ -14,7 +14,8 @@ export const load: PageServerLoad = async ({ params, url, setHeaders, locals }) 
 	if (!homePath) error(404, 'Not found');
 	const result = await loadPublicDocsPage(slug, homePath, {
 		origin: url.origin,
-		version: url.searchParams.get('version')
+		version: url.searchParams.get('version'),
+		bypassCache: Boolean(locals.user)
 	});
 	if (!result) error(404, 'Not found');
 	if (result.redirectTo) {
@@ -22,6 +23,9 @@ export const load: PageServerLoad = async ({ params, url, setHeaders, locals }) 
 		redirect(308, result.redirectTo);
 	}
 	if (!result.page) error(404, 'Not found');
-	setHeaders(getPublicDocsHtmlResponseHeaders(Boolean(locals.user)));
+	setHeaders({
+		...getPublicDocsHtmlResponseHeaders(Boolean(locals.user)),
+		...(result.etag ? { ETag: result.etag } : {})
+	});
 	return { pageData: result.page };
 };

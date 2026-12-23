@@ -115,6 +115,8 @@ export const workspaces = pgTable(
 		showDraftsInSidebar: boolean('show_drafts_in_sidebar').notNull().default(true),
 		requireApprovalForEdits: boolean('require_approval_for_edits').notNull().default(false),
 		isDefault: boolean('is_default').notNull().default(false),
+		/** Monotonic content revision bumped in-transaction on public content mutations. */
+		contentRevision: bigint('content_revision', { mode: 'number' }).notNull().default(1),
 		/** Exclusive content source of truth (D-20261223-04). */
 		sourceOfTruth: text('source_of_truth')
 			.$type<WorkspaceSourceOfTruth>()

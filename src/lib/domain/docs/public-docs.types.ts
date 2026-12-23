@@ -47,9 +47,11 @@ export interface PublicDocsPageData {
 	openapi?: { html: string };
 	versions: DocsManifestVersion[];
 	currentVersionId: string;
+	etag?: string;
 }
 
 export interface PublicDocsPageResolution {
 	redirectTo?: string;
 	page?: PublicDocsPageData;
+	etag?: string;
 }
