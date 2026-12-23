@@ -353,6 +353,13 @@ export function createS3ObjectStore(config: StorageConfig = getStorageConfig()):
 		},
 		async presignGet(key, options = {}) {
 			assertSafeKey(key);
+			// S3 presigned GET only supports a fixed set of response-* overrides
+			// (content-type, content-disposition, cache-control, content-language,
+			// expires). Arbitrary headers such as Content-Security-Policy cannot be
+			// attached to the object response, which is why the app-level 302 also
+			// carries `CSP sandbox` and forces an attachment/octet-stream response
+			// for non-inline-safe types; the bucket is a separate origin with
+			// nosniff. See G2-L-03 in company/QA-GATE2-REPORT.md.
 			const expiresIn = Math.min(
 				Math.max(options.expiresInSeconds ?? config.presignGetTtlSeconds, 1),
 				3600

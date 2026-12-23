@@ -90,8 +90,30 @@ class FakeS3ObjectStore implements ObjectStore {
 	async presignPut(key: string, options: { expiresInSeconds?: number; contentType: string; contentLength: number }) {
 		return `https://s3.example.test/bucket/${key}?X-Amz-Expires=${options.expiresInSeconds ?? 300}&X-Amz-SignedHeaders=content-length%3Bcontent-type&X-Amz-Checksum=size:${options.contentLength}`;
 	}
-	async presignGet(key: string, options: { expiresInSeconds?: number } = {}) {
-		return `https://s3.example.test/bucket/${key}?X-Amz-Expires=${options.expiresInSeconds ?? 60}&X-Amz-Signature=fake`;
+	presignGetCalls: Array<{
+		key: string;
+		expiresInSeconds?: number;
+		contentType?: string;
+		contentDisposition?: string;
+	}> = [];
+	async presignGet(
+		key: string,
+		options: {
+			expiresInSeconds?: number;
+			contentType?: string;
+			contentDisposition?: string;
+		} = {}
+	) {
+		this.presignGetCalls.push({ key, ...options });
+		const query = new URLSearchParams({
+			'X-Amz-Expires': String(options.expiresInSeconds ?? 60),
+			'X-Amz-Signature': 'fake',
+			...(options.contentType ? { 'response-content-type': options.contentType } : {}),
+			...(options.contentDisposition
+				? { 'response-content-disposition': options.contentDisposition }
+				: {})
+		});
+		return `https://s3.example.test/bucket/${key}?${query.toString()}`;
 	}
 	async listKeys(prefix: string) {
 		return [...this.objects.keys()].filter((key) => key.startsWith(prefix));
@@ -184,9 +206,18 @@ describe.skipIf(!hasTestDatabaseUrl())('E17 ObjectStore + two-phase asset lifecy
 		expect(putUrl).not.toContain('public-read');
 		expect(putUrl).not.toContain('org/');
 		const getUrl = await store.presignGet(
-			'org/00000000-0000-4000-8000-000000000001/ws/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222'
+			'org/00000000-0000-4000-8000-000000000001/ws/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222',
+			{
+				expiresInSeconds: 60,
+				contentType: 'application/octet-stream',
+				contentDisposition: 'attachment; filename="notes.txt"'
+			}
 		);
 		expect(getUrl).toContain('X-Amz-Expires=60');
+		const decodedGetUrl = decodeURIComponent(getUrl!);
+		expect(decodedGetUrl).toContain('response-content-type=application/octet-stream');
+		expect(decodedGetUrl).toContain('response-content-disposition=attachment; filename="notes.txt"');
+		expect(decodedGetUrl).toContain('response-cache-control=private, no-store');
 	});
 
 	it('completes the local two-phase flow idempotently with sniffed MIME, sha256 and sanitization', async () => {
@@ -332,6 +363,37 @@ describe.skipIf(!hasTestDatabaseUrl())('E17 ObjectStore + two-phase asset lifecy
 				expect(download.url).toContain('X-Amz-Expires=60');
 				expect(download.url).toContain(encodeURIComponent(initiated.formalKey).replaceAll('%2F', '/'));
 				expect(download.expiresInSeconds).toBe(60);
+				// Presigned GET can only carry the fixed response-* overrides;
+				// CSP is set on the app 302 because S3 object responses cannot
+				// carry arbitrary headers (G2-L-03).
+				const presigned = fake.presignGetCalls.at(-1);
+				expect(presigned).toMatchObject({
+					key: initiated.formalKey,
+					contentType: 'image/png',
+					contentDisposition: expect.stringContaining('inline; filename="s3-diagram.png"')
+				});
+				const presignedQuery = new URL(download.url).searchParams;
+				expect(presignedQuery.get('response-content-type')).toBe('image/png');
+				expect(presignedQuery.get('response-content-disposition')).toContain(
+					'inline; filename="s3-diagram.png"'
+				);
+			}
+
+			// Non-inline-safe content is forced to an attachment/octet-stream
+			// even on the presigned object response.
+			const textBytes = Buffer.from('plain notes with <b>markup</b>');
+			const textInit = await initiateAssetUpload(
+				{ fileName: 'notes.txt', mimeType: 'text/plain', sizeBytes: textBytes.byteLength },
+				'default'
+			);
+			await fake.put(textInit.objectKey, textBytes, { contentType: 'text/plain' });
+			await completeAssetUpload(textInit.assetId, 'default');
+			const textDownload = await getAssetDownload(textInit.assetId, 'default');
+			expect(textDownload?.kind).toBe('redirect');
+			if (textDownload?.kind === 'redirect') {
+				const presigned = fake.presignGetCalls.at(-1);
+				expect(presigned?.contentType).toBe('application/octet-stream');
+				expect(presigned?.contentDisposition).toMatch(/^attachment;/);
 			}
 
 			// Cross-workspace reads/completes cannot see the asset.
