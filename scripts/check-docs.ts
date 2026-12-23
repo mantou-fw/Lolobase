@@ -63,6 +63,7 @@ interface CliArgs {
 	docsRoot: string;
 	manifestPath: string;
 	pagesFile: string;
+	strict: boolean;
 	help: boolean;
 }
 
@@ -73,12 +74,17 @@ function parseArgs(argv: string[]): CliArgs {
 		docsRoot: '',
 		manifestPath: '',
 		pagesFile: '',
+		strict: false,
 		help: false
 	};
 	for (let index = 0; index < argv.length; index += 1) {
 		const arg = argv[index]!;
 		if (arg === '--help' || arg === '-h') {
 			args.help = true;
+			continue;
+		}
+		if (arg === '--strict') {
+			args.strict = true;
 			continue;
 		}
 		if (arg === '--dir' || arg === '--format' || arg === '--docs-root' || arg === '--manifest' || arg === '--pages-file') {
@@ -119,7 +125,7 @@ async function main(): Promise<void> {
 	const args = parseArgs(process.argv.slice(2));
 	if (args.help) {
 		console.log(
-			'Usage: node --experimental-strip-types scripts/check-docs.ts --dir <docs-dir> [--format text|json] [--docs-root <prefix>] [--manifest <path>] [--pages-file <json-array>]'
+			'Usage: node --experimental-strip-types scripts/check-docs.ts --dir <docs-dir> [--format text|json] [--strict] [--docs-root <prefix>] [--manifest <path>] [--pages-file <json-array>]'
 		);
 		return;
 	}
@@ -149,7 +155,7 @@ async function main(): Promise<void> {
 		existingPagePaths
 	});
 	console.log(service.formatDocsValidationReport(result, args.format));
-	if (!result.ok) process.exitCode = 1;
+	if (!result.ok || (args.strict && result.warningCount > 0)) process.exitCode = 1;
 }
 
 main().catch((error) => {

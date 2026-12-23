@@ -649,6 +649,7 @@ async function validateWorkspaceDocs(
 function reportValidationErrors(report: GitHubWebhookReport): void {
 	if (!report.validation) return;
 	for (const item of report.validation.issues) {
+		if (item.severity !== 'error') continue;
 		const location = item.line ? `${item.path}:${item.line}` : item.path;
 		report.errors.push(`${item.code} ${location}: ${item.message}`);
 	}

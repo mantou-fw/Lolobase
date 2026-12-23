@@ -14,6 +14,7 @@ import { scanWikiLinks } from '../../domain/page/page-links.js';
 import { tagListSchema } from '../../domain/page/page.schema.js';
 import { renderMarkdownDocumentWithAudit } from './markdown.service.js';
 import {
+	analyzeMarkdownProtected,
 	cacheProtectedAnalysis,
 	collectProtectedRangesFromAst,
 	getFirstTopLevelH1,
@@ -36,12 +37,15 @@ export type DocsValidationIssueCode =
 	| 'invalid_manifest'
 	| 'invalid_openapi'
 	| 'invalid_markdown'
-	| 'duplicate_page_path';
+	| 'duplicate_page_path'
+	| 'unsupported_component';
 
 export interface DocsValidationIssue {
 	code: DocsValidationIssueCode;
 	path: string;
 	line?: number;
+	/** Error = blocking (ok=false); warning = report-only unless --strict. */
+	severity: 'error' | 'warning';
 	message: string;
 }
 
@@ -52,6 +56,7 @@ export interface DocsValidationResult {
 	openApiFiles: string[];
 	issues: DocsValidationIssue[];
 	errorCount: number;
+	warningCount: number;
 }
 
 export interface DocsValidationOptions {
@@ -191,9 +196,83 @@ function issue(
 	code: DocsValidationIssueCode,
 	issuePath: string,
 	message: string,
-	line?: number
+	line?: number,
+	severity: DocsValidationIssue['severity'] = 'error'
 ): DocsValidationIssue {
-	return { code, path: issuePath, ...(line ? { line } : {}), message };
+	return { code, path: issuePath, ...(line ? { line } : {}), severity, message };
+}
+
+const ALLOWED_MDX_COMPONENT_NAMES = new Set([
+	'Callout',
+	'Steps',
+	'Step',
+	'Tabs',
+	'Tab',
+	'CodeGroup',
+	'CardGroup',
+	'Card',
+	'Accordion',
+	'AccordionItem',
+	'Snippet'
+]);
+
+function isEscapedAtOffset(text: string, index: number): boolean {
+	let backslashes = 0;
+	for (let cursor = index - 1; cursor >= 0 && text[cursor] === '\\'; cursor -= 1) {
+		backslashes += 1;
+	}
+	return backslashes % 2 === 1;
+}
+
+/**
+ * AMB-5 / D-20261223-07: report unknown non-whitelist MDX/JSX components with
+ * exact 1-based source line numbers, ignoring protected code fences, inline
+ * code, and HTML comments. Emitted as non-blocking warnings in Phase 0.
+ */
+function collectUnsupportedMdxComponentWarnings(
+	filePath: string,
+	body: string,
+	frontmatterLineOffset: number,
+	issues: DocsValidationIssue[]
+): void {
+	const protectedAnalysis = analyzeMarkdownProtected(body);
+	if (protectedAnalysis.error) return;
+	const ranges = protectedAnalysis.ranges;
+	const tagRe = /<\/?([A-Z][A-Za-z0-9]*)(?=[\s/>])/g;
+	let rangeIndex = 0;
+	let line = 1;
+	let lineCursor = 0;
+	let match: RegExpExecArray | null;
+	while ((match = tagRe.exec(body)) !== null) {
+		const start = match.index;
+		while (lineCursor < start) {
+			const nextNewline = body.indexOf('\n', lineCursor);
+			if (nextNewline < 0 || nextNewline >= start) break;
+			line += 1;
+			lineCursor = nextNewline + 1;
+		}
+		while (rangeIndex < ranges.length && ranges[rangeIndex]!.end <= start) {
+			rangeIndex += 1;
+		}
+		const range = ranges[rangeIndex];
+		if (range && start >= range.start && start < range.end) continue;
+		if (match[0].startsWith('</')) continue;
+		if (isEscapedAtOffset(body, start)) continue;
+		const previous = start > 0 ? body[start - 1]! : '';
+		// Generic type syntax such as Array<T> is not an MDX component tag.
+		if (previous && /[A-Za-z0-9_$]/.test(previous)) continue;
+		const tagName = match[1]!;
+		if (ALLOWED_MDX_COMPONENT_NAMES.has(tagName)) continue;
+		issues.push(
+			issue(
+				'unsupported_component',
+				filePath,
+				`Unsupported MDX component <${tagName}> (not in the allowed docs component list)`,
+				line + frontmatterLineOffset,
+				'warning'
+			)
+		);
+	}
 }
 
 export function parseMarkdownFrontmatter(
@@ -1052,6 +1131,12 @@ export function validateDocsSet(
 				analysis,
 				frontmatterLineOffset
 			});
+			collectUnsupportedMdxComponentWarnings(
+				file.path,
+				markdown.body,
+				frontmatterLineOffset,
+				issues
+			);
 			continue;
 		}
 		if (docsRoot && !file.path.startsWith(`${docsRoot}/`)) continue;
@@ -1120,13 +1205,16 @@ export function validateDocsSet(
 	}
 
 	const sorted = sortIssues(issues);
+	const errorCount = sorted.filter((item) => item.severity === 'error').length;
+	const warningCount = sorted.filter((item) => item.severity === 'warning').length;
 	return {
-		ok: sorted.length === 0,
+		ok: errorCount === 0,
 		filesChecked: normalizedFiles.length,
 		manifestPath,
 		openApiFiles: [...new Set(openApiFiles)].sort(),
 		issues: sorted,
-		errorCount: sorted.length
+		errorCount,
+		warningCount
 	};
 }
 
@@ -1137,7 +1225,7 @@ export function formatDocsValidationReport(
 	if (format === 'json') return JSON.stringify(result, null, 2);
 	const lines: string[] = [];
 	lines.push(
-		`docs validation: ${result.ok ? 'PASS' : 'FAIL'} (${result.filesChecked} files checked, ${result.errorCount} errors)`
+		`docs validation: ${result.ok ? 'PASS' : 'FAIL'} (${result.filesChecked} files checked, ${result.errorCount} errors, ${result.warningCount} warnings)`
 	);
 	if (result.manifestPath) lines.push(`manifest: ${result.manifestPath}`);
 	if (result.openApiFiles.length > 0) {
@@ -1145,7 +1233,7 @@ export function formatDocsValidationReport(
 	}
 	for (const item of result.issues) {
 		const location = item.line ? `${item.path}:${item.line}` : item.path;
-		lines.push(`- [${item.code}] ${location}: ${item.message}`);
+		lines.push(`- [${item.code}] (${item.severity}) ${location}: ${item.message}`);
 	}
 	return lines.join('\n');
 }
