@@ -1,3 +1,8 @@
 engineStrict: true
 allowBuilds:
   esbuild: true
+overrides:
+  # G2-L-02: force patched transitive copies (audit advisories) without
+  # changing the direct dependencies.
+  '@esbuild-kit/core-utils>esbuild': 0.25.12
+  'micromark-extension-math>katex': 0.19.1
