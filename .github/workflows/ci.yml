@@ -21,7 +21,8 @@ jobs:
 
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        # Immutable manifest-list digest (AMB-7) for pgvector/pgvector:pg16, verified 2026-12-23.
+        image: pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
         env:
           # Ephemeral CI-only admin superuser used solely for initial DB setup.
           POSTGRES_USER: postgres
@@ -36,20 +37,21 @@ jobs:
           --health-retries 10
 
     env:
-      # App/test DATABASE_URL uses a non-superuser, non-BYPASSRLS role so future RLS
-      # tests (T-20261223-05) cannot silently pass via superuser privileges.
-      # Dedicated migration/runtime role split env vars belong to T-05.
+      # App/test DATABASE_URL uses a non-superuser, non-BYPASSRLS role so RLS tests
+      # (T-20261223-05+) cannot silently pass via superuser privileges.
       DATABASE_URL: postgres://lolobase_app:ci-only-app-password@127.0.0.1:5432/lolobase_test
+      # Dedicated non-superuser Better Auth pool role (created in admin setup step).
       BETTER_AUTH_DATABASE_URL: postgres://lolobase_auth:ci-only-auth-password@127.0.0.1:5432/lolobase_test
-      # Admin connection used ONLY by migrations/seed/grant setup (never tenant queries).
+      # Admin connection used by bootstrapDb() for migrations/seed/grants (never tenant queries).
       MIGRATION_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/lolobase_test
-      # Admin connection used ONLY by the setup step below (never by tests).
+      # Admin connection used ONLY by the role/extension setup step below.
       ADMIN_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/lolobase_test
       PGVECTOR_ENABLED: 'true'
       PG_SSL_MODE: disable
       WIKI_SESSION_SECRET: ci-only-not-a-real-secret-0123456789abcdef0123456789abcdef
-      ORIGIN: http://localhost:3000
-      PUBLIC_SITE_URL: http://localhost:3000
+      # Neither ORIGIN nor PUBLIC_SITE_URL is set globally for tests: resolvePublicSiteUrl()
+      # falls back to process.env.ORIGIN, and either would override request origins in
+      # origin-aware specs (e.g. phase5-docs.spec.ts).
       # NODE_ENV is intentionally not forced globally so pnpm installs devDependencies
       # and Vitest controls its own test environment.
 
@@ -72,9 +74,11 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       # Service containers start before checkout, so workspace init SQL cannot be
-      # mounted into them. Connect as admin to create/alter a non-superuser,
-      # non-BYPASSRLS app role, pre-create extensions, and hand DB ownership to the
-      # app role so Drizzle migrations can run through DATABASE_URL.
+      # mounted into them. Connect as admin (ADMIN_DATABASE_URL) to create/alter the
+      # non-superuser/non-BYPASSRLS app role and dedicated auth role and pre-create
+      # extensions. Migrations/grants run via MIGRATION_DATABASE_URL (admin) during
+      # bootstrap; tenant queries run via non-superuser DATABASE_URL and auth pool
+      # via BETTER_AUTH_DATABASE_URL.
       - name: Setup test DB role and extensions (admin)
         run: |
           node --input-type=module <<'EOF'
