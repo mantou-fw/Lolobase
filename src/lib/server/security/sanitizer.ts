@@ -49,10 +49,24 @@ const ALLOWED_ATTRIBUTES: sanitizeHtml.IOptions['allowedAttributes'] = {
 	a: ['href', 'title', 'target', 'rel', 'class'],
 	img: ['src', 'alt', 'title', 'width', 'height', 'loading', 'class'],
 	code: ['class'],
-	pre: ['class'],
-	span: ['class', 'aria-hidden', 'style'],
+	pre: [
+		'class',
+		'style',
+		'aria-label',
+		'data-language',
+		'data-themes',
+		'data-line-numbers',
+		'data-wrap',
+		'data-diff',
+		'data-highlighted-lines'
+	],
+	span: ['class', 'aria-hidden', 'style', 'data-line'],
 	div: [
 		'class',
+		'data-code-block',
+		'data-language',
+		'data-title',
+		'data-expandable',
 		'data-diagram-type',
 		'data-diagram-source',
 		'data-diagram-url',
@@ -87,6 +101,17 @@ const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const KROKI_URL_RE = /^\/_api\/diagrams\/kroki\/[a-z0-9-]+\/[A-Za-z0-9_\-=]+$/;
 const SAFE_TOKEN_RE = /^[a-z0-9-]{1,32}$/;
 
+// Shiki dual-theme output may only carry CSS custom properties with hex colors.
+const SHIKI_COLOR_RE = /^#[0-9a-f]{3,8}$/i;
+const SHIKI_STYLE_PROPERTIES: Record<string, RegExp[]> = {
+	'--shiki-light': [SHIKI_COLOR_RE],
+	'--shiki-dark': [SHIKI_COLOR_RE],
+	'--shiki-light-bg': [SHIKI_COLOR_RE],
+	'--shiki-dark-bg': [SHIKI_COLOR_RE]
+};
+const SAFE_LANGUAGE_RE = /^[a-z0-9+#._-]{1,32}$/;
+const HIGHLIGHTED_LINES_RE = /^\d{1,6}(?:,\d{1,6}){0,4999}$/;
+
 function sanitizeDataAttributes(attribs: Record<string, string>): Record<string, string> {
 	const next = { ...attribs };
 	const uuidAttrs = ['data-drawing-id', 'data-kanban-board-id', 'data-note-id'];
@@ -107,6 +132,48 @@ function sanitizeDataAttributes(attribs: Record<string, string>): Record<string,
 	}
 	if (next['data-embed-type'] !== undefined && !SAFE_TOKEN_RE.test(next['data-embed-type']!.trim())) {
 		delete next['data-embed-type'];
+	}
+	if (next['data-code-block'] !== undefined && next['data-code-block'] !== 'true') {
+		delete next['data-code-block'];
+	}
+	if (next['data-language'] !== undefined && !SAFE_LANGUAGE_RE.test(next['data-language']!.trim())) {
+		delete next['data-language'];
+	}
+	if (next['data-expandable'] !== undefined && next['data-expandable'] !== 'true') {
+		delete next['data-expandable'];
+	}
+	if (next['data-title'] !== undefined) {
+		const title = next['data-title']!.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+		if (!title || title.length > 200) delete next['data-title'];
+		else next['data-title'] = title;
+	}
+	return next;
+}
+
+function sanitizeCodeBlockAttributes(attribs: Record<string, string>): Record<string, string> {
+	const next = { ...attribs };
+	if (next['data-language'] !== undefined && !SAFE_LANGUAGE_RE.test(next['data-language']!.trim())) {
+		delete next['data-language'];
+	}
+	if (
+		next['data-themes'] !== undefined &&
+		next['data-themes'] !== 'github-light github-dark'
+	) {
+		delete next['data-themes'];
+	}
+	for (const key of ['data-line-numbers', 'data-wrap', 'data-diff']) {
+		if (next[key] !== undefined && next[key] !== 'true') delete next[key];
+	}
+	if (
+		next['data-highlighted-lines'] !== undefined &&
+		!HIGHLIGHTED_LINES_RE.test(next['data-highlighted-lines']!.trim())
+	) {
+		delete next['data-highlighted-lines'];
+	}
+	if (next['aria-label'] !== undefined) {
+		const label = next['aria-label']!.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+		if (!label || label.length > 220) delete next['aria-label'];
+		else next['aria-label'] = label;
 	}
 	return next;
 }
@@ -443,6 +510,7 @@ export function sanitizeRenderedHtml(
 		allowedSchemesAppliedToAttributes: ['href', 'src'],
 		allowProtocolRelative: false,
 		allowedStyles: {
+			pre: SHIKI_STYLE_PROPERTIES,
 			span: {
 				height: [/^[0-9.]+(em|ex|px|%)$/],
 				width: [/^[0-9.]+(em|ex|px|%)$/],
@@ -453,10 +521,15 @@ export function sanitizeRenderedHtml(
 				'padding-left': [/^[0-9.]+(em|ex|px|%)$/],
 				'padding-right': [/^[0-9.]+(em|ex|px|%)$/],
 				'border-bottom-width': [/^[0-9.]+(em|ex|px)$/],
-				'vertical-align': [/^-?[0-9.]+(em|ex|px|%)$|^(baseline|middle|top|bottom)$/]
+				'vertical-align': [/^-?[0-9.]+(em|ex|px|%)$|^(baseline|middle|top|bottom)$/],
+				...SHIKI_STYLE_PROPERTIES
 			}
 		},
 		transformTags: {
+			pre: (tagName, attribs) => ({
+				tagName,
+				attribs: sanitizeCodeBlockAttributes(attribs)
+			}),
 			div: (tagName, attribs) => ({
 				tagName,
 				attribs: sanitizeDataAttributes(attribs)

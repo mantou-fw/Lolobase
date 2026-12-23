@@ -229,3 +229,59 @@
 .openapi-example-label { @apply mb-1 text-xs font-semibold text-muted-foreground; }
 .openapi-example pre { @apply overflow-x-auto rounded-lg border border-border bg-muted/50 p-3 text-xs; }
 .openapi-nested { @apply mt-1; }
+
+/* Server-rendered Shiki code blocks: dual light/dark themes via CSS variables,
+   zero Shiki JavaScript in the client bundle. */
+pre.shiki {
+	color: var(--shiki-light);
+	background-color: var(--shiki-light-bg);
+}
+pre.shiki span {
+	color: var(--shiki-light);
+}
+.dark pre.shiki {
+	color: var(--shiki-dark);
+	background-color: var(--shiki-dark-bg);
+}
+.dark pre.shiki span {
+	color: var(--shiki-dark);
+}
+.code-block { @apply my-5; }
+.code-block-header {
+	@apply flex items-center justify-between gap-2 rounded-t-lg border border-b-0 border-border bg-muted/60 px-3 py-1.5 text-xs;
+}
+.code-block-title { @apply font-medium text-foreground; }
+.code-block-lang { @apply font-mono uppercase tracking-wide text-muted-foreground; }
+.code-block-header + pre.code-block-pre { @apply mt-0 rounded-t-none; }
+.code-block-pre { @apply overflow-x-auto rounded-lg border border-border p-3 text-sm leading-relaxed; }
+.code-block-pre[data-wrap='true'] {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+.code-block-pre[data-line-numbers='true'] .line::before {
+	content: attr(data-line);
+	display: inline-block;
+	width: 2.5ch;
+	margin-right: 1ch;
+	text-align: right;
+	opacity: 0.45;
+	user-select: none;
+}
+.code-block-pre .line.highlighted {
+	background-color: rgb(255 196 0 / 0.18);
+}
+.code-block-pre .line.diff-add {
+	background-color: rgb(46 160 67 / 0.16);
+}
+.code-block-pre .line.diff-remove {
+	background-color: rgb(248 81 73 / 0.16);
+}
+.code-block-pre .shiki-italic { font-style: italic; }
+.code-block-pre .shiki-bold { font-weight: 700; }
+.code-block-pre .shiki-underline { text-decoration: underline; }
+.code-block-details { @apply rounded-lg border border-border; }
+.code-block-summary {
+	@apply flex cursor-pointer items-center justify-between gap-2 rounded-lg bg-muted/60 px-3 py-1.5 text-xs;
+}
+.code-block-details[open] .code-block-summary { @apply rounded-b-none; }
+.code-block-details pre.code-block-pre { @apply rounded-t-none border-0; }

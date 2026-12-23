@@ -22,6 +22,7 @@ import {
 	type MarkdownProtectedRange
 } from './markdown-ast.js';
 import { createMdxBudget, processMdxComponents, type MdxBudget } from './markdown-components.js';
+import { renderHighlightedCodeBlock } from './code-highlight.js';
 
 export interface RenderMarkdownOptions {
 	/** Reusable snippet map keyed by snippet name (content is markdown and sanitized). */
@@ -535,9 +536,16 @@ function transformMdast(
 		}
 		if (current.type === 'code') {
 			const special = renderSpecialCodeBlock(current.lang ?? undefined, current.value ?? '', Boolean(options.publicDocs));
-			if (special) {
-				parentNode.children[index] = { type: 'html', value: special };
-			}
+			parentNode.children[index] = special
+				? { type: 'html', value: special }
+				: {
+						type: 'html',
+						value: renderHighlightedCodeBlock(
+							current.value ?? '',
+							current.lang,
+							current.meta
+						)
+					};
 		}
 	}) as never;
 

@@ -214,6 +214,59 @@ describe('F1 unified remark/rehype content pipeline', () => {
 		expect(result.markdown).not.toContain('alert(1)');
 	});
 
+	it('highlights fenced code server-side with dual themes and all fence metadata', () => {
+		const md = [
+			'# Code Blocks',
+			'',
+			'```ts title="src/app.ts" {1,3-5} showLineNumbers',
+			'const answer: number = 42;',
+			'export default answer;',
+			'```',
+			'',
+			'```bash diff wrap',
+			'+echo added',
+			'-echo removed',
+			'```',
+			'',
+			'```json expandable title="資料.json"',
+			'{"安裝": true}',
+			'```'
+		].join('\n');
+		const result = processMarkdownContent(md, { publicDocs: true, workspaceSlug: 'docs' });
+		expect(result.complexityError).toBeUndefined();
+		expect(result.html).toContain('class="shiki shiki-themes code-block-pre line-numbers"');
+		expect(result.html).toContain('data-highlighted-lines="1,3,4,5"');
+		expect(result.html).toContain('--shiki-light:');
+		expect(result.html).toContain('--shiki-dark:');
+		expect(result.html).toContain('data-title="src/app.ts"');
+		expect(result.html).toContain('data-title="資料.json"');
+		expect(result.html).toContain('data-diff="true"');
+		expect(result.html).toContain('data-wrap="true"');
+		expect(result.html).toContain('data-expandable="true"');
+		expect(result.html).toContain('diff-add');
+		expect(result.html).toContain('diff-remove');
+		expect(result.html).toContain('<details class="code-block-details">');
+		expect(result.html).not.toContain('data-mdx-placeholder');
+	});
+
+	it('neutralizes XSS payloads in fence meta and code content', () => {
+		const md = [
+			'```html title="</span><img src=x onerror=alert(1)>" onclick="alert(2)" style="background:url(javascript:alert(3))"',
+			'<script>alert(4)</script>',
+			'```'
+		].join('\n');
+		const result = processMarkdownContent(md);
+		expect(result.complexityError).toBeUndefined();
+		expect(result.html).not.toContain('<script');
+		expect(result.html).not.toContain('<img');
+		// Attribute values are quoted/escaped; no real on* handler attribute survives.
+		expect(result.html).not.toMatch(/\son[a-z]+\s*=\s*["']/i);
+		expect(result.html).not.toContain('javascript:');
+		expect(result.html).toContain('&lt;');
+		expect(result.html).toContain('&gt;');
+		expect(result.html).toContain('&lt;/span&gt;&lt;img');
+	});
+
 	it('sanitizes malicious MDX props, unknown tags, scripts and dangerous protocols', () => {
 		const malicious = [
 			'# XSS Guard',
