@@ -1,8 +1,9 @@
 <script lang="ts">
 	import { page } from '$app/state';
 	import type { Snippet } from 'svelte';
-	import { BookOpen, ExternalLink, Menu } from '@lucide/svelte';
+	import { BookOpen, ExternalLink, Menu, Search } from '@lucide/svelte';
 	import ThemeToggle from '#lib/components/shared/ThemeToggle.svelte';
+	import PublicSearchModal from '#lib/components/docs/PublicSearchModal.svelte';
 	import ReaderAssistant from '#lib/components/docs/ReaderAssistant.svelte';
 	import type { PublicDocsShell } from '#lib/domain/docs/public-docs.types.js';
 
@@ -57,6 +58,37 @@
 			? shell.groups
 			: shell.tabs.flatMap((tab) => tab.groups)
 	);
+
+	let searchOpen = $state(false);
+
+	/** Page path relative to the workspace base ('' for the workspace root). */
+	let currentPagePath = $derived.by(() => {
+		const prefix = `/w/${encodeURIComponent(workspaceSlug)}/`;
+		if (!currentPath.startsWith(prefix)) return '';
+		try {
+			return currentPath
+				.slice(prefix.length)
+				.split('/')
+				.filter(Boolean)
+				.map((segment) => decodeURIComponent(segment))
+				.join('/');
+		} catch {
+			return '';
+		}
+	});
+
+	/** Manifest navigation tab owning the current page, if any (search context). */
+	let currentTab = $derived.by(() => {
+		if (!currentPagePath) return '';
+		for (const tab of shell.tabs) {
+			const paths = [
+				...tab.pages.map((entry) => entry.path),
+				...tab.groups.flatMap((group) => group.pages.map((entry) => entry.path))
+			];
+			if (paths.includes(currentPagePath)) return tab.title;
+		}
+		return '';
+	});
 </script>
 
 {#snippet navLinks()}
@@ -156,20 +188,22 @@
 		</a>
 
 		<div class="ml-auto flex shrink-0 items-center gap-2">
-			<form
-				method="GET"
-				action={`/w/${encodeURIComponent(workspaceSlug)}/search`}
-				class="hidden items-center md:flex"
-				role="search"
+			<button
+				type="button"
+				class="flex h-8 items-center gap-1.5 rounded-md border border-input bg-background px-2.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+				aria-haspopup="dialog"
+				aria-keyshortcuts="Control+K Meta+K"
+				aria-label="Search public documentation"
+				onclick={() => (searchOpen = true)}
 			>
-				<input
-					type="search"
-					name="q"
-					placeholder="Search docs..."
-					aria-label="Search public documentation"
-					class="h-8 w-40 rounded-md border border-input bg-background px-2.5 text-xs text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring lg:w-52"
-				/>
-			</form>
+				<Search class="size-3.5" />
+				<span class="hidden lg:inline">Search docs...</span>
+				<kbd
+					class="hidden rounded border border-border bg-muted px-1 py-0.5 text-[10px] sm:inline"
+				>
+					⌘K
+				</kbd>
+			</button>
 			{#if shell.versions.length > 0}
 				<nav aria-label="Documentation versions" class="flex items-center gap-1">
 					{#each shell.versions as version (version.id)}
@@ -216,6 +250,13 @@
 			</div>
 		</div>
 	</footer>
+
+	<PublicSearchModal
+		workspaceSlug={workspaceSlug}
+		version={versionQuery || currentVersionId}
+		tab={currentTab}
+		bind:open={searchOpen}
+	/>
 
 	<ReaderAssistant {workspaceSlug} enabled={readerEnabled} maxQuestionChars={readerMaxQuestionChars} />
 </div>

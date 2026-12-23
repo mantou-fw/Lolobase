@@ -464,7 +464,9 @@ function chunkVisibilityConditions(wsUuid: string, allowed: string[] | null) {
 		eq(pages.workspaceId, wsUuid),
 		eq(pages.visibility, 'public'),
 		eq(pages.status, 'published'),
-		...(allowed ? [inArray(pages.slug, allowed)] : [])
+		// One array parameter instead of a 1,000-element IN list keeps
+		// planning/execution cheap on large public workspaces.
+		...(allowed ? [sql`${pages.slug} = ANY(${sql.param(allowed)}::text[])`] : [])
 	];
 }
 
@@ -473,7 +475,7 @@ function pageVisibilityConditions(wsUuid: string, allowed: string[] | null) {
 		eq(pages.workspaceId, wsUuid),
 		eq(pages.visibility, 'public'),
 		eq(pages.status, 'published'),
-		...(allowed ? [inArray(pages.slug, allowed)] : [])
+		...(allowed ? [sql`${pages.slug} = ANY(${sql.param(allowed)}::text[])`] : [])
 	];
 }
 
@@ -630,7 +632,9 @@ export async function searchDocChunkCandidatesLexical(
 		sql`word_similarity(${query}, ${expression}) >= 0.35`,
 		sql`${expression} <% ${query}`,
 		likeHit,
-		...(bigrams.length > 0 ? [sql`${bigramOverlap} > 0`] : [])
+		// Array overlap (not the per-row unnest count) keeps the CJK bigram
+		// predicate indexable by doc_chunks_content_bigrams_gin_idx.
+		...(bigrams.length > 0 ? [sql`${docChunks.contentBigrams} && ${textArrayParameter(bigrams)}`] : [])
 	];
 	const rows = await db
 		.select(chunkCandidateColumns())

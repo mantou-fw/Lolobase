@@ -143,6 +143,7 @@ Open **http://127.0.0.1:5173** and create your first account (automatically gran
 ```bash
 pnpm dev             # Start local dev server
 pnpm test            # Run full Vitest suite (requires lolobase_test in .env/DATABASE_URL)
+pnpm benchmark:search # Env-gated 1,000-page public search benchmark (p95 + EXPLAIN index checks)
 pnpm docs:check      # Validate docs/ links, frontmatter, docs.json manifest and OpenAPI specs
 pnpm docs:reindex    # Reindex public docs into doc_chunks with the configured embedding provider
 pnpm github:sync-reset --repo owner/name --branch main --reset  # Operator-only manual sync-state reset (same-SHA resync/force-rewind)
@@ -166,6 +167,12 @@ pnpm test
 ```
 
 The suite covers domain logic, security, repository CRUD/workspace isolation, transactions/rebalance, search ranking/analytics, MCP tokens, migration safety, and infrastructure script invariants. See [`docs/smoke-test.md`](docs/smoke-test.md) for the automated smoke command (`pnpm smoke`) and remaining manual/browser checklist items.
+
+The public-search benchmark is env-gated so normal runs stay fast. It seeds 1,000 public pages / 2,000 chunks into the test database, verifies the FTS, trigram, CJK bigram, and pgvector HNSW recall indexes with `EXPLAIN ANALYZE`, and measures p95 latency for zh-TW/en/mixed queries in 2-way lexical and 3-way vector modes (target `< 300 ms`):
+
+```bash
+LOLOBASE_SEARCH_BENCHMARK=1 pnpm benchmark:search
+```
 
 ---
 
