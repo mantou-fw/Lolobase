@@ -21,6 +21,17 @@ export const SAFE_INLINE_ASSET_MIME_TYPES = [
 	'application/pdf'
 ] as const;
 
+/**
+ * D-20261223-09 item 13: on the private download path only sniffed raster
+ * images may be served inline; every other MIME type is an attachment.
+ */
+export const INLINE_IMAGE_ASSET_MIME_TYPES = [
+	'image/png',
+	'image/jpeg',
+	'image/gif',
+	'image/webp'
+] as const;
+
 export const deleteAssetSchema = z.object({
 	id: z.string().trim().min(1, 'Asset ID is required')
 });
@@ -60,6 +71,12 @@ export function isAllowedAssetMime(mimeType: string): boolean {
 
 export function isSafeInlineAssetMime(mimeType: string): boolean {
 	return (SAFE_INLINE_ASSET_MIME_TYPES as readonly string[]).includes(
+		normalizeAssetMime(mimeType)
+	);
+}
+
+export function isInlineImageAssetMime(mimeType: string): boolean {
+	return (INLINE_IMAGE_ASSET_MIME_TYPES as readonly string[]).includes(
 		normalizeAssetMime(mimeType)
 	);
 }

@@ -16,13 +16,12 @@ export const GET: RequestHandler = async ({ params }) => {
 		return new Response(null, {
 			status: 302,
 			headers: {
+				// Enforce the same safe metadata on the app response itself, not
+				// only via S3 presigned query overrides (D-20261223-09 item 13).
+				...download.headers,
 				Location: download.url,
-				'Content-Type': 'application/octet-stream',
-				'Content-Disposition': 'attachment',
-				'Content-Security-Policy': "default-src 'none'; sandbox",
 				'Cache-Control': 'private, no-store',
-				'Referrer-Policy': 'no-referrer',
-				'X-Content-Type-Options': 'nosniff'
+				'Referrer-Policy': 'no-referrer'
 			}
 		});
 	}

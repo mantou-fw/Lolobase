@@ -3,7 +3,7 @@ import { eq, sql } from 'drizzle-orm';
 import {
 	classifyAssetKind,
 	isAllowedAssetMime,
-	isSafeInlineAssetMime,
+	isInlineImageAssetMime,
 	isSvgAsset,
 	MAX_ASSET_BYTES,
 	normalizeAssetMime
@@ -541,7 +541,13 @@ export async function getAssetDownload(
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
 	role?: RbacRole | null
 ): Promise<
-	| { kind: 'redirect'; url: string; expiresInSeconds: number }
+	| {
+			kind: 'redirect';
+			url: string;
+			expiresInSeconds: number;
+			/** Safe response metadata the app-level 302 must also enforce. */
+			headers: Record<string, string>;
+		}
 	| { kind: 'binary'; asset: AssetBinaryResult }
 	| null
 > {
@@ -588,7 +594,7 @@ export async function getAssetDownload(
 		contentDisposition: meta.headers['Content-Disposition']
 	});
 	if (presigned) {
-		return { kind: 'redirect', url: presigned, expiresInSeconds };
+		return { kind: 'redirect', url: presigned, expiresInSeconds, headers: meta.headers };
 	}
 	const bytes = await store.get(key);
 	if (!bytes) return null;
@@ -603,7 +609,9 @@ function buildDownloadMetadata(
 	mimeType: string
 ): { contentType: string; headers: Record<string, string> } {
 	const normalized = normalizeAssetMime(mimeType);
-	const canInline = isSafeInlineAssetMime(normalized);
+	// D-20261223-09 item 13: only sniffed raster images may render inline on
+	// the private download path; PDFs and every other type are attachments.
+	const canInline = isInlineImageAssetMime(normalized);
 	const safeAscii = fileName.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
 	const encoded = encodeURIComponent(fileName);
 	return {

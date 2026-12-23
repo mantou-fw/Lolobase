@@ -377,6 +377,15 @@ describe.skipIf(!hasTestDatabaseUrl())('E17 ObjectStore + two-phase asset lifecy
 				expect(presignedQuery.get('response-content-disposition')).toContain(
 					'inline; filename="s3-diagram.png"'
 				);
+				// D-20261223-09 item 13: the app response path itself must carry
+				// the safe metadata, not just the presigned query overrides.
+				expect(download.headers).toMatchObject({
+					'Content-Type': 'image/png',
+					'X-Content-Type-Options': 'nosniff',
+					'Content-Security-Policy': "default-src 'none'; sandbox",
+					'Cache-Control': 'private, no-store'
+				});
+				expect(download.headers['Content-Disposition']).toMatch(/^inline;/);
 			}
 
 			// Non-inline-safe content is forced to an attachment/octet-stream
@@ -394,6 +403,29 @@ describe.skipIf(!hasTestDatabaseUrl())('E17 ObjectStore + two-phase asset lifecy
 				const presigned = fake.presignGetCalls.at(-1);
 				expect(presigned?.contentType).toBe('application/octet-stream');
 				expect(presigned?.contentDisposition).toMatch(/^attachment;/);
+				expect(textDownload.headers).toMatchObject({
+					'Content-Type': 'application/octet-stream',
+					'X-Content-Type-Options': 'nosniff'
+				});
+				expect(textDownload.headers['Content-Disposition']).toMatch(/^attachment;/);
+			}
+
+			// PDF is a non-image MIME type: attachment on the private path even
+			// though the public response policy may still inline it.
+			const pdfBytes = Buffer.from('%PDF-1.4\n%fake pdf body\n');
+			const pdfInit = await initiateAssetUpload(
+				{ fileName: 'doc.pdf', mimeType: 'application/pdf', sizeBytes: pdfBytes.byteLength },
+				'default'
+			);
+			await fake.put(pdfInit.objectKey, pdfBytes, { contentType: 'application/pdf' });
+			await completeAssetUpload(pdfInit.assetId, 'default');
+			const pdfDownload = await getAssetDownload(pdfInit.assetId, 'default');
+			expect(pdfDownload?.kind).toBe('redirect');
+			if (pdfDownload?.kind === 'redirect') {
+				expect(fake.presignGetCalls.at(-1)?.contentType).toBe('application/octet-stream');
+				expect(fake.presignGetCalls.at(-1)?.contentDisposition).toMatch(/^attachment;/);
+				expect(pdfDownload.headers['Content-Type']).toBe('application/octet-stream');
+				expect(pdfDownload.headers['Content-Disposition']).toMatch(/^attachment;/);
 			}
 
 			// Cross-workspace reads/completes cannot see the asset.
