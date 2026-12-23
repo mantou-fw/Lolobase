@@ -85,3 +85,18 @@ Append-only log of Founder decisions and approved product/technical assumptions.
         - Max JSON-RPC batch size: **20** items per HTTP request (HTTP `400` / JSON-RPC `-32600`), executed with bounded concurrency (**max 4** concurrent DB ops per request to prevent `PG_POOL_MAX` starvation).
         - Rate limits: **120 req/min per token** (authenticated) and **60 req/min per IP bucket** (unauthenticated/invalid token; never persist raw IP in `events`), returning HTTP `429` with `Retry-After`.
       - `POST /_api/assets` enforces the `15 MB` cap before full memory buffering.
+
+### D-20261223-08 — Phase 0 Gate 2 Conditional Acceptance & Phase 1 Gate 1 Activation
+- **Approved by**: Founder (`e96` on QA Item 5 for Phase 0 Conditional Pass; `e74` on Product Item 9 for Phase 1 Gate 1, 2026-12-23)
+- **Context**:
+  - QA Bot issued Gate 2 Round 2 `CONDITIONAL PASS` on `59145c8` and confirmed via delta retest (QA commit `fd40e10`, `company/QA-GATE2-REPORT.md`) that `CONDITIONAL PASS` carries to `feat/phase0-foundation @ 6f9d97e7a5f879a5bf7325a17028fa34374dab0d` (including DevOps `a80c52d` and Dev GUC-spoof/smoke fixes, 0 Critical, 0 High, 0 new defects).
+  - Product Bot routes `6f9d97e` under the Founder's existing `e96` conditional acceptance (**merge to local `main` + `T-20261223-12` staging ONLY**; NO production deploy until pre-Gate-3 Medium/Low fixes pass QA and Gate 3 Founder approval is granted).
+- **Pre-Gate-3 Mandatory Carry-Forwards (tracked before Production Deploy)**:
+  - Medium: `G2-M-04` (raw-IP legacy backfill), `G2-M-11` (concurrent `complete` flaky), `G2-M-12` (asset-delete recovery).
+  - Low: `G2-L-01`, `G2-L-02`, `G2-L-03` (S3 CSP follow-ups).
+- **Phase 1 Decisions Locked (`e74`, queued into active execution)**:
+  1. **Single-Image Chinese Hybrid Search**: Stay on `pgvector/pgvector:pg16` (no `PGroonga` or `pg_bigm`); add `search_vector`, CJK `content_bigrams`, and `gin_trgm_ops` GIN index on `doc_chunks` with 3-way RRF (`k=60`) and automatic 2-way lexical fallback when embeddings are absent.
+  2. **Public Anonymous MCP & Agent Discovery**: Reserve `/w/{ws}/mcp` as the canonical anonymous read-only MCP endpoint (reusing `/_mcp` limits, excluded from HTML cache, `no-store`); include `Accept: text/markdown` (`E4.4`) and HTTP `Link` discovery headers (`E4.6`) within Phase 1.
+  3. **Phase 1 Gate 1 Approved**: `company/PHASE1-SPEC.md` and `T-20261223-13` through `T-20261223-23` are now active for Wave 1 handoff to Dev Bot.
+- **Operational Worker Rule (Founder Instruction, 2026-12-23)**:
+  - Do not spawn `antigravity` workers; use `--agent opencode --model opencode-go/subq-savant-1.4-free` for workers until lifted by Founder.
