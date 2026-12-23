@@ -1,0 +1,66 @@
+{
+  "name": "Lolobase Documentation",
+  "description": "Lolobase product documentation in English and Traditional Chinese (zh-TW).",
+  "branding": {
+    "name": "Lolobase",
+    "colors": {
+      "primary": "#4f46e5",
+      "accent": "#0ea5e9"
+    },
+    "theme": "system"
+  },
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "English",
+        "groups": [
+          {
+            "group": "Start Here",
+            "pages": ["index"]
+          },
+          {
+            "group": "Phase 1",
+            "pages": [
+              "phase1/code-blocks",
+              "phase1/public-search",
+              "phase1/public-mcp",
+              "phase1/page-actions",
+              "phase1/self-hosted-demo"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "繁體中文",
+        "groups": [
+          {
+            "group": "開始使用",
+            "pages": ["zh-TW/index"]
+          },
+          {
+            "group": "Phase 1（繁體中文）",
+            "pages": [
+              "zh-TW/phase1/code-blocks",
+              "zh-TW/phase1/public-search",
+              "zh-TW/phase1/public-mcp",
+              "zh-TW/phase1/page-actions",
+              "zh-TW/phase1/self-hosted-demo"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "versions": [{ "id": "latest", "label": "Latest", "default": true }],
+  "exclude": ["smoke-test"],
+  "contextual": {
+    "enabled": true,
+    "actions": {
+      "copyPage": true,
+      "viewMarkdown": true,
+      "openIn": true,
+      "copyMcpUrl": true,
+      "ide": true
+    }
+  }
+}

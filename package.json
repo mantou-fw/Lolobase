@@ -24,6 +24,7 @@
 		"benchmark:search": "LOLOBASE_SEARCH_BENCHMARK=1 vitest run src/lib/server/services/public-search.benchmark.spec.ts",
 		"docs:check": "node --experimental-strip-types scripts/check-docs.ts",
 		"docs:reindex": "node --experimental-strip-types scripts/reindex-docs.ts",
+		"demo:seed": "node --experimental-strip-types scripts/seed-demo-docs.ts",
 		"github:sync-reset": "node --experimental-strip-types scripts/github-sync-state.ts",
 		"smoke": "node scripts/smoke-test.mjs",
 		"deploy:proxmox": "powershell -ExecutionPolicy Bypass -File scripts/deploy-proxmox.ps1",

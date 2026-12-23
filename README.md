@@ -39,6 +39,15 @@
 - **Offline OpenAPI 3.x rendering** - JSON/YAML OpenAPI parser with bounded input/operation/schema caps, safe `$ref` resolution with a max depth/cycle guard, OpenAPI security-scheme auth derivation, and properly escaped cURL/JavaScript/Python examples renders endpoint groups, parameters, request/response schemas and code samples. Optional Try-it-out is disabled unless the workspace enables it **and** the operator `OPENAPI_ALLOWED_BASE_URLS` allowlist is configured. Manifest `openapi.allowedBaseUrls: []` (or omitted) inherits the full operator allowlist; a non-empty list only narrows it. The endpoint applies a coarse pre-body/DB per-client limiter (falling back to one fixed shared bucket when no trusted client address is configured, never trusting an unconfigured proxy `X-Forwarded-For`), rejects non-canonical IPv4 literal forms and encoded/`..` allowlist path bypasses, and returns the same uniform `404` as an unknown workspace for nonexistent workspaces, invalid manifests, or workspaces with zero exposed public pages. Its pinned-IP server-side proxy uses real HTTP/HTTPS with IPv4/IPv6 Host/SNI preservation, blocks IPv4/IPv6 private, loopback, link-local, metadata, mapped/compatible/translated/NAT64/6to4/Teredo targets and non-canonical IPv4 forms, rejects credentials/redirects, validates DNS with a timeout, and enforces request/response size, timeout, concurrency and per-workspace/IP rate limits.
 - **SEO outputs** - Dynamic `/sitemap.xml` (public + published + non-excluded pages, configured `PUBLIC_SITE_URL` takes priority over `ORIGIN`/validated request origin) and dynamic absolute-sitemap `/robots.txt` disallowing internal routes while allowing public `/_api/assets/` and `/_api/diagrams/` paths.
 
+### Phase 1 Reader Experience (E1 / E3 / E4)
+- **Server-side Shiki code blocks (E1)** - Dual `github-light`/`github-dark` highlighting is rendered on the server into CSS variables (zero Shiki JS shipped to the browser). Fence metadata `title`/`filename`, `{1,3-5}`, `showLineNumbers`, `diff`, `wrap` and `expandable` become sanitized `data-*` attributes; unknown languages degrade to escaped text and oversized blocks fall back to plain text. Every block gets a client Copy button with feedback.
+- **Accessible Tabs / CodeGroup + public Mermaid (E1)** - `Tabs` and `CodeGroup` emit ARIA `tablist`/`tab`/`tabpanel` markup, support arrow/Home/End/Enter/Space keys, and `CodeGroup` syncs the reader's preferred language through `localStorage` (`lolobase:code-group-language`) across blocks and pages. Public `/w/*` Mermaid diagrams hydrate client-side with `MERMAID_INIT_OPTIONS` (`securityLevel: 'strict'`, `htmlLabels: false`) and are hardened by the strict SVG allowlist before insertion; all enhancement runs from bundled modules (no inline scripts, CSP `script-src 'self'`).
+- **Public hybrid search (E3)** - `GET /w/<workspace>/_api/search?q=&version=&lang=&tab=&limit=` fuses PostgreSQL FTS (`doc_chunks.search_vector`), trigram + CJK bigram lexical matching (`content_bigrams`) and pgvector cosine recall with Reciprocal Rank Fusion (`k=60`), automatically degrading to 2-way lexical when embeddings are absent. Filters, limits, `CacheStore` caching (anonymous) / `private, no-store` (authenticated), click tracking and a `Ctrl/Cmd+K` modal complete the reader flow. The index uses the single standard `pgvector/pgvector:pg16` image (`pg_trgm` + `vector`, no PGroonga/pg_bigm).
+- **Async reindex (E3)** - Page create/update/delete enqueues the real `reader.reindex` pg-boss worker (tenant-scoped `orgId` + `workspaceId`, singleton per page); it is a no-op when no embedding provider is configured and remains idempotent.
+- **Anonymous public MCP (E4.1)** - `/w/<workspace>/mcp` is a stateless, read-only Streamable HTTP MCP endpoint (`2025-03-26`) with `search_docs`, `get_page`, `list_nav`, `list_nav_tree` and `list_api_endpoints`. It reuses `/_mcp` body/batch/concurrency caps and hashed-IP rate limits, returns uniform not-found for private/draft/excluded/cross-org pages, exposes zero write tools, answers `DELETE` with `405`, and always sends `Cache-Control: no-store`.
+- **Contextual page actions, Markdown negotiation & discovery (E4.3/E4.4/E4.6)** - Public pages offer Copy page, View as Markdown, Open in ChatGPT/Claude/Perplexity, Copy MCP URL and Add to Cursor/VS Code, configurable through the manifest `contextual` block. `Accept: text/markdown` is served only when explicitly preferred over `text/html` (`Vary: Accept, Cookie`), Copy page is tracked by the rate-limited `POST /w/<workspace>/_api/copy-markdown`, and HTML responses advertise `Link` relations for `llms.txt`, the page `.md` alternate and `/w/<workspace>/mcp`.
+- **Bilingual docs + reproducible demo** - Product docs live under [`docs/`](docs/index.md) in English and Traditional Chinese (`docs/zh-TW/`), validated by `pnpm docs:check`, and double as the demo fixture seeded by `pnpm demo:seed` (see [`docs/phase1/self-hosted-demo.md`](docs/phase1/self-hosted-demo.md)).
+
 ### Agent-Ready Public Documentation (`/llms.txt`, `/llms-full.txt`, `/skill.md`, `/w/<workspace>/<path>.md`)
 - **Unauthenticated, read-only endpoints** - Expose **only `visibility=public` pages** from a single workspace (default workspace unless a valid `?workspace=<slug>` is provided), with no private/internal metadata or secrets and public `Cache-Control` headers.
 - **Mintlify-style discovery** - `GET /llms.txt` returns a Markdown link index (titles, canonical `.md` URLs, descriptions), `GET /llms-full.txt` returns merged full Markdown for the workspace, `GET /skill.md` returns product capabilities + API/MCP usage guide, and `GET /w/<workspace>/<path>.md` returns raw Markdown for a single public page (all non-public/missing pages return a uniform `404`).
@@ -86,12 +95,14 @@ drizzle/                       # Drizzle SQL migrations (0000 → 0004) and snap
 scripts/
 ├── start.mjs                  # Production runner
 ├── smoke-test.mjs             # Repeatable HTTP/service smoke test against lolobase_test
+├── seed-demo-docs.ts          # Seed a bilingual public demo workspace from docs/ (`pnpm demo:seed`)
 ├── migrate-surreal-to-pg.ts   # Rerunnable JSON backup migration → PostgreSQL
 ├── deploy-proxmox.ps1         # Rolling Proxmox deploy orchestrator with rollback
 ├── remote-install.sh          # Remote install/update, root-owned script checks, env & service
 ├── provision-app-host.sh      # OS user wiki, Node >=22.15, pnpm, directories bootstrap
 └── provision-postgres.sh      # PostgreSQL + pgvector + DB/role/extensions + backups
 infra/terraform/               # Declarative Proxmox LXC, firewall, app/PostgreSQL provisioning
+docs/                          # Product docs (English + zh-TW), docs.json manifest & demo fixture
 docs/smoke-test.md             # Automated/manual smoke-test checklist & evidence
 ```
 
@@ -102,7 +113,7 @@ docs/smoke-test.md             # Automated/manual smoke-test checklist & evidenc
 ### Prerequisites
 - **Node.js 22.15+** (required for `--experimental-strip-types` + `module.registerHooks` CLI tools)
 - **pnpm 10+**
-- **PostgreSQL 15+** (tested with PostgreSQL 17) with extensions `pgcrypto`, `pg_trgm`, and `vector` (pgvector; **0.5.0+** is required for the HNSW index, tested with 1.0.0).
+- **PostgreSQL 15+** (tested with PostgreSQL 17) with extensions `pgcrypto`, `pg_trgm`, and `vector` (pgvector; **0.5.0+** is required for the HNSW index, tested with 1.0.0). The Docker Compose stack uses the single standard `pgvector/pgvector:pg16` image; public hybrid search needs no PGroonga or pg_bigm.
 
 ### Database Setup
 
@@ -146,6 +157,7 @@ pnpm test            # Run full Vitest suite (requires lolobase_test in .env/DAT
 pnpm benchmark:search # Env-gated 1,000-page public search benchmark (p95 + EXPLAIN index checks)
 pnpm docs:check      # Validate docs/ links, frontmatter, docs.json manifest and OpenAPI specs
 pnpm docs:reindex    # Reindex public docs into doc_chunks with the configured embedding provider
+pnpm demo:seed       # Seed a public demo workspace from docs/ (English + zh-TW, manifest, MCP-ready)
 pnpm github:sync-reset --repo owner/name --branch main --reset  # Operator-only manual sync-state reset (same-SHA resync/force-rewind)
 pnpm smoke           # Repeatable smoke test (temp dev server + lolobase_test, resets DB after)
 pnpm check           # svelte-kit sync + svelte-check type checking
@@ -328,7 +340,10 @@ All variables below are **server-only** (declared in `src/env.ts` → `$app/env/
 | `REDIS_URL` / `CACHE_REDIS_URL` | *(empty)* | Redis L2 cache URL (e.g. `redis://redis:6379` for `redis` profile); `REDIS_URL` wins if both set; Redis outage degrades to L1 |
 | `PUBLIC_DOCS_CDN_MAX_AGE` / `APP_BUILD_ID` | *(empty)* / `dev` | Optional CDN `s-maxage` (off by default) and ETag build identifier |
 | `MCP_MAX_BODY_BYTES` / `MCP_MAX_BATCH_ITEMS` / `MCP_MAX_BATCH_CONCURRENCY` | `1048576` / `20` / `4` | MCP body size cap, max JSON-RPC batch items, and concurrent DB ops per batch |
-| `MCP_TOKEN_RATE_LIMIT_PER_MIN` / `MCP_IP_RATE_LIMIT_PER_MIN` | `120` / `60` | MCP per-token and per-IP rate limits |
+| `MCP_TOKEN_RATE_LIMIT_PER_MIN` / `MCP_IP_RATE_LIMIT_PER_MIN` | `120` / `60` | MCP per-token and per-IP rate limits (shared by `/_mcp` and the anonymous `/w/{ws}/mcp`) |
+| `SEARCH_RATE_LIMIT_ANON_PER_MIN` / `SEARCH_RATE_LIMIT_USER_PER_MIN` | `60` / `120` | Public hybrid search rate limits (hashed-IP bucket / authenticated user) |
+| `SEARCH_MAX_QUERY_CHARS` / `SEARCH_DEFAULT_LIMIT` / `SEARCH_MAX_LIMIT` / `SEARCH_CACHE_TTL_MS` | `256` / `20` / `50` / `45000` | Search query cap, default/max result limit, and shared CacheStore TTL (clamped 30–60s) |
+| `COPY_MARKDOWN_RATE_LIMIT_PER_MIN` / `COPY_MARKDOWN_MAX_BODY_BYTES` | `30` / `4096` | Copy-page tracking rate limit (hashed-IP bucket) and request body cap |
 | `PG_POOL_MAX` | `10` | Maximum connections in the `pg` pool |
 | `PG_SSL_MODE` | `disable` | PostgreSQL TLS mode: `disable`, `prefer`, `require`, `verify-full`. Use `require`/`verify-full` for remote databases; provisioning preserves an existing value. |
 | `PGVECTOR_ENABLED` | `true` | Enable pgvector embeddings/vector indexes (requires `vector` extension) |
@@ -405,6 +420,12 @@ curl -s http://127.0.0.1:5173/w/default/<page/path>.md
 ```
 
 These endpoints only expose `visibility=public` pages in one workspace (`?workspace=<slug>` supported, defaulting safely to `default`); private, workspace-only, cross-workspace, or missing raw `.md` pages return `404`.
+
+**Anonymous public MCP (no token):** every public workspace also exposes a read-only MCP endpoint at `/w/<workspace>/mcp` with `search_docs`, `get_page`, `list_nav`, `list_nav_tree` and `list_api_endpoints` (no write tools; `DELETE` → `405`; `no-store` responses):
+
+```bash
+claude mcp add --transport http lolobase-docs http://127.0.0.1:5173/w/default/mcp
+```
 
 ---
 
