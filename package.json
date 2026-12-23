@@ -80,6 +80,7 @@
 		"remark-rehype": "^11.1.2",
 		"remark-stringify": "^11.0.0",
 		"sanitize-html": "^2.18.2",
+		"shiki": "^4.8.2",
 		"unified": "^11.0.5",
 		"unist-util-visit": "^5.2.0",
 		"yaml": "^2.9.1",

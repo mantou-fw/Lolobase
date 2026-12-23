@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { Clock } from '@lucide/svelte';
 	import PageToc from '#lib/components/wiki/PageToc.svelte';
+	import PublicMarkdownEnhancer from './PublicMarkdownEnhancer.svelte';
 	import { formatRelativeDate } from '#lib/domain/format.js';
 	import { buildBreadcrumbs } from '#lib/domain/page/page-path.js';
 	import type { PublicDocsPageData } from '#lib/domain/docs/public-docs.types.js';
@@ -83,9 +84,8 @@
 			</div>
 		</header>
 
-		<div class="wiki-prose mt-6">
-			<!-- Sanitized server-side by markdown.service.ts (MDX component whitelist + snippets). -->
-			{@html pageData.html}
+		<div class="mt-6">
+			<PublicMarkdownEnhancer html={pageData.html} />
 		</div>
 
 		{#if pageData.openapi}

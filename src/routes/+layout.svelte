@@ -18,7 +18,7 @@
 	<title>Wiki KB</title>
 </svelte:head>
 
-<ModeWatcher />
+<ModeWatcher disableHeadScriptInjection />
 
 {#if isDocsRoute}
 	{@render children()}

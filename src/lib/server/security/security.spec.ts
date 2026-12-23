@@ -34,6 +34,29 @@ describe('security guards', () => {
 		expect(clean).toContain('rel="noopener noreferrer"');
 	});
 
+	it('allows only Shiki CSS variables in code block style attributes', () => {
+		const dirty =
+			'<pre class="shiki" style="--shiki-light:#abc;--shiki-dark:#123456;color:red;background:url(javascript:alert(1));position:fixed"><span style="--shiki-light:#fff;--shiki-dark:#000;color:red;position:fixed">x</span></pre>';
+		const clean = sanitizeRenderedHtml(dirty);
+		expect(clean).toContain('--shiki-light:#abc');
+		expect(clean).toContain('--shiki-dark:#123456');
+		expect(clean).not.toContain('color:red');
+		expect(clean).not.toContain('position:fixed');
+		expect(clean).not.toContain('javascript:');
+	});
+
+	it('rejects non-allowlisted code block data attributes and event handlers', () => {
+		const clean = sanitizeRenderedHtml(
+			'<pre data-language="ts" data-themes="evil" data-line-numbers="yes" data-wrap="true" onmouseover="alert(1)" data-highlighted-lines="1,2,<script>"><code>x</code></pre>'
+		);
+		expect(clean).toContain('data-language="ts"');
+		expect(clean).toContain('data-wrap="true"');
+		expect(clean).not.toContain('data-themes');
+		expect(clean).not.toContain('data-line-numbers');
+		expect(clean).not.toContain('onmouseover');
+		expect(clean).not.toContain('data-highlighted-lines');
+	});
+
 	it('prevents path traversal when resolving local asset paths', () => {
 		const root = path.resolve('data/assets');
 		expect(() => resolveSafeAssetPath(root, '../secret.txt')).toThrow();

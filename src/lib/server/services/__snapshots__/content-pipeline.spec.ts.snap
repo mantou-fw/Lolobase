@@ -4,10 +4,9 @@ exports[`F1 unified remark/rehype content pipeline > produces consistent HTML, p
 "<h1 id="developer-guide">Developer Guide</h1>
 <p>English content with <a href="/guides/install">Install guide</a> and <a href="/api/reference">API</a>.</p>
 <h2 id="getting-started">Getting Started</h2>
-<div class="mdx-callout mdx-callout-success"><div class="mdx-callout-title">Ready</div><div class="mdx-callout-body"><p>Follow the steps.</p></div></div>
+<div class="mdx-callout mdx-callout-success" role="note"><div class="mdx-callout-title">Ready</div><div class="mdx-callout-body"><p>Follow the steps.</p></div></div>
 <h3 id="configuration">Configuration</h3>
-<pre><code class="language-json">{"enabled": true}
-</code></pre>
+<div class="code-block" data-code-block="true" data-language="json"><pre class="shiki shiki-themes code-block-pre" style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;--shiki-light-bg:#fff;--shiki-dark-bg:#24292e" data-language="json" data-themes="github-light github-dark"><code class="language-json"><span class="line" data-line="1"><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8">{</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF">"enabled"</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8">: </span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF">true</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8">}</span></span></code></pre></div>
 <h2 id="api-reference">API Reference</h2>
 <p>See <a href="/api/reference#authentication">Authentication</a>.</p>"
 `;
@@ -15,7 +14,7 @@ exports[`F1 unified remark/rehype content pipeline > produces consistent HTML, p
 exports[`F1 unified remark/rehype content pipeline > produces consistent HTML, plain Markdown, chunks, TOC and asset refs for zh-TW/English > zh-tw-html 1`] = `
 "<h1 id="lolobase-開發者文件">Lolobase 開發者文件</h1>
 <p>歡迎閱讀 <a href="/w/docs-assets/guides/install">安裝指南</a> 與 <a href="/w/docs-assets/api/reference">API 參考</a>。</p>
-<div class="mdx-callout mdx-callout-warning"><div class="mdx-callout-title"><span class="mdx-callout-icon">!</span>注意</div><div class="mdx-callout-body"><p>請先閱讀 <strong>快速開始</strong>，再查看 <a href="https://docs.example/guide" target="_blank" rel="noopener noreferrer">官方文件</a>。</p></div></div>
+<div class="mdx-callout mdx-callout-warning" role="note"><div class="mdx-callout-title"><span class="mdx-callout-icon">!</span>注意</div><div class="mdx-callout-body"><p>請先閱讀 <strong>快速開始</strong>，再查看 <a href="https://docs.example/guide" target="_blank" rel="noopener noreferrer">官方文件</a>。</p></div></div>
 <h2 id="快速開始">快速開始</h2>
 <p>Inline math <span class="wiki-katex-inline"><span class="katex"><span class="katex-html" aria-hidden="true"><span class="katex-base"><span class="katex-strut" style="height:0.6833em"></span><span class="mord mathnormal" style="margin-right:0.0576em">E</span><span class="mspace" style="margin-right:0.2778em"></span><span class="mrel">=</span><span class="mspace" style="margin-right:0.2778em"></span></span><span class="katex-base"><span class="katex-strut" style="height:0.8141em"></span><span class="mord mathnormal">m</span><span class="mord"><span class="mord mathnormal">c</span><span class="msupsub"><span class="vlist-t"><span class="vlist-r"><span class="vlist" style="height:0.8141em"><span style="top:-3.063em;margin-right:0.05em"><span class="pstrut" style="height:2.7em"></span><span class="katex-sizing reset-size6 size3 mtight"><span class="mord mtight">2</span></span></span></span></span></span></span></span></span></span></span></span> and display math:</p>
 <p></p><div class="wiki-katex-display my-4 overflow-x-auto"><span class="katex-display"><span class="katex"><span class="katex-html" aria-hidden="true"><span class="katex-base"><span class="katex-strut" style="height:1.04em;vertical-align:-0.1908em"></span><span class="mord sqrt"><span class="vlist-t vlist-t2"><span class="vlist-r"><span class="vlist" style="height:0.8492em"><span class="svg-align" style="top:-3em"><span class="pstrut" style="height:3em"></span><span class="mord" style="padding-left:0.833em"><span class="mord mathnormal" style="margin-right:0.0359em">π</span></span></span><span style="top:-2.8092em"><span class="pstrut" style="height:3em"></span><span class="hide-tail" style="height:1.08em"><svg xmlns="http://www.w3.org/2000/svg" width="400em" height="1.08em" viewBox="0 0 400000 1080" preserveAspectRatio="xMinYMin slice"><path d="M95,702
@@ -33,14 +32,13 @@ M834 80h400000v40h-400000z"></path></svg></span></span></span><span class="vlist
 <div class="mdx-steps"><div class="mdx-step"><div class="mdx-step-title">第一步</div><p>安裝相依套件</p></div>
 <div class="mdx-step"><div class="mdx-step-title">第二個步驟</div><p>設定環境變數</p></div></div>
 <h2 id="安裝與設定">安裝與設定</h2>
-<pre><code class="language-ts">const answer = 42;
-</code></pre>
+<div class="code-block" data-code-block="true" data-language="typescript"><pre class="shiki shiki-themes code-block-pre" style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;--shiki-light-bg:#fff;--shiki-dark-bg:#24292e" data-language="typescript" data-themes="github-light github-dark"><code class="language-typescript"><span class="line" data-line="1"><span style="--shiki-light:#D73A49;--shiki-dark:#F97583">const</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8"> </span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF">answer</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8"> </span><span style="--shiki-light:#D73A49;--shiki-dark:#F97583">=</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8"> </span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF">42</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8">;</span></span></code></pre></div>
 <div class="wiki-diagram wiki-mermaid" data-diagram-type="mermaid" data-diagram-source="Zmxvd2NoYXJ0IExSCiAgQSAtLT4gQg=="><pre><code>flowchart LR
   A --&gt; B</code></pre></div>
 
-<div class="mdx-tabs"><div class="mdx-tabs-labels"><span class="mdx-tab-label">JavaScript</span><span class="mdx-tab-label">Python</span></div><div class="mdx-tab"><div class="mdx-tab-label">JavaScript</div><div class="mdx-tab-content"><p>JS pane</p></div></div>
-<div class="mdx-tab"><div class="mdx-tab-label">Python</div><div class="mdx-tab-content"><p>PY pane</p></div></div></div>
-<div class="mdx-code-group"><div class="mdx-code-group-title">Shell</div><pre><code>echo ok</code></pre></div>
+<div class="mdx-tabs" data-mdx-tabs="true"><div class="mdx-tab" role="tabpanel" data-mdx-tab-label="JavaScript"><div class="mdx-tab-label">JavaScript</div><div class="mdx-tab-content"><p>JS pane</p></div></div>
+<div class="mdx-tab" role="tabpanel" data-mdx-tab-label="Python"><div class="mdx-tab-label">Python</div><div class="mdx-tab-content"><p>PY pane</p></div></div></div>
+<div class="mdx-code-group" data-mdx-code-group="true" data-mdx-code-group-title="Shell"><div class="mdx-code-group-title">Shell</div><pre><code>echo ok</code></pre></div>
 <div class="mdx-card-group"><a class="mdx-card" href="/guides/install"><span class="mdx-card-icon">📘</span><div class="mdx-card-title">安裝指南</div><div class="mdx-card-body"><p>完整安裝步驟</p></div></a>
 <a class="mdx-card" href="https://example.com" target="_blank" rel="noopener noreferrer"><div class="mdx-card-title">外部連結</div></a></div>
 <details class="mdx-accordion"><summary>常見問題</summary><div class="mdx-accordion-body"><details class="mdx-accordion"><summary>如何部署？</summary><div class="mdx-accordion-body"><p>使用 Docker Compose。</p></div></details></div></details>

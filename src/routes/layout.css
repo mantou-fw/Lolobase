@@ -193,6 +193,33 @@
 .mdx-tab-content > :last-child { margin-bottom: 0; }
 .mdx-code-group { @apply my-5 space-y-2; }
 .mdx-code-group-title { @apply text-xs font-semibold uppercase tracking-wide text-muted-foreground; }
+/* Public docs enhancer (CSP-safe client behaviour; all markup comes from bundled JS). */
+.code-block,
+pre.code-block-pre { position: relative; }
+.code-block-copy {
+	@apply absolute top-2 right-2 z-10 rounded-md border border-border bg-background/90 px-2 py-0.5 text-[11px] font-medium text-muted-foreground shadow-sm transition-colors;
+}
+.code-block-copy:hover { @apply text-foreground; }
+.code-block-copy.copied { @apply border-emerald-500/50 text-emerald-600; }
+.mdx-tablist {
+	@apply mb-3 flex flex-wrap gap-1.5 border-b border-border pb-2;
+}
+.mdx-tablist-tab {
+	@apply rounded-md px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors;
+}
+.mdx-tablist-tab[aria-selected='true'] { @apply bg-primary/10 text-primary; }
+.mdx-tablist-tab:focus-visible { @apply ring-1 ring-ring outline-none; }
+.mdx-code-group-tablist { margin-bottom: 0.5rem; }
+.mdx-tab[hidden],
+.mdx-tablist[hidden],
+.mdx-tab-label[hidden],
+.mdx-code-group [role='tabpanel'][hidden] { display: none !important; }
+.wiki-mermaid-rendered {
+	@apply my-4 overflow-x-auto rounded-lg border border-border bg-card p-4 text-center;
+}
+.wiki-mermaid-error {
+	@apply my-4 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive;
+}
 .mdx-card-group { @apply my-5 grid gap-3 sm:grid-cols-2; }
 .mdx-card {
 	@apply block rounded-lg border border-border bg-card p-4 no-underline transition-colors hover:border-primary/50 hover:bg-muted/30;
@@ -229,3 +256,61 @@
 .openapi-example-label { @apply mb-1 text-xs font-semibold text-muted-foreground; }
 .openapi-example pre { @apply overflow-x-auto rounded-lg border border-border bg-muted/50 p-3 text-xs; }
 .openapi-nested { @apply mt-1; }
+
+/* Server-rendered Shiki code blocks: dual light/dark themes via CSS variables,
+   zero Shiki JavaScript in the client bundle. */
+pre.shiki {
+	color: var(--shiki-light);
+	background-color: var(--shiki-light-bg);
+}
+pre.shiki span {
+	color: var(--shiki-light);
+}
+.dark pre.shiki {
+	color: var(--shiki-dark);
+	background-color: var(--shiki-dark-bg);
+}
+.dark pre.shiki span {
+	color: var(--shiki-dark);
+}
+.code-block { @apply my-5; }
+.code-block-header {
+	@apply flex items-center justify-between gap-2 rounded-t-lg border border-b-0 border-border bg-muted/60 px-3 py-1.5 text-xs;
+}
+.code-block-title { @apply font-medium text-foreground; }
+.code-block-lang { @apply font-mono uppercase tracking-wide text-muted-foreground; }
+.code-block-header + pre.code-block-pre { @apply mt-0 rounded-t-none; }
+.code-block-pre { @apply overflow-x-auto rounded-lg border border-border p-3 text-sm leading-relaxed; }
+.code-block-pre[data-wrap='true'] {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+.code-block-pre[data-line-numbers='true'] .line::before {
+	content: attr(data-line);
+	display: inline-block;
+	width: 2.5ch;
+	margin-right: 1ch;
+	text-align: right;
+	opacity: 0.45;
+	user-select: none;
+}
+.code-block-pre .line.highlighted {
+	background-color: rgb(255 196 0 / 0.18);
+}
+.code-block-pre .line.diff-add {
+	background-color: rgb(46 160 67 / 0.16);
+}
+.code-block-pre .line.diff-remove {
+	background-color: rgb(248 81 73 / 0.16);
+}
+.code-block-pre .shiki-italic { font-style: italic; }
+.code-block-pre .shiki-bold { font-weight: 700; }
+.code-block-pre .shiki-underline { text-decoration: underline; }
+.code-block-details { @apply rounded-lg border border-border; }
+.code-block-summary {
+	@apply flex cursor-pointer items-center justify-between gap-2 rounded-lg bg-muted/60 px-3 py-1.5 text-xs;
+}
+.code-block-details[open] .code-block-summary { @apply rounded-b-none; }
+.code-block-header,
+.code-block-summary { padding-right: 4.5rem; }
+.code-block-details pre.code-block-pre { @apply rounded-t-none border-0; }

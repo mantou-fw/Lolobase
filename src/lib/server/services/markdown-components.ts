@@ -417,23 +417,30 @@ export function processMdxComponents(rawMarkdown: string, initial: MdxRenderCont
 						.split(',')
 						.map((item) => item.trim())
 						.filter(Boolean);
+					// Tab panels carry their own labels; the static label strip is only a
+					// no-JS fallback for label-only Tabs without <Tab> children.
+					const hasTabChildren = innerHtml.includes('class="mdx-tab"');
 					const nav =
-						labels.length > 0
+						labels.length > 0 && !hasTabChildren
 							? `<div class="mdx-tabs-labels">${labels
 									.map((label) => `<span class="mdx-tab-label">${escapeText(label)}</span>`)
 									.join('')}</div>`
 							: '';
-					return makePlaceholder(`<div class="mdx-tabs">${nav}${innerHtml}</div>`);
+					return makePlaceholder(
+						`<div class="mdx-tabs" data-mdx-tabs="true">${nav}${innerHtml}</div>`
+					);
 				}
 				case 'Tab': {
 					const label = title || 'Tab';
 					return makePlaceholder(
-						`<div class="mdx-tab"><div class="mdx-tab-label">${escapeText(label)}</div><div class="mdx-tab-content">${innerHtml}</div></div>`
+						`<div class="mdx-tab" role="tabpanel" data-mdx-tab-label="${escapeHtmlAttr(label)}"><div class="mdx-tab-label">${escapeText(label)}</div><div class="mdx-tab-content">${innerHtml}</div></div>`
 					);
 				}
 				case 'CodeGroup': {
 					const heading = title ? `<div class="mdx-code-group-title">${escapeText(title)}</div>` : '';
-					return makePlaceholder(`<div class="mdx-code-group">${heading}${innerHtml}</div>`);
+					return makePlaceholder(
+						`<div class="mdx-code-group" data-mdx-code-group="true"${title ? ` data-mdx-code-group-title="${escapeHtmlAttr(title)}"` : ''}>${heading}${innerHtml}</div>`
+					);
 				}
 				case 'CardGroup':
 					return makePlaceholder(`<div class="mdx-card-group">${innerHtml}</div>`);

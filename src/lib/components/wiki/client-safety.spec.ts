@@ -27,6 +27,31 @@ async function scanClientChunks(clientDir: string): Promise<string[]> {
 	return offending;
 }
 
+/** Shiki internals are stable string literals even after minification. */
+const SHIKI_CLIENT_MARKERS = [
+	'createHighlighterCoreSync',
+	'codeToTokensWithThemes',
+	'github-light',
+	'github-dark',
+	'shiki/core'
+];
+
+async function scanClientChunksForMarkers(
+	clientDir: string,
+	markers: readonly string[]
+): Promise<string[]> {
+	if (!existsSync(clientDir)) return [];
+	const files = await collectFiles(clientDir, ['.js']);
+	const offending: string[] = [];
+	for (const file of files) {
+		const source = await readFile(file, 'utf8');
+		if (markers.some((marker) => source.includes(marker))) {
+			offending.push(path.relative(clientDir, file));
+		}
+	}
+	return offending;
+}
+
 describe('client-path safety', () => {
 	it('parses Excalidraw scenes when Buffer is undefined (browser client path)', () => {
 		vi.stubGlobal('Buffer', undefined);
@@ -97,6 +122,37 @@ describe('client-path safety', () => {
 			return;
 		}
 		expect(await scanClientChunks(clientDir)).toEqual([]);
+	});
+
+	it('ships zero Shiki JavaScript to the client bundle when build exists', async () => {
+		const clientDir = path.resolve('.svelte-kit/output/client');
+		if (!existsSync(clientDir)) {
+			expect(existsSync(clientDir)).toBe(false);
+			return;
+		}
+		expect(await scanClientChunksForMarkers(clientDir, SHIKI_CLIENT_MARKERS)).toEqual([]);
+	});
+
+	it('keeps the public markdown enhancer free of server-only imports and HTML sinks', async () => {
+		const source = await readFile(
+			path.resolve('src/lib/components/docs/markdown-enhancer.ts'),
+			'utf8'
+		);
+		expect(source).not.toMatch(/from\s+['"][^'"]*code-highlight/);
+		expect(source).not.toMatch(/from\s+['"][^'"]*content-pipeline/);
+		expect(source).not.toMatch(/from\s+['"]\#lib\/server/);
+		expect(source).not.toMatch(/from\s+['"][^'"]*\/server\//);
+		// No HTML sinks and no script creation: everything goes through DOM APIs.
+		expect(source).not.toMatch(/\.(?:inner|outer)HTML\s*=|insertAdjacentHTML\(/);
+		expect(source).not.toMatch(/createElement\(\s*['"]script/);
+
+		const component = await readFile(
+			path.resolve('src/lib/components/docs/PublicMarkdownEnhancer.svelte'),
+			'utf8'
+		);
+		expect(component).not.toMatch(/createElement\(\s*['"]script/);
+		expect(component).toContain('hardenSvgElement');
+		expect(component).toContain('MERMAID_INIT_OPTIONS');
 	});
 
 	it('handles a clean checkout without a built client directory', async () => {

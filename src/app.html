@@ -4,6 +4,23 @@
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
 		<meta name="text-scale" content="scale" />
+		<!-- FOUC prevention lives here (with the SvelteKit CSP nonce) instead of an
+		     injected inline script, so the app shell stays CSP-clean. -->
+		<script nonce="%sveltekit.nonce%">
+			(() => {
+				try {
+					const mode = localStorage.getItem('mode-watcher-mode') || 'system';
+					const light =
+						mode === 'light' ||
+						(mode === 'system' &&
+							window.matchMedia('(prefers-color-scheme: light)').matches);
+					document.documentElement.classList.toggle('dark', !light);
+					document.documentElement.style.colorScheme = light ? 'light' : 'dark';
+				} catch {
+					// Storage can be unavailable; hydration will resolve the theme.
+				}
+			})();
+		</script>
 		%sveltekit.head%
 	</head>
 	<body data-sveltekit-preload-data="hover">
