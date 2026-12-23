@@ -37,7 +37,7 @@ WORKDIR /app
 COPY --from=prod-deps --chown=node:node /app/node_modules ./node_modules
 COPY --from=build --chown=node:node /app/build ./build
 COPY --chown=node:node drizzle ./drizzle
-COPY --chown=node:node scripts/start.mjs ./scripts/start.mjs
+COPY --chown=node:node scripts/start.mjs scripts/start-guard.mjs ./scripts/
 COPY --chown=node:node package.json ./package.json
 
 # node (uid 1000) is built into official node images; /data/assets is the upload volume target.

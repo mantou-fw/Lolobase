@@ -6,6 +6,9 @@ process.env.ORIGIN ??= `http://${process.env.HOST}:${process.env.PORT}`;
 process.env.BODY_SIZE_LIMIT ??= '20M';
 
 const mod = await import('../build/index.js');
+const { sendPublicMcpMethodNotAllowed, shouldHandlePublicMcpDelete } = await import(
+	'./start-guard.mjs'
+);
 
 // SvelteKit's CSRF guard rejects origin-less DELETE requests before route
 // handlers run (403). Public anonymous MCP is contractually read-only and must
@@ -17,19 +20,9 @@ const originalRequestListeners = nodeServer?.listeners?.('request') ?? [];
 if (nodeServer && originalRequestListeners.length > 0) {
 	nodeServer.removeAllListeners('request');
 	nodeServer.on('request', (request, response) => {
-		try {
-			const pathname = new URL(request.url ?? '/', 'http://localhost').pathname;
-			if (request.method === 'DELETE' && /^\/w\/[^/]+\/mcp\/?$/.test(pathname)) {
-				response.statusCode = 405;
-				response.setHeader('Allow', 'GET, POST, OPTIONS');
-				response.setHeader('Cache-Control', 'no-store');
-				response.setHeader('Content-Type', 'text/plain; charset=utf-8');
-				response.setHeader('X-Content-Type-Options', 'nosniff');
-				response.end('Method not allowed');
-				return;
-			}
-		} catch {
-			// Fall through to the normal SvelteKit handler.
+		if (shouldHandlePublicMcpDelete(request.method, request.url)) {
+			sendPublicMcpMethodNotAllowed(response);
+			return;
 		}
 		for (const listener of originalRequestListeners) {
 			listener.call(nodeServer, request, response);
