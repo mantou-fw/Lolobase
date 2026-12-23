@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
 	checkConnection,
+	getActiveTransaction,
 	getDb as getDrizzleDb,
 	getPool,
 	type Database
@@ -191,10 +192,16 @@ export function resetBootstrapState(): void {
 	state.result = null;
 }
 
-/** Returns the Drizzle database handle after ensuring bootstrap has run. */
+/**
+ * Returns the Drizzle database handle after ensuring bootstrap has run.
+ * Inside `withTx()` this returns the active transaction so repository calls
+ * remain on the same connection as the caller's transaction (required for
+ * transaction-local settings such as `set_config('app.org_id', ..., true)`
+ * and row-level security).
+ */
 export async function getDb(): Promise<Database> {
 	if (!isDbBootstrapped()) {
 		await bootstrapDb();
 	}
-	return getDrizzleDb();
+	return getActiveTransaction() ?? getDrizzleDb();
 }

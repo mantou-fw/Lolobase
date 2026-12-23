@@ -121,14 +121,35 @@ export function getDb(): Database {
 }
 
 /**
+ * Returns the transaction bound to the current `withTx()` async context, if
+ * any. Drizzle's transaction handle exposes the same query builder surface as
+ * the pooled database; callers must never cache it across awaits/requests.
+ */
+export function getActiveTransaction(): DbTransaction | null {
+	return transactionStorage.getStore()?.tx ?? null;
+}
+
+/**
+ * Returns the executor every repository/query must use so that work performed
+ * inside `withTx()` (including via the `db` proxy and `bootstrap.getDb()`)
+ * always runs on the active transaction connection. Outside a transaction this
+ * is the pooled Drizzle database.
+ */
+export function getCurrentDb(): Database {
+	const active = getActiveTransaction();
+	if (active) return active as unknown as Database;
+	return getDb();
+}
+
+/**
  * Lazy Drizzle database handle for repositories:
  *   import { db } from '../db/client.js';
  *   await db.select().from(pages)...
  * The underlying pool is only constructed on first property access.
  */
 export const db: Database = new Proxy({} as Database, {
-	get(_target, property, receiver) {
-		const realDb = getDb();
+	get(_target, property) {
+		const realDb = getCurrentDb();
 		const value = Reflect.get(realDb, property, realDb);
 		if (typeof value === 'function') {
 			return value.bind(realDb);
