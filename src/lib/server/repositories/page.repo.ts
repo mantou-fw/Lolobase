@@ -1,5 +1,6 @@
 import { and, asc, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import { normalizeSegment } from '../../domain/page/page-path.js';
+import { anonymousReader, canRead } from '../../domain/page/page-access.js';
 import type {
 	PageSummary,
 	PublishState,
@@ -308,6 +309,10 @@ export async function listPublicPages(
 			description: pages.description,
 			icon: pages.icon,
 			content: pages.content,
+			visibility: pages.visibility,
+			status: pages.status,
+			workspaceId: pages.workspaceId,
+			organizationId: pages.organizationId,
 			updatedAt: pages.updatedAt,
 			openapi: sql<string | null>`${pages.frontmatter} ->> 'openapi'`
 		})
@@ -320,16 +325,26 @@ export async function listPublicPages(
 			)
 		)
 		.orderBy(asc(pages.slug));
-	return rows.map((row) => ({
-		id: row.id,
-		path: row.path,
-		title: row.title,
-		description: row.description ?? '',
-		icon: row.icon ?? '',
-		content: row.content ?? '',
-		updatedAt: row.updatedAt.toISOString(),
-		openapi: row.openapi ?? null
-	}));
+	return rows
+		.filter((row) =>
+			canRead(anonymousReader(), {
+				path: row.path,
+				visibility: row.visibility,
+				publishState: row.status,
+				workspaceId: row.workspaceId,
+				organizationId: row.organizationId ?? undefined
+			})
+		)
+		.map((row) => ({
+			id: row.id,
+			path: row.path,
+			title: row.title,
+			description: row.description ?? '',
+			icon: row.icon ?? '',
+			content: row.content ?? '',
+			updatedAt: row.updatedAt.toISOString(),
+			openapi: row.openapi ?? null
+		}));
 }
 
 /**
@@ -350,6 +365,10 @@ export async function findPublicPageByPath(
 			description: pages.description,
 			icon: pages.icon,
 			content: pages.content,
+			visibility: pages.visibility,
+			status: pages.status,
+			workspaceId: pages.workspaceId,
+			organizationId: pages.organizationId,
 			updatedAt: pages.updatedAt,
 			openapi: sql<string | null>`${pages.frontmatter} ->> 'openapi'`
 		})
@@ -364,6 +383,17 @@ export async function findPublicPageByPath(
 		)
 		.limit(1);
 	if (!row) return null;
+	if (
+		!canRead(anonymousReader(), {
+			path: row.path,
+			visibility: row.visibility,
+			publishState: row.status,
+			workspaceId: row.workspaceId,
+			organizationId: row.organizationId ?? undefined
+		})
+	) {
+		return null;
+	}
 	return {
 		id: row.id,
 		path: row.path,
@@ -393,6 +423,10 @@ export async function listAllPublicPagesWithWorkspace(): Promise<PublicPageWithW
 			description: pages.description,
 			icon: pages.icon,
 			content: pages.content,
+			visibility: pages.visibility,
+			status: pages.status,
+			workspaceId: pages.workspaceId,
+			organizationId: pages.organizationId,
 			updatedAt: pages.updatedAt,
 			openapi: sql<string | null>`${pages.frontmatter} ->> 'openapi'`
 		})
@@ -400,7 +434,18 @@ export async function listAllPublicPagesWithWorkspace(): Promise<PublicPageWithW
 		.innerJoin(workspaces, eq(pages.workspaceId, workspaces.id))
 		.where(and(eq(pages.visibility, 'public'), eq(pages.status, 'published')))
 		.orderBy(asc(workspaces.slug), asc(pages.slug));
-	return rows.map((row) => ({
+	return rows
+		.filter((row) =>
+			canRead(anonymousReader(), {
+				path: row.path,
+				visibility: row.visibility,
+				publishState: row.status,
+				workspaceId: row.workspaceId,
+				workspaceSlug: row.workspaceSlug,
+				organizationId: row.organizationId ?? undefined
+			})
+		)
+		.map((row) => ({
 		workspaceSlug: row.workspaceSlug,
 		workspaceName: row.workspaceName,
 		docsManifest: row.docsManifest,

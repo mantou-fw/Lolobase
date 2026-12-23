@@ -109,6 +109,7 @@ export async function createWorkspace(
 		homePath: input.homePath,
 		showDraftsInSidebar: true,
 		isDefault: false,
+		sourceOfTruth: input.sourceOfTruth ?? 'database',
 		now
 	});
 
@@ -155,6 +156,7 @@ export async function updateWorkspace(input: UpdateWorkspaceInput): Promise<Work
 		homePath: input.homePath,
 		showDraftsInSidebar: input.showDraftsInSidebar,
 		requireApprovalForEdits: input.requireApprovalForEdits,
+		...(input.sourceOfTruth !== undefined ? { sourceOfTruth: input.sourceOfTruth } : {}),
 		now: new Date().toISOString()
 	});
 }

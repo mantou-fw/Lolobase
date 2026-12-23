@@ -12,6 +12,7 @@ import { getWorkspaceDocsSnippetMap } from './docs-snippet.service.js';
 import { getPublicWorkspaceDocsManifest } from './docs-manifest.service.js';
 import * as markdownService from './markdown.service.js';
 import { getPublicPages, getPublicSiteOrigin } from './public-docs.service.js';
+import { anonymousReader, canRead } from '../../domain/page/page-access.js';
 
 const WORKSPACE_INDEX_TTL_MS = 30_000;
 const MAX_WORKSPACE_INDEX_ENTRIES = 100;
@@ -56,7 +57,14 @@ async function collectExposedPublicAssetIds(
 	workspaceSlug: string,
 	requestOrigin?: string
 ): Promise<Set<string>> {
-	const pages = await getPublicPages(workspaceSlug);
+	const pages = (await getPublicPages(workspaceSlug)).filter((page) =>
+		canRead(anonymousReader(), {
+			path: page.path,
+			visibility: 'public',
+			publishState: 'published',
+			workspaceSlug
+		})
+	);
 	const result = new Set<string>();
 	if (pages.length === 0) return result;
 	const snippets = await getWorkspaceDocsSnippetMap(workspaceSlug);

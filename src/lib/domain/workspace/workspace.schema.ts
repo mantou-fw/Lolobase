@@ -17,7 +17,8 @@ export const createWorkspaceSchema = z.object({
 	description: z.string().trim().max(240).optional().default(''),
 	icon: z.string().trim().max(16).optional().default('📚'),
 	homePath: pagePathSchema.optional().default('home'),
-	seedStarterPage: z.boolean().optional().default(true)
+	seedStarterPage: z.boolean().optional().default(true),
+	sourceOfTruth: z.enum(['database', 'git']).optional()
 });
 
 export const updateWorkspaceSchema = z.object({
@@ -27,7 +28,8 @@ export const updateWorkspaceSchema = z.object({
 	icon: z.string().trim().max(16).optional().default('📚'),
 	homePath: pagePathSchema,
 	showDraftsInSidebar: z.boolean().optional().default(true),
-	requireApprovalForEdits: z.boolean().optional().default(false)
+	requireApprovalForEdits: z.boolean().optional().default(false),
+	sourceOfTruth: z.enum(['database', 'git']).optional()
 });
 
 export const switchWorkspaceSchema = z.object({

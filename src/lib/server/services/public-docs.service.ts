@@ -17,6 +17,7 @@ import {
 	type DocsManifestVersion
 } from '../../domain/docs/docs-manifest.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
+import { anonymousReader, canRead } from '../../domain/page/page-access.js';
 import { getServerConfig } from '../config/env.js';
 import {
 	findPublicPageByPath,
@@ -172,7 +173,15 @@ async function listExposedPublicPages(
 		effectiveManifest = context.manifest;
 	}
 	const pages = await listPublicPages(slug);
-	return pages.filter((page) => !isManifestPathExcluded(effectiveManifest!, page.path));
+	return pages.filter(
+		(page) =>
+			!isManifestPathExcluded(effectiveManifest!, page.path) &&
+			canRead(anonymousReader(), {
+				path: page.path,
+				visibility: 'public',
+				publishState: 'published'
+			})
+	);
 }
 
 export async function getPublicPages(
@@ -191,7 +200,18 @@ export async function getPublicPageRecord(
 	const context = await loadPublicManifestContext(slug);
 	if (!context) return null;
 	if (isManifestPathExcluded(context.manifest, normalizedPath)) return null;
-	return findPublicPageByPath(normalizedPath, slug);
+	const record = await findPublicPageByPath(normalizedPath, slug);
+	if (
+		!record ||
+		!canRead(anonymousReader(), {
+			path: record.path,
+			visibility: 'public',
+			publishState: 'published'
+		})
+	) {
+		return null;
+	}
+	return record;
 }
 
 export async function getPublicPageMarkdown(
@@ -446,7 +466,16 @@ export async function loadPublicDocsPage(
 	if (!normalizedPath || !isValidPagePath(normalizedPath)) return null;
 	if (isManifestPathExcluded(manifest, normalizedPath)) return null;
 	const rawPage = await findPublicPageByPath(normalizedPath, workspace.slug);
-	if (!rawPage) return null;
+	if (
+		!rawPage ||
+		!canRead(anonymousReader(), {
+			path: rawPage.path,
+			visibility: 'public',
+			publishState: 'published'
+		})
+	) {
+		return null;
+	}
 	const redirectTarget = findManifestRedirect(manifest, normalizedPath);
 	if (redirectTarget) {
 		const safeTarget = await resolvePublicRedirectTarget(manifest, workspace.slug, redirectTarget);
@@ -624,6 +653,16 @@ export async function buildSitemapXml(origin?: string): Promise<string> {
 		const manifest = normalizeStoredDocsManifest(row.docsManifest);
 		if (!manifest) continue;
 		if (isManifestPathExcluded(manifest, row.path)) continue;
+		if (
+			!canRead(anonymousReader(), {
+				path: row.path,
+				visibility: 'public',
+				publishState: 'published',
+				workspaceSlug
+			})
+		) {
+			continue;
+		}
 		const loc = `${base}${buildPublicDocsPagePath(workspaceSlug, row.path)}`;
 		if (seen.has(loc)) continue;
 		seen.add(loc);

@@ -8,6 +8,7 @@ import {
 	type ReaderProviderConfig
 } from '../config/reader-config.js';
 import { normalizeStoredDocsManifest, type DocsManifest } from '../../domain/docs/docs-manifest.js';
+import { anonymousReader, canRead } from '../../domain/page/page-access.js';
 import {
 	getManifestExcludeRules,
 	isManifestPathExcluded
@@ -285,7 +286,13 @@ export async function askReader(
 			.filter(
 				(match) =>
 					match.similarity >= minSimilarity &&
-					publicPageTitles.has(normalizePagePath(match.pagePath))
+					publicPageTitles.has(normalizePagePath(match.pagePath)) &&
+					canRead(anonymousReader(), {
+						path: match.pagePath,
+						visibility: 'public',
+						publishState: 'published',
+						workspaceSlug: workspace.slug
+					})
 			)
 			.slice(0, topK);
 		if (retrieved.length === 0) {

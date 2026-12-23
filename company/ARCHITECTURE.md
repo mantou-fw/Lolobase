@@ -54,6 +54,13 @@ Owner: **Dev Bot** (DevOps Bot owns deployment/infra sections).
 - Migration `drizzle/0012_phase0_f4_events.sql` creates append-only `events(id, organization_id, workspace_id, type, actor_kind, actor_id, path, meta, created_at)` with required composite indexes, RLS policy, and idempotent backfill from `docs_events`, `reader_escalations`, and `search_analytics`.
 - `src/lib/server/repositories/events.repo.ts` strips raw-IP meta keys and exposes `recordEvent`/`listEvents`. Tracked actions (`copy_markdown`, `mcp_tool_call`, `search`, `reader_escalation`) dual-write to `events` while preserving legacy tables used by `/_analytics`.
 
+## Unified Read Visibility (F3)
+
+- `src/lib/domain/page/page-access.ts` exports the single authoritative `canRead(reader, page)` policy with `anonymousReader()`, `internalReader()`, `authenticatedReader(role, scope)`, and `mcpReader(role, tokenScopes, scope)`.
+- Policy: anonymous readers only read published `visibility=public` pages; authenticated callers require `pages:read` + role page rules and `pages:manage` for `private`; MCP callers additionally require the `mcp:read` token scope; tenant scope mismatches fail closed. `canViewPage()` is a compatibility wrapper delegating to `canRead`.
+- All read channels route through `canRead`: public HTML/Markdown/llms/sitemap/public search/public assets (anonymous), internal pages/tags/graph/search (authenticated/internal), MCP tools/resources (MCP reader with token scopes), and Reader Assistant retrieval.
+- Migration `drizzle/0013_phase0_f3_source_of_truth.sql` adds `workspaces.source_of_truth` (`database` | `git`, default `database`, CHECK constrained), exposed in workspace summaries and update workspace schema (D-20261223-04).
+
 ## In Progress (Phase 0)
 
-- T-20261223-03 (withTx binding), T-20261223-04 (E16 Part 1), T-20261223-05 (E16 Part 2 RLS), T-20261223-07 (F1 pipeline), and T-20261223-08 (F2/F4 jobs & events) implemented and verified; remaining Phase 0 tasks (F3, E17 S3, E18 caching) tracked in `company/TASKS.md`.
+- T-20261223-03 (withTx binding), T-20261223-04 (E16 Part 1), T-20261223-05 (E16 Part 2 RLS), T-20261223-06 (F3 visibility), T-20261223-07 (F1 pipeline), and T-20261223-08 (F2/F4 jobs & events) implemented and verified; remaining Phase 0 tasks (E17 S3, E18 caching) tracked in `company/TASKS.md`.

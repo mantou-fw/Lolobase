@@ -15,6 +15,7 @@ export interface InsertWorkspaceInput {
 	showDraftsInSidebar: boolean;
 	isDefault: boolean;
 	now: string;
+	sourceOfTruth?: 'database' | 'git';
 }
 
 export interface UpdateWorkspaceRecordInput {
@@ -25,6 +26,7 @@ export interface UpdateWorkspaceRecordInput {
 	homePath: string;
 	showDraftsInSidebar: boolean;
 	requireApprovalForEdits?: boolean;
+	sourceOfTruth?: 'database' | 'git';
 	now: string;
 }
 
@@ -44,6 +46,7 @@ function mapRowToWorkspace(row: WorkspaceRow): WorkspaceSummary {
 		showDraftsInSidebar: row.showDraftsInSidebar,
 		requireApprovalForEdits: row.requireApprovalForEdits,
 		isDefault: row.isDefault,
+		sourceOfTruth: row.sourceOfTruth ?? 'database',
 		createdAt: row.createdAt.toISOString(),
 		updatedAt: row.updatedAt.toISOString()
 	};
@@ -100,6 +103,7 @@ export async function insertWorkspace(input: InsertWorkspaceInput): Promise<Work
 			homePath: input.homePath,
 			showDraftsInSidebar: input.showDraftsInSidebar,
 			isDefault: input.isDefault,
+			sourceOfTruth: input.sourceOfTruth ?? 'database',
 			createdAt: now,
 			updatedAt: now
 		})
@@ -126,6 +130,7 @@ export async function updateWorkspaceRecord(
 			homePath: input.homePath,
 			showDraftsInSidebar: input.showDraftsInSidebar,
 			requireApprovalForEdits: input.requireApprovalForEdits ?? false,
+			...(input.sourceOfTruth !== undefined ? { sourceOfTruth: input.sourceOfTruth } : {}),
 			updatedAt: toDate(input.now)
 		})
 		.where(eq(workspaces.id, input.id))

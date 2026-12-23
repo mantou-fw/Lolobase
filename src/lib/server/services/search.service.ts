@@ -1,6 +1,6 @@
 import type { SearchPagesInput } from '../../domain/page/page.schema.js';
 import type { SearchResult } from '../../domain/page/page.types.js';
-import { canViewPage } from '../../domain/page/page-access.js';
+import { canRead, canViewPage, type Reader } from '../../domain/page/page-access.js';
 import { hasPermission } from '../../domain/rbac/rbac.policy.js';
 import type { RbacRole } from '../../domain/rbac/rbac.types.js';
 import {
@@ -41,7 +41,8 @@ function canViewPageByVisibility(
 async function rankPages(
 	input: SearchPagesInput,
 	workspaceId: string,
-	role?: RbacRole | null
+	role?: RbacRole | null,
+	reader?: Reader
 ): Promise<SearchResult[]> {
 	const canSeePrivate = Boolean(role && hasPermission(role, 'pages:manage'));
 	const [pages, candidates] = await Promise.all([
@@ -61,7 +62,7 @@ async function rankPages(
 	const results: SearchResult[] = [];
 
 	for (const page of pages) {
-		if (!canViewPageByVisibility(page, role)) continue;
+		if (!(reader ? canRead(reader, page) : canViewPageByVisibility(page, role))) continue;
 		if (input.publishState !== 'all' && page.publishState !== input.publishState) continue;
 		if (!matchesTagFilter(page.tags, input.tags)) continue;
 
@@ -109,10 +110,11 @@ async function rankPages(
 export async function searchPages(
 	input: SearchPagesInput,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
-	role?: RbacRole | null
+	role?: RbacRole | null,
+	reader?: Reader
 ): Promise<SearchResult[]> {
 	const startedAt = Date.now();
-	const results = await rankPages(input, workspaceId, role);
+	const results = await rankPages(input, workspaceId, role, reader);
 	await recordSearchAnalytics({
 		workspaceId,
 		query: input.query,
@@ -127,7 +129,8 @@ export async function searchPages(
 export async function searchWorkspaceUnified(
 	input: UnifiedSearchInput,
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
-	role?: RbacRole | null
+	role?: RbacRole | null,
+	reader?: Reader
 ): Promise<UnifiedSearchResult[]> {
 	const startedAt = Date.now();
 	const includePages = input.scope === 'all' || input.scope === 'page';
@@ -144,7 +147,8 @@ export async function searchWorkspaceUnified(
 						limit: input.limit
 					},
 					workspaceId,
-					role
+					role,
+					reader
 				)
 			: Promise.resolve<SearchResult[]>([]),
 		includeNotes ? findAllNotes(workspaceId) : Promise.resolve([]),

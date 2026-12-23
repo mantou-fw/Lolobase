@@ -8,6 +8,7 @@ import { canAccessPage } from '../../domain/rbac/rbac.policy.js';
 import { getPageDetailByPath, listPageSummaries } from '../services/page.service.js';
 import { recordMcpToolCall } from '../services/analytics.service.js';
 import type { AuthenticatedMcpContext } from '../services/mcp-token.service.js';
+import { mcpReader } from '../../domain/page/page-access.js';
 import { hasAllTokenScopes, mayCallMcpTool, McpToolError } from './context.js';
 import { MCP_TOOLS } from './tools.js';
 
@@ -112,7 +113,11 @@ async function handleResourcesList(ctx: AuthenticatedMcpContext) {
 	if (!hasAllTokenScopes(ctx, ['mcp:read', 'pages:read'])) {
 		return { resources: hasAllTokenScopes(ctx, ['mcp:read']) ? [guideResource] : [] };
 	}
-	const pages = await listPageSummaries(ctx.workspaceId, ctx.role);
+	const reader = mcpReader(ctx.role, ctx.token.scopes, {
+		workspaceSlug: ctx.workspaceId,
+		userId: ctx.user.id
+	});
+	const pages = await listPageSummaries(ctx.workspaceId, ctx.role, reader);
 	return {
 		resources: [
 			guideResource,
@@ -157,7 +162,11 @@ async function handleResourceRead(
 	if (!canAccessPage(ctx.role, 'pages:read', pagePath)) {
 		throw new McpToolError(`Resource not accessible: ${uri}`);
 	}
-	const page = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role);
+	const reader = mcpReader(ctx.role, ctx.token.scopes, {
+		workspaceSlug: ctx.workspaceId,
+		userId: ctx.user.id
+	});
+	const page = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role, reader);
 	if (!page) {
 		throw new McpToolError(`Resource not found: ${uri}`);
 	}

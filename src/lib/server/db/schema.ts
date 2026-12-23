@@ -44,6 +44,7 @@ export type DocsEventType = 'copy_markdown' | 'mcp_tool_call';
 export type EventActorKind = 'human' | 'ai_agent' | 'bot' | 'system';
 export type ReaderEscalationStatus = 'open' | 'triaged' | 'closed';
 export type GitHubDeliveryStatus = 'processing' | 'completed' | 'failed';
+export type WorkspaceSourceOfTruth = 'database' | 'git';
 
 export interface PageFrontmatter {
 	[key: string]: unknown;
@@ -112,6 +113,11 @@ export const workspaces = pgTable(
 		showDraftsInSidebar: boolean('show_drafts_in_sidebar').notNull().default(true),
 		requireApprovalForEdits: boolean('require_approval_for_edits').notNull().default(false),
 		isDefault: boolean('is_default').notNull().default(false),
+		/** Exclusive content source of truth (D-20261223-04). */
+		sourceOfTruth: text('source_of_truth')
+			.$type<WorkspaceSourceOfTruth>()
+			.notNull()
+			.default('database'),
 		/** Validated public docs manifest (docs.json content) for this workspace. */
 		docsManifest: jsonb('docs_manifest').$type<Record<string, unknown>>().notNull().default({}),
 		createdAt: timestampWithTimezone('created_at').notNull().defaultNow(),
@@ -375,6 +381,10 @@ export const pages = pgTable(
 		workspaceId: uuid('workspace_id')
 			.notNull()
 			.references(() => workspaces.id, { onDelete: 'cascade' }),
+		organizationId: uuid('organization_id')
+			.notNull()
+			.default(sql`NULL::uuid`)
+			.references(() => organizations.id, { onDelete: 'cascade' }),
 		folderId: uuid('folder_id').references(() => folders.id, { onDelete: 'set null' }),
 		slug: text('slug').notNull(),
 		title: text('title').notNull(),
