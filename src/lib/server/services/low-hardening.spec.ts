@@ -129,9 +129,15 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch B: low-risk hardening', () => {
 			expect((await readdir(tempDir)).length).toBe(1);
 			const removed = await removeAsset(saved.id, 'default');
 			expect(removed.deletedId).toBe(saved.id);
-			expect(await readdir(tempDir)).toEqual([]);
-			const rows = await getPool().query('SELECT id FROM assets WHERE id = $1', [saved.id]);
+			// Deletion is asynchronous via the asset.delete pg-boss job; wait for
+			// the worker to remove the object before the DB row.
+			let rows = await getPool().query('SELECT id FROM assets WHERE id = $1', [saved.id]);
+			for (let attempt = 0; attempt < 80 && rows.rows.length > 0; attempt += 1) {
+				await new Promise((resolve) => setTimeout(resolve, 100));
+				rows = await getPool().query('SELECT id FROM assets WHERE id = $1', [saved.id]);
+			}
 			expect(rows.rows).toHaveLength(0);
+			expect(await readdir(tempDir)).toEqual([]);
 		} finally {
 			if (previousAssetsDir === undefined) delete process.env.WIKI_ASSETS_DIR;
 			else process.env.WIKI_ASSETS_DIR = previousAssetsDir;
@@ -338,9 +344,16 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch B: low-risk hardening', () => {
 	});
 
 	it('L-02: trigram candidate predicates are index-usable (GIN trigram plan)', async () => {
-		const client = await getPool().connect();
+		const { createMigrationPool } = await import('../db/bootstrap.js');
+		const pool = createMigrationPool();
+		const client = await pool.connect();
 		try {
-			await client.query('SET enable_seqscan = off');
+			// Forced RLS acts as a security barrier for non-leakproof trigram
+			// operators; temporarily bypass FORCE as the table owner inside a
+			// rolled-back transaction to verify the GIN indexes are usable.
+			await client.query('BEGIN');
+			await client.query('ALTER TABLE pages NO FORCE ROW LEVEL SECURITY');
+			await client.query('SET LOCAL enable_seqscan = off');
 			const titlePlan = await client.query<{ 'QUERY PLAN': string }>(
 				`EXPLAIN SELECT id FROM pages WHERE title % 'postgresql'`
 			);
@@ -351,9 +364,15 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch B: low-risk hardening', () => {
 			);
 			const slugText = slugPlan.rows.map((row) => row['QUERY PLAN']).join('\n');
 			expect(slugText).toContain('pages_slug_trgm_gin_idx');
+			await client.query('ROLLBACK');
 		} finally {
-			await client.query('SET enable_seqscan = on');
+			try {
+				await client.query('ROLLBACK');
+			} catch {
+				// Transaction already rolled back.
+			}
 			client.release();
+			await pool.end().catch(() => undefined);
 		}
 	});
 });

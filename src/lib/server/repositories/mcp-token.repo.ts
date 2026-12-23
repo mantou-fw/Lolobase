@@ -1,13 +1,18 @@
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import { resolveMcpTokenStatus } from '../../domain/mcp/mcp.schema.js';
 import { MCP_SCOPES, type McpScope, type McpTokenSummary } from '../../domain/mcp/mcp.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
+import { withTx } from '../db/client.js';
+import { getDb } from '../db/bootstrap.js';
+import { runWithTenantContext } from '../db/tenant-context.js';
 import { isValidUuid } from '../db/record-id.js';
 import { mcpTokens, workspaces, type McpTokenRow as McpTokenTableRow } from '../db/schema.js';
 import { findWorkspaceScope, openWorkspaceScope } from './workspace-scope.js';
 
 export interface McpTokenRow extends McpTokenSummary {
 	tokenHash: string;
+	/** Owning organization UUID (present when resolved via cross-org token hash). */
+	organizationId?: string;
 }
 
 const VALID_SCOPES = new Set<string>(MCP_SCOPES);
@@ -130,6 +135,126 @@ export async function findMcpTokenByHash(
 	tokenHash: string,
 	workspaceId?: string
 ): Promise<McpTokenRow | null> {
+	if (workspaceId === undefined) {
+		// Token org is unknown before authentication. Prefer the exact-hash
+		// SECURITY DEFINER resolver (separated-role deployments; no GUC policy),
+		// then fall back to the single-role transaction-local lookup policy.
+		try {
+			await getDb();
+			const result = await withTx((tx) =>
+				tx.execute(sql`SELECT * FROM "lolobase_resolve_mcp_token"(${tokenHash})`)
+			);
+			const raw = (result.rows as Array<Record<string, unknown>>)[0];
+			if (!raw) return null;
+			const row = raw as unknown as {
+				id: string;
+				workspace_id: string;
+				organization_id: string;
+				user_id: string;
+				owner_name: string;
+				name: string;
+				token_hash: string;
+				key_prefix: string;
+				key_tail: string;
+				scopes: unknown;
+				expires_at: Date | string;
+				last_used_at: Date | string | null;
+				is_revoked: boolean;
+				created_at: Date | string;
+				workspace_slug: string;
+			};
+			const tableRow = {
+				id: row.id,
+				workspaceId: row.workspace_id,
+				userId: row.user_id,
+				ownerName: row.owner_name,
+				name: row.name,
+				tokenHash: row.token_hash,
+				keyPrefix: row.key_prefix,
+				keyTail: row.key_tail,
+				scopes: row.scopes,
+				expiresAt: row.expires_at instanceof Date ? row.expires_at : new Date(row.expires_at),
+				lastUsedAt: row.last_used_at
+					? row.last_used_at instanceof Date
+						? row.last_used_at
+						: new Date(row.last_used_at)
+					: null,
+				isRevoked: Boolean(row.is_revoked),
+				createdAt: row.created_at instanceof Date ? row.created_at : new Date(row.created_at)
+			} as McpTokenTableRow;
+			return {
+				...mapRowToToken(tableRow, row.workspace_slug ?? ''),
+				organizationId: row.organization_id
+			};
+		} catch {
+			// Older/single-role schema: try the transaction-local RLS policy.
+		}
+		try {
+			const raw = await withTx(async (tx) => {
+				await tx.execute(sql`SELECT set_config('app.mcp_auth', 'on', true)`);
+				const result = await tx.execute(
+					sql`SELECT * FROM "mcp_tokens" WHERE "token_hash" = ${tokenHash} LIMIT 1`
+				);
+				await tx.execute(sql`SELECT set_config('app.mcp_auth', 'off', true)`);
+				return (result.rows as Array<Record<string, unknown>>)[0];
+			});
+			if (!raw) return null;
+			const workspaceUuid = String(raw.workspace_id ?? '');
+			const orgUuid = String(raw.organization_id ?? '');
+			const slugRows = await runWithTenantContext(
+				{ orgId: orgUuid, source: 'session' },
+				() =>
+					withTx(async (tx) => {
+						const result = await tx.execute(
+							sql`SELECT "slug" FROM "workspaces" WHERE "id" = ${workspaceUuid} LIMIT 1`
+						);
+						return result.rows as Array<{ slug?: string }>;
+					})
+			);
+			const workspaceSlug = slugRows[0]?.slug ?? '';
+			const row = raw as unknown as {
+				id: string;
+				workspace_id: string;
+				organization_id: string;
+				user_id: string;
+				owner_name: string;
+				name: string;
+				token_hash: string;
+				key_prefix: string;
+				key_tail: string;
+				scopes: unknown;
+				expires_at: Date | string;
+				last_used_at: Date | string | null;
+				is_revoked: boolean;
+				created_at: Date | string;
+			};
+			const tableRow = {
+				id: row.id,
+				workspaceId: row.workspace_id,
+				userId: row.user_id,
+				ownerName: row.owner_name,
+				name: row.name,
+				tokenHash: row.token_hash,
+				keyPrefix: row.key_prefix,
+				keyTail: row.key_tail,
+				scopes: row.scopes,
+				expiresAt: row.expires_at instanceof Date ? row.expires_at : new Date(row.expires_at),
+				lastUsedAt: row.last_used_at
+					? row.last_used_at instanceof Date
+						? row.last_used_at
+						: new Date(row.last_used_at)
+					: null,
+				isRevoked: Boolean(row.is_revoked),
+				createdAt: row.created_at instanceof Date ? row.created_at : new Date(row.created_at)
+			} as McpTokenTableRow;
+			return {
+				...mapRowToToken(tableRow, workspaceSlug),
+				organizationId: row.organization_id
+			};
+		} catch {
+			// Older schema/tests without the RLS lookup policy fall back below.
+		}
+	}
 	const { db, workspaceId: wsUuid } = await findWorkspaceScope(
 		workspaceId ?? DEFAULT_WORKSPACE_SLUG
 	);
@@ -139,12 +264,14 @@ export async function findMcpTokenByHash(
 		conditions.push(eq(mcpTokens.workspaceId, wsUuid));
 	}
 	const [row] = await db
-		.select({ token: mcpTokens, workspaceSlug: workspaces.slug })
+		.select({ token: mcpTokens, workspaceSlug: workspaces.slug, organizationId: workspaces.organizationId })
 		.from(mcpTokens)
 		.innerJoin(workspaces, eq(mcpTokens.workspaceId, workspaces.id))
 		.where(and(...conditions))
 		.limit(1);
-	return row ? mapRowToToken(row.token, row.workspaceSlug) : null;
+	return row
+		? { ...mapRowToToken(row.token, row.workspaceSlug), organizationId: row.organizationId }
+		: null;
 }
 
 export async function findMcpTokenById(

@@ -1,5 +1,7 @@
 export const DEFAULT_WORKSPACE_SLUG = 'default';
 
+export type WorkspaceSourceOfTruth = 'database' | 'git';
+
 export interface WorkspaceSummary {
 	id: string;
 	slug: string;
@@ -10,6 +12,7 @@ export interface WorkspaceSummary {
 	showDraftsInSidebar: boolean;
 	requireApprovalForEdits: boolean;
 	isDefault: boolean;
+	sourceOfTruth: WorkspaceSourceOfTruth;
 	createdAt: string;
 	updatedAt: string;
 }

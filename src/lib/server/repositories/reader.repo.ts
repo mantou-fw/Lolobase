@@ -1,5 +1,6 @@
 import { and, asc, desc, eq, inArray, notInArray, sql } from 'drizzle-orm';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
+import { anonymousReader, canRead } from '../../domain/page/page-access.js';
 import { withTx } from '../db/client.js';
 import {
 	docChunks,
@@ -9,6 +10,7 @@ import {
 	type ReaderEscalationStatus
 } from '../db/schema.js';
 import { isValidUuid } from '../db/record-id.js';
+import { recordEvent } from './events.repo.js';
 import {
 	findWorkspaceScope,
 	openWorkspaceScope,
@@ -92,7 +94,13 @@ export async function hasAnyPublicPublishedPage(
 	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceSlug);
 	if (!wsUuid) return false;
 	const rows = await db
-		.select({ one: sql<number>`1` })
+		.select({
+			path: pages.slug,
+			visibility: pages.visibility,
+			status: pages.status,
+			workspaceId: pages.workspaceId,
+			organizationId: pages.organizationId
+		})
 		.from(pages)
 		.where(
 			and(
@@ -101,8 +109,16 @@ export async function hasAnyPublicPublishedPage(
 				eq(pages.status, 'published')
 			)
 		)
-		.limit(1);
-	return rows.length > 0;
+		.limit(10);
+	return rows.some((row) =>
+		canRead(anonymousReader(), {
+			path: row.path,
+			visibility: row.visibility,
+			publishState: row.status,
+			workspaceId: row.workspaceId,
+			organizationId: row.organizationId ?? undefined
+		})
+	);
 }
 
 export async function listPublicReaderPageSummaries(
@@ -111,7 +127,14 @@ export async function listPublicReaderPageSummaries(
 	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceSlug);
 	if (!wsUuid) return [];
 	const rows = await db
-		.select({ path: pages.slug, title: pages.title })
+		.select({
+			path: pages.slug,
+			title: pages.title,
+			visibility: pages.visibility,
+			status: pages.status,
+			workspaceId: pages.workspaceId,
+			organizationId: pages.organizationId
+		})
 		.from(pages)
 		.where(
 			and(
@@ -121,7 +144,17 @@ export async function listPublicReaderPageSummaries(
 			)
 		)
 		.orderBy(asc(pages.slug));
-	return rows;
+	return rows
+		.filter((row) =>
+			canRead(anonymousReader(), {
+				path: row.path,
+				visibility: row.visibility,
+				publishState: row.status,
+				workspaceId: row.workspaceId,
+				organizationId: row.organizationId ?? undefined
+			})
+		)
+		.map((row) => ({ path: row.path, title: row.title }));
 }
 
 /** Cosine-distance search with hard workspace + public visibility predicates. */
@@ -174,20 +207,29 @@ export async function searchPublicDocChunks(input: {
 		)
 		.orderBy(asc(distance))
 		.limit(Math.min(Math.max(Math.floor(input.limit), 1), 100));
-	return rows.map((row) => ({
-		pageId: row.pageId,
-		pagePath: row.pagePath,
-		title: row.title,
-		chunkIndex: row.chunkIndex,
-		content: row.content,
-		heading: row.heading,
-		anchor: row.anchor,
-		metadata:
-			row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata)
-				? row.metadata
-				: {},
-		similarity: Number(row.similarity) || 0
-	}));
+	return rows
+		.filter((row) =>
+			canRead(anonymousReader(), {
+				path: row.pagePath,
+				visibility: 'public',
+				publishState: 'published',
+				workspaceId: wsUuid
+			})
+		)
+		.map((row) => ({
+			pageId: row.pageId,
+			pagePath: row.pagePath,
+			title: row.title,
+			chunkIndex: row.chunkIndex,
+			content: row.content,
+			heading: row.heading,
+			anchor: row.anchor,
+			metadata:
+				row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata)
+					? row.metadata
+					: {},
+			similarity: Number(row.similarity) || 0
+		}));
 }
 
 export async function listDocChunkIndexState(
@@ -354,6 +396,14 @@ export async function insertReaderEscalation(input: {
 		})
 		.returning();
 	if (!created) throw new Error('Failed to record reader handoff');
+	await recordEvent({
+		workspaceSlug,
+		type: 'reader_escalation',
+		actorKind: 'human',
+		actorId: null,
+		path: created.pagePath ?? '',
+		meta: { status: created.status }
+	});
 	return mapEscalation(created, workspaceSlug);
 }
 

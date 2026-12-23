@@ -1,10 +1,14 @@
 import { asc, desc, eq } from 'drizzle-orm';
 import type { WorkspaceSummary } from '../../domain/workspace/workspace.types.js';
 import { getDb } from '../db/bootstrap.js';
+import { withTx } from '../db/client.js';
+import { getTenantContext } from '../db/tenant-context.js';
 import { isValidUuid } from '../db/record-id.js';
 import { workspaceMembers, workspaces, type WorkspaceRow } from '../db/schema.js';
+import { ensureDefaultOrganization } from './organization.repo.js';
 
 export interface InsertWorkspaceInput {
+	organizationId?: string;
 	slug: string;
 	name: string;
 	description: string;
@@ -13,6 +17,7 @@ export interface InsertWorkspaceInput {
 	showDraftsInSidebar: boolean;
 	isDefault: boolean;
 	now: string;
+	sourceOfTruth?: 'database' | 'git';
 }
 
 export interface UpdateWorkspaceRecordInput {
@@ -23,6 +28,7 @@ export interface UpdateWorkspaceRecordInput {
 	homePath: string;
 	showDraftsInSidebar: boolean;
 	requireApprovalForEdits?: boolean;
+	sourceOfTruth?: 'database' | 'git';
 	now: string;
 }
 
@@ -42,6 +48,7 @@ function mapRowToWorkspace(row: WorkspaceRow): WorkspaceSummary {
 		showDraftsInSidebar: row.showDraftsInSidebar,
 		requireApprovalForEdits: row.requireApprovalForEdits,
 		isDefault: row.isDefault,
+		sourceOfTruth: row.sourceOfTruth ?? 'database',
 		createdAt: row.createdAt.toISOString(),
 		updatedAt: row.updatedAt.toISOString()
 	};
@@ -72,22 +79,73 @@ export async function listWorkspacesByUser(userId: string): Promise<WorkspaceSum
 	return rows.map((row) => mapRowToWorkspace(row.workspace));
 }
 
-export async function findWorkspaceBySlug(slug: string): Promise<WorkspaceSummary | null> {
+export interface PublicWorkspaceCacheInfo {
+	id: string;
+	organizationId: string;
+	slug: string;
+	name: string;
+	description: string;
+	icon: string;
+	homePath: string;
+	showDraftsInSidebar: boolean;
+	contentRevision: number;
+	docsManifest: unknown;
+	isDefault: boolean;
+	createdAt: Date;
+	updatedAt: Date;
+}
+
+/** Single-query workspace metadata + revision check for public docs caching. */
+export async function findPublicWorkspaceCacheInfo(
+	slug: string
+): Promise<PublicWorkspaceCacheInfo | null> {
 	const db = await getDb();
 	const [row] = await db
-		.select()
+		.select({
+			id: workspaces.id,
+			organizationId: workspaces.organizationId,
+			slug: workspaces.slug,
+			name: workspaces.name,
+			description: workspaces.description,
+			icon: workspaces.icon,
+			homePath: workspaces.homePath,
+			showDraftsInSidebar: workspaces.showDraftsInSidebar,
+			contentRevision: workspaces.contentRevision,
+			docsManifest: workspaces.docsManifest,
+			isDefault: workspaces.isDefault,
+			createdAt: workspaces.createdAt,
+			updatedAt: workspaces.updatedAt
+		})
 		.from(workspaces)
 		.where(eq(workspaces.slug, slug))
 		.limit(1);
-	return row ? mapRowToWorkspace(row) : null;
+	if (!row) return null;
+	return { ...row, contentRevision: Number(row.contentRevision) || 1 };
+}
+
+export async function findWorkspaceBySlug(slug: string): Promise<WorkspaceSummary | null> {
+	const run = async () => {
+		const db = await getDb();
+		const [row] = await db
+			.select()
+			.from(workspaces)
+			.where(eq(workspaces.slug, slug))
+			.limit(1);
+		return row ? mapRowToWorkspace(row) : null;
+	};
+	// Honor an explicit TenantContext even when callers did not start withTx.
+	return getTenantContext()?.orgId ? withTx(run) : run();
 }
 
 export async function insertWorkspace(input: InsertWorkspaceInput): Promise<WorkspaceSummary> {
 	const db = await getDb();
 	const now = toDate(input.now);
+	const organizationId =
+		input.organizationId ?? (await ensureDefaultOrganization(db));
 	const [created] = await db
 		.insert(workspaces)
 		.values({
+			organizationId,
 			slug: input.slug,
 			name: input.name,
 			description: input.description,
@@ -95,6 +153,7 @@ export async function insertWorkspace(input: InsertWorkspaceInput): Promise<Work
 			homePath: input.homePath,
 			showDraftsInSidebar: input.showDraftsInSidebar,
 			isDefault: input.isDefault,
+			sourceOfTruth: input.sourceOfTruth ?? 'database',
 			createdAt: now,
 			updatedAt: now
 		})
@@ -121,6 +180,7 @@ export async function updateWorkspaceRecord(
 			homePath: input.homePath,
 			showDraftsInSidebar: input.showDraftsInSidebar,
 			requireApprovalForEdits: input.requireApprovalForEdits ?? false,
+			...(input.sourceOfTruth !== undefined ? { sourceOfTruth: input.sourceOfTruth } : {}),
 			updatedAt: toDate(input.now)
 		})
 		.where(eq(workspaces.id, input.id))

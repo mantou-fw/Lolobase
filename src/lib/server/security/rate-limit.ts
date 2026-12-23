@@ -16,8 +16,11 @@ export interface SlidingWindowRateLimiterOptions {
  */
 export class SlidingWindowRateLimiter {
 	private buckets = new Map<string, number[]>();
+	private readonly options: SlidingWindowRateLimiterOptions;
 
-	constructor(private readonly options: SlidingWindowRateLimiterOptions) {}
+	constructor(options: SlidingWindowRateLimiterOptions) {
+		this.options = options;
+	}
 
 	private pruneExpired(now: number): void {
 		for (const [key, hits] of this.buckets) {

@@ -185,10 +185,11 @@ git clone https://github.com/mantou-fw/Lolobase.git
 cd Lolobase
 cp .env.example .env
 
-# 1. Set a fresh URL-safe DB password and session secret (hex avoids URL-encoding issues):
-sed -i "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=$(openssl rand -hex 32)|" .env
-sed -i "s|^WIKI_SESSION_SECRET=.*|WIKI_SESSION_SECRET=$(openssl rand -hex 32)|" .env
-# (Or edit .env by hand. Without a POSTGRES_PASSWORD entry Compose falls back to dev default "lolobase".)
+# 1. Set fresh URL-safe DB passwords and secrets (hex avoids URL-encoding issues in connection URLs):
+for VAR in POSTGRES_PASSWORD APP_DB_PASSWORD AUTH_DB_PASSWORD BETTER_AUTH_SECRET WIKI_SESSION_SECRET; do
+  sed -i "s|^${VAR}=.*|${VAR}=$(openssl rand -hex 32)|" .env
+done
+# (Or edit .env by hand. Compose supplies dev-only defaults when unset/empty — never use defaults on a shared/public host.)
 
 # 2. Build and start PostgreSQL + Lolobase (detached):
 docker compose up -d --build
@@ -204,15 +205,40 @@ curl -fsS http://localhost:3000/_health
 
 Open **http://localhost:3000** — the **first account you create becomes the Administrator**.
 
-### Optional profiles (E17 / E18 — opt-in, not used by the app yet)
-By default **only** `postgres` and `lolobase` start. Optional S3 storage and Redis profiles are ready for E17 (`T-20261223-09`) and E18 (`T-20261223-10`) — **the application does not connect to them yet**:
+**Database role architecture** (least privilege + RLS): Compose sets three separate PostgreSQL connections on `postgres:5432` (local-dev URLs in `.env` are overridden):
+- `MIGRATION_DATABASE_URL` (`POSTGRES_USER`/`POSTGRES_PASSWORD`, default admin `lolobase`): used **only** by `bootstrapDb()` for extensions, Drizzle migrations, seed, and role grants/policies (in-process on startup, memoized). Never used for tenant queries.
+- `DATABASE_URL` (`APP_DB_USER`/`APP_DB_PASSWORD`, default `lolobase_app`): non-superuser, `NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE` runtime role. Owns **0 tables**, is subject to PostgreSQL RLS, has no `TRUNCATE` on `events`, and cannot write auth credential/session tables.
+- `BETTER_AUTH_DATABASE_URL` (`AUTH_DB_USER`/`AUTH_DB_PASSWORD`, default `lolobase_auth`): dedicated non-superuser role for the Better Auth pool. It can read/write Better Auth tables (`user`/`users`, `account`, `session`, `organization`/`organizations`, etc.) and is denied on business tables such as `pages`.
+
+`docker/postgres/init.sql` (extensions) and `docker/postgres/init.sh` (roles, mounted as `/docker-entrypoint-initdb.d/20-roles.sh`, mode `100755`, idempotent create/alter with `psql` variable quoting and `%I` identifier formatting) run **only on an empty `pgdata` volume**. `bootstrapDb()` then applies migrations, seed, grants, and role-targeted RLS policies on bootstrap. Postgres image is pinned by immutable manifest-list digest (`pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30`, AMB-7) in Compose and CI.
+
+**`BODY_SIZE_LIMIT`**: defaults to **`20M`** in `scripts/start.mjs`, `Dockerfile`, and Compose (`.env.example` also sets `BODY_SIZE_LIMIT=20M`). Without this, adapter-node's `512K` default would reject normal uploads (`>512 KB`); `20M` accommodates the 15 MB asset cap plus multipart overhead.
+
+### Optional profiles (E17 S3 / E18 Redis)
+By default **only** `postgres` and `lolobase` start (`minio`, `minio-init`, and `redis` stay off). To enable S3 uploads via MinIO and/or Redis L2 caching, edit `.env` and start with the matching profiles:
+
+```dotenv
+# .env — enable MinIO (s3 profile):
+ASSET_STORAGE_DRIVER=s3
+S3_ENDPOINT=http://minio:9000
+S3_BUCKET=lolobase-assets
+S3_ACCESS_KEY_ID=lolobase            # must match MINIO_ROOT_USER below
+S3_SECRET_ACCESS_KEY=change-me-minio-password  # must match MINIO_ROOT_PASSWORD below
+S3_FORCE_PATH_STYLE=true             # required for http://minio:9000 path-style URLs
+
+# .env — enable Redis L2 cache (redis profile; degrades gracefully to L1 if Redis is down):
+REDIS_URL=redis://redis:6379
+```
+
+Then run:
 
 ```bash
 docker compose --profile s3 --profile redis up -d
+# Or individually: docker compose --profile s3 up -d   |   docker compose --profile redis up -d
 ```
 
-- **MinIO-compatible S3** (`s3` profile): S3 API on `http://127.0.0.1:${MINIO_API_PORT:-9000}`, web console on `http://127.0.0.1:${MINIO_CONSOLE_PORT:-9001}` (`MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` from `.env`). Note: upstream retired official `minio/minio` community Docker Hub images; this profile uses a pinned multi-arch build of the community-maintained MinIO fork (`pgsty/minio`), which is CLI/env/S3-compatible. `pgsty/minio` (Silo) is licensed under **AGPL-3.0** (like upstream MinIO) — it is optional and off by default, and does not affect the MIT Lolobase application image.
-- **Redis** (`redis` profile): bound to `127.0.0.1:${REDIS_PORT:-6379}` for local debugging only.
+- **MinIO-compatible S3** (`s3` profile): S3 API on `http://127.0.0.1:${MINIO_API_PORT:-9000}`, web console on `http://127.0.0.1:${MINIO_CONSOLE_PORT:-9001}` (`MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` from `.env`). The opt-in one-shot **`minio-init`** service (same `pgsty/minio` image's bundled `mc`, `restart: "no"`, `depends_on` minio healthy) idempotently creates the **private** `${S3_BUCKET:-lolobase-assets}` bucket automatically and exits — no manual bucket creation or extra image pull. App containers reach MinIO at `http://minio:9000` (presigned URLs point at `S3_ENDPOINT` host — use a browser-reachable endpoint or reverse proxy if browser-side direct PUT is enabled; server-side uploads/fallback work over the compose network). Note: upstream retired official `minio/minio` community Docker Hub images; `pgsty/minio` (Silo) is CLI/env/S3-compatible and licensed under **AGPL-3.0** (like upstream MinIO) — optional and off by default, so it does not affect the MIT Lolobase application image.
+- **Redis** (`redis` profile): app uses `REDIS_URL` (or `CACHE_REDIS_URL`) to reach `redis://redis:6379` inside Compose; `127.0.0.1:${REDIS_PORT:-6379}` host port is published on loopback only for local debugging. L1 cache continues working if Redis is unavailable.
 - When running `logs`, `stop`, `down`, or `ps` on a stack started with profiles, pass the same `--profile s3 --profile redis` flags so Compose manages those services too.
 
 ### Logs, stop, and upgrade
@@ -225,6 +251,13 @@ docker compose down                                   # stop and remove containe
 
 # Upgrade to the latest code (back up the database first — see below):
 git pull && docker compose up -d --build
+```
+
+**Upgrading from an older volume created before role separation** (or after changing `APP_DB_PASSWORD`/`AUTH_DB_PASSWORD` in `.env`): `init.sh` (`20-roles.sh`) only runs automatically on an empty `pgdata`, and `bootstrapDb()` self-creates the auth role but expects the runtime app role (`APP_DB_USER`) to already exist (otherwise bootstrap fails with `role "..." does not exist`). Re-run the idempotent role script once against the running PostgreSQL container, then restart the app:
+
+```bash
+docker compose exec -T postgres sh /docker-entrypoint-initdb.d/20-roles.sh
+docker compose restart lolobase
 ```
 
 Rollback to a previous commit (`git checkout <previous-sha>`) and rerun `docker compose up -d --build`; pair with a pre-upgrade database backup if a migration is not backward-compatible. Downtime during rebuild/restart is expected (rolling zero-downtime deploy is not provided by single-instance Compose).
@@ -251,7 +284,7 @@ Copy `.dump` / `.tgz` backups **off the VM** on a regular schedule — named vol
 
 ### Data reset (destructive warning)
 
-`init.sql` (`docker/postgres/init.sql`) runs **only** when the `pgdata` volume is empty (and on SELinux-enforcing hosts where SELinux blocks reading that bind mount, `bootstrapDb()` still creates the required extensions on first database access). To wipe **all** database data, uploaded assets, and cached seed state permanently:
+`init.sql` (extensions) and `init.sh` (`docker/postgres/init.sh`, roles) run automatically **only** when the `pgdata` volume is empty. To wipe **all** database data, uploaded assets, and cached seed state permanently:
 
 ```bash
 # WARNING: deletes pgdata (entire database) and lolobase_data (all uploaded files) irreversibly!
@@ -259,20 +292,36 @@ docker compose down -v
 ```
 
 ### Security notes for Compose deployments
-- **Never commit `.env`** (already gitignored) and **never expose default passwords** publicly. Change `POSTGRES_PASSWORD`, `MINIO_ROOT_PASSWORD` (min 8 chars), and `WIKI_SESSION_SECRET`; prefer hex passwords (`openssl rand -hex 32`) so `DATABASE_URL` needs no URL-encoding.
-- **Port exposure**: PostgreSQL (`5432`), MinIO (`9000`/`9001`), and Redis (`6379`) are published on **`127.0.0.1` only** — keep it that way. The app port `${LOLOBASE_PORT:-3000}:3000` listens on all interfaces; restrict it to `"127.0.0.1:${LOLOBASE_PORT:-3000}:3000"` in `docker-compose.yml` if you terminate TLS in a local reverse proxy, and set `ORIGIN` and `PUBLIC_SITE_URL` in `.env` to your `https://` public URL (otherwise SvelteKit's origin/CSRF checks reject cross-origin form posts).
-- **Compose env vs local dev `.env`**: Compose overrides `DATABASE_URL` (always `postgres:5432`) and `WIKI_ASSETS_DIR` (`/data/assets`, backed by the `lolobase_data` named volume) for the app container, so your host-local `DATABASE_URL` in `.env` cannot accidentally point the container at `localhost`. Other app variables (`PG_*`, `WIKI_KROKI_URL`, `GITHUB_*`, `EMBEDDING_*`, `READER_*`, `OPENAPI_ALLOWED_BASE_URLS`, `PUBLIC_SITE_URL`) pass through from `.env`. If a value contains a literal `$`, write it as `$$` in `.env` so Compose interpolation does not expand it.
-- **Direct `docker run` (without Compose)**: the image defaults `ORIGIN` to `http://localhost:3000` (Compose also defaults `ORIGIN` to `${ORIGIN:-http://localhost:3000}`). For any real hostname or reverse proxy — whether via Compose `.env` or `docker run -e` — override `ORIGIN` and `PUBLIC_SITE_URL` with your public `https://` URL.
+- **Never commit `.env`** (already gitignored) and **never use dev defaults on shared/public hosts**. Rotate all of these before shared/prod: `POSTGRES_PASSWORD` (admin/migration), `APP_DB_PASSWORD` (runtime app role), `AUTH_DB_PASSWORD` (auth role), `BETTER_AUTH_SECRET`, `WIKI_SESSION_SECRET`, and `MINIO_ROOT_PASSWORD` (min 8 chars, if `s3` profile used). Use `openssl rand -hex 32` — hex is URL-safe inside connection URLs. Compose supplies non-empty dev-only placeholders for `BETTER_AUTH_SECRET` and `WIKI_SESSION_SECRET` when empty/unset so local sessions persist across restarts and instances, but they are public strings in the repo and must be replaced for real deployments. After changing `APP_DB_PASSWORD`/`AUTH_DB_PASSWORD` on an existing volume, run `docker compose exec -T postgres sh /docker-entrypoint-initdb.d/20-roles.sh` and `docker compose restart lolobase` (see upgrade note above).
+- **Port exposure**: PostgreSQL (`5432`), MinIO (`9000`/`9001`), and Redis (`6379`) are published on **`127.0.0.1` only** — keep it that way. The app port `${LOLOBASE_PORT:-3000}:3000` listens on all interfaces; restrict it to `"127.0.0.1:${LOLOBASE_PORT:-3000}:3000"` in `docker-compose.yml` if you terminate TLS in a local reverse proxy, and set `ORIGIN` and `PUBLIC_SITE_URL` (plus `BETTER_AUTH_URL` or `BETTER_AUTH_TRUSTED_ORIGINS`) in `.env` to your `https://` public URL (otherwise SvelteKit / Better Auth origin and CSRF checks reject form posts). If you change `LOLOBASE_PORT` away from 3000 on localhost, set `ORIGIN`, `PUBLIC_SITE_URL`, and `BETTER_AUTH_URL` to `http://localhost:<port>` (or add your origin to `BETTER_AUTH_TRUSTED_ORIGINS`) because Better Auth's built-in trusted origins only include `localhost:3000` and `127.0.0.1:3000` by default.
+- **Image digest pin (AMB-7)**: `postgres` is pinned to `pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30` in both `docker-compose.yml` and `.github/workflows/ci.yml` so rebuilds do not silently pull a moving `pg16` tag. Review and update the digest deliberately when upgrading PostgreSQL 16 minor/pgvector versions.
+- **Compose env vs local dev `.env`**: Compose overrides `DATABASE_URL`, `MIGRATION_DATABASE_URL`, and `BETTER_AUTH_DATABASE_URL` (built from `APP_DB_*`, `POSTGRES_*`, `AUTH_DB_*` pointing at `postgres:5432`) and `WIKI_ASSETS_DIR` (`/data/assets`, backed by the `lolobase_data` named volume), so your host-local URLs in `.env` cannot point containers at `localhost`. Other app variables (`PG_*`, `BETTER_AUTH_*` settings/secrets, `ASSET_*`/`S3_*`, `REDIS_URL`/`CACHE_REDIS_URL`, `JOBS_*`/`PG_BOSS_*`, `MCP_*`, `BODY_SIZE_LIMIT`, `WIKI_KROKI_URL`, `GITHUB_*`, `EMBEDDING_*`, `READER_*`, `OPENAPI_ALLOWED_BASE_URLS`, `PUBLIC_SITE_URL`) pass through from `.env`. If a value contains a literal `$`, write it as `$$` in `.env` so Compose interpolation does not expand it.
+- **Direct `docker run` (without Compose)**: the image defaults `ORIGIN` to `http://localhost:3000` and `BODY_SIZE_LIMIT` to `20M` (Compose defaults `ORIGIN` via `${ORIGIN:-http://localhost:3000}`). For any real hostname or reverse proxy — whether via Compose `.env` or `docker run -e` — override `ORIGIN` and `PUBLIC_SITE_URL` (and `BETTER_AUTH_URL` if needed) with your public URL, and pass the three DB URLs (`MIGRATION_DATABASE_URL` admin, `DATABASE_URL` non-superuser app role, `BETTER_AUTH_DATABASE_URL` auth role).
 
 ---
 
 ## Environment Variables
 
-All secrets are strictly **server-only** (`src/env.ts` → `$app/env/private`) and never bundled into `build/client`. See [`.env.example`](.env.example):
+All variables below are **server-only** (declared in `src/env.ts` → `$app/env/private` or read from server-side `process.env`) and never bundled into `build/client`. See [`.env.example`](.env.example):
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DATABASE_URL` | `postgres://lolobase:lolobase@localhost:5432/lolobase` | PostgreSQL connection string used by `pg` + Drizzle |
+| `DATABASE_URL` | `postgres://lolobase_app:lolobase_app@localhost:5432/lolobase` (`.env.example`) | Non-superuser runtime app role used by `pg` + Drizzle for tenant queries (Compose overrides to `postgres:5432` via `APP_DB_*`) |
+| `MIGRATION_DATABASE_URL` | `postgres://lolobase:lolobase@localhost:5432/lolobase` (`.env.example`; falls back to `DATABASE_URL` if unset) | Admin/owner connection used **only** by `bootstrapDb()` for migrations, seed, role creation/grants, and RLS policy setup (Compose builds from `POSTGRES_*`) |
+| `BETTER_AUTH_DATABASE_URL` | *(empty; falls back to derived `<runtime>_auth` or `DATABASE_URL`)* | Optional dedicated Better Auth pool role/URL (Compose builds from `AUTH_DB_*`; app role loses write access to auth secrets when separated) |
+| `BETTER_AUTH_URL` / `BETTER_AUTH_SECRET` | `http://127.0.0.1:3000` (`.env.example`) / *(empty → `WIKI_SESSION_SECRET`)* | Better Auth base URL and signing secret (SHA-256 derived). Compose defaults `BETTER_AUTH_URL` to `ORIGIN` (`http://localhost:3000`) and supplies a non-empty dev-only secret when empty |
+| `BETTER_AUTH_TRUSTED_ORIGINS` / `BETTER_AUTH_MEMBERSHIP_LIMIT` | *(empty; adds `localhost:3000` & `127.0.0.1:3000`)* / `1000` | Extra comma-separated trusted origins for Better Auth / max members per organization |
+| `BODY_SIZE_LIMIT` | `20M` | HTTP body stream cap (`scripts/start.mjs`, `Dockerfile`, Compose, `.env.example`); prevents adapter-node `512K` default from blocking uploads |
+| `JOBS_WORKER_ENABLED` / `PG_BOSS_DATABASE_URL` / `PG_BOSS_SCHEMA` | `true` / *(empty → `DATABASE_URL`)* / `pgboss` | `pg-boss` worker toggle, optional dedicated queue DB URL (defaults to app role, which bootstrap grants `CREATE ON DATABASE` for schema creation), and schema name |
+| `ASSET_STORAGE_DRIVER` | `local` | Asset ObjectStore driver: `local` (volume-backed disk) or `s3` (S3/R2/MinIO) |
+| `S3_BUCKET` / `S3_ENDPOINT` / `S3_REGION` | `*(empty)*` (Compose default `lolobase-assets`) / *(empty)* / `us-east-1` | S3 bucket, endpoint URL (e.g. `http://minio:9000` for Compose MinIO), and region |
+| `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` | *(empty)* | S3 credentials (for Compose MinIO set equal to `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD`) |
+| `S3_FORCE_PATH_STYLE` / `S3_PRESIGN_PUT_TTL_SECONDS` / `S3_PRESIGN_GET_TTL_SECONDS` | `false` / `300` / `60` | Path-style URLs (`true` recommended for MinIO) and presigned URL TTLs in seconds |
+| `ASSET_CDN_ORIGIN` | *(empty)* | Optional CDN origin allowed in docs CSP when S3 driver is active |
+| `REDIS_URL` / `CACHE_REDIS_URL` | *(empty)* | Redis L2 cache URL (e.g. `redis://redis:6379` for `redis` profile); `REDIS_URL` wins if both set; Redis outage degrades to L1 |
+| `PUBLIC_DOCS_CDN_MAX_AGE` / `APP_BUILD_ID` | *(empty)* / `dev` | Optional CDN `s-maxage` (off by default) and ETag build identifier |
+| `MCP_MAX_BODY_BYTES` / `MCP_MAX_BATCH_ITEMS` / `MCP_MAX_BATCH_CONCURRENCY` | `1048576` / `20` / `4` | MCP body size cap, max JSON-RPC batch items, and concurrent DB ops per batch |
+| `MCP_TOKEN_RATE_LIMIT_PER_MIN` / `MCP_IP_RATE_LIMIT_PER_MIN` | `120` / `60` | MCP per-token and per-IP rate limits |
 | `PG_POOL_MAX` | `10` | Maximum connections in the `pg` pool |
 | `PG_SSL_MODE` | `disable` | PostgreSQL TLS mode: `disable`, `prefer`, `require`, `verify-full`. Use `require`/`verify-full` for remote databases; provisioning preserves an existing value. |
 | `PGVECTOR_ENABLED` | `true` | Enable pgvector embeddings/vector indexes (requires `vector` extension) |

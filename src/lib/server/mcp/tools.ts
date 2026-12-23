@@ -9,6 +9,7 @@ import type { TreeNode } from '../../domain/page/page.types.js';
 import { normalizePagePath } from '../../domain/page/page-path.js';
 import { createPageSchema, pagePathSchema, searchPagesSchema } from '../../domain/page/page.schema.js';
 import { canAccessPage } from '../../domain/rbac/rbac.policy.js';
+import { mcpReader } from '../../domain/page/page-access.js';
 import { submitEditProposal } from '../services/approval.service.js';
 import { addPageComment, getPageCommentThreads } from '../services/comment.service.js';
 import { buildKnowledgeGraph } from '../services/graph.service.js';
@@ -41,6 +42,14 @@ import { searchPages } from '../services/search.service.js';
 import { listTagsWithCounts } from '../services/tag.service.js';
 import type { AuthenticatedMcpContext } from '../services/mcp-token.service.js';
 import { McpToolError, type RegisteredMcpTool } from './context.js';
+
+function readerFor(ctx: AuthenticatedMcpContext) {
+	return mcpReader(ctx.role, ctx.token.scopes, {
+		workspaceSlug: ctx.workspaceId,
+		organizationId: ctx.organizationId,
+		userId: ctx.user.id
+	});
+}
 
 function assertReadablePath(ctx: AuthenticatedMcpContext, rawPath: string): string {
 	const parsed = pagePathSchema.safeParse(rawPath);
@@ -95,7 +104,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 			}
 		},
 		execute: async (ctx, args) => {
-			const pages = await listPageSummaries(ctx.workspaceId, ctx.role);
+			const pages = await listPageSummaries(ctx.workspaceId, ctx.role, readerFor(ctx));
 			const prefix = typeof args.prefix === 'string' ? normalizePagePath(args.prefix) : '';
 			return pages
 				.filter((p) => (!prefix ? true : p.path === prefix || p.path.startsWith(`${prefix}/`)))
@@ -133,7 +142,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 			if (!parsed.success) {
 				throw new McpToolError(parsed.error.issues[0]?.message || 'Invalid search input');
 			}
-			return searchPages(parsed.data, ctx.workspaceId, ctx.role);
+			return searchPages(parsed.data, ctx.workspaceId, ctx.role, readerFor(ctx));
 		}
 	},
 	{
@@ -151,7 +160,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		},
 		execute: async (ctx, args) => {
 			const pagePath = assertReadablePath(ctx, String(args.path ?? ''));
-			const detail = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role);
+			const detail = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role, readerFor(ctx));
 			if (!detail) {
 				throw new McpToolError(`Page not found or not accessible: /${pagePath}`);
 			}
@@ -213,7 +222,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 			if (!parsed.success) {
 				throw new McpToolError(parsed.error.issues[0]?.message || 'Invalid search input');
 			}
-			return searchPages(parsed.data, ctx.workspaceId, ctx.role);
+			return searchPages(parsed.data, ctx.workspaceId, ctx.role, readerFor(ctx));
 		}
 	},
 	{
@@ -242,7 +251,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 						? args.path
 						: '';
 			const pagePath = assertReadablePath(ctx, raw);
-			const detail = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role);
+			const detail = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role, readerFor(ctx));
 			if (!detail) {
 				throw new McpToolError(`Page not found or not accessible: /${pagePath}`);
 			}
@@ -283,7 +292,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 				}
 				return result;
 			};
-			return sanitize(await getSidebarTree(ctx.workspaceId, ctx.role));
+			return sanitize(await getSidebarTree(ctx.workspaceId, ctx.role, readerFor(ctx)));
 		}
 	},
 	{
@@ -364,7 +373,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		requiredPermissions: ['pages:read'],
 		inputSchema: { type: 'object', properties: {} },
 		execute: async (ctx) => {
-			return listTagsWithCounts(ctx.workspaceId, ctx.role);
+			return listTagsWithCounts(ctx.workspaceId, ctx.role, readerFor(ctx));
 		}
 	},
 	{
@@ -375,7 +384,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		requiredPermissions: ['pages:read'],
 		inputSchema: { type: 'object', properties: {} },
 		execute: async (ctx) => {
-			return buildKnowledgeGraph(ctx.workspaceId, ctx.role);
+			return buildKnowledgeGraph(ctx.workspaceId, ctx.role, readerFor(ctx));
 		}
 	},
 	{
@@ -393,7 +402,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		},
 		execute: async (ctx, args) => {
 			const pagePath = assertReadablePath(ctx, String(args.path ?? ''));
-			const page = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role);
+			const page = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role, readerFor(ctx));
 			if (!page) throw new McpToolError(`Page not found or not accessible: /${pagePath}`);
 			return getPageCommentThreads(pagePath, ctx.workspaceId, ctx.role);
 		}
@@ -459,7 +468,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		},
 		execute: async (ctx, args) => {
 			const pagePath = assertWritablePath(ctx, String(args.path ?? ''));
-			const existing = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role);
+			const existing = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role, readerFor(ctx));
 			if (!existing) {
 				throw new McpToolError(`Page not found: /${pagePath}`);
 			}
@@ -537,7 +546,7 @@ export const MCP_TOOLS: RegisteredMcpTool[] = [
 		},
 		execute: async (ctx, args) => {
 			const pagePath = assertReadablePath(ctx, String(args.path ?? ''));
-			const existing = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role);
+			const existing = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role, readerFor(ctx));
 			if (!existing) throw new McpToolError(`Page not found: /${pagePath}`);
 
 			const proposal = await submitEditProposal(

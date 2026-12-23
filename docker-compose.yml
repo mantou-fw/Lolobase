@@ -2,17 +2,23 @@ name: lolobase
 
 services:
   postgres:
-    image: pgvector/pgvector:pg16
+    # Immutable manifest-list digest (AMB-7) for pgvector/pgvector:pg16, verified 2026-12-23.
+    image: pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-lolobase}
       # Dev-only default password. Override POSTGRES_PASSWORD in .env before exposing anything.
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-lolobase}
       POSTGRES_DB: ${POSTGRES_DB:-lolobase}
+      APP_DB_USER: ${APP_DB_USER:-lolobase_app}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:-change-me-app-password}
+      AUTH_DB_USER: ${AUTH_DB_USER:-lolobase_auth}
+      AUTH_DB_PASSWORD: ${AUTH_DB_PASSWORD:-change-me-auth-password}
     volumes:
       - pgdata:/var/lib/postgresql/data
-      # Runs only on first initialization of an empty pgdata volume.
+      # Run only on first initialization of an empty pgdata volume.
       - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/10-extensions.sql:ro
+      - ./docker/postgres/init.sh:/docker-entrypoint-initdb.d/20-roles.sh:ro
     ports:
       # Bound to loopback only so the database is never exposed on public interfaces.
       # POSTGRES_PORT is only the host-side port; containers reach PostgreSQL at postgres:5432.
@@ -31,14 +37,22 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      # Always point at the compose-network postgres service. A local-dev DATABASE_URL
-      # in .env is intentionally NOT used here so containers never try host localhost.
-      DATABASE_URL: "postgres://${POSTGRES_USER:-lolobase}:${POSTGRES_PASSWORD:-lolobase}@postgres:5432/${POSTGRES_DB:-lolobase}"
+      # Runtime app role is non-superuser/non-BYPASSRLS; migrations use the
+      # superuser admin connection; Better Auth uses its dedicated auth role.
+      DATABASE_URL: "postgres://${APP_DB_USER:-lolobase_app}:${APP_DB_PASSWORD:-change-me-app-password}@postgres:5432/${POSTGRES_DB:-lolobase}"
+      MIGRATION_DATABASE_URL: "postgres://${POSTGRES_USER:-lolobase}:${POSTGRES_PASSWORD:-lolobase}@postgres:5432/${POSTGRES_DB:-lolobase}"
+      BETTER_AUTH_DATABASE_URL: "postgres://${AUTH_DB_USER:-lolobase_auth}:${AUTH_DB_PASSWORD:-change-me-auth-password}@postgres:5432/${POSTGRES_DB:-lolobase}"
+      BODY_SIZE_LIMIT: ${BODY_SIZE_LIMIT:-20M}
       HOST: "0.0.0.0"
       PORT: "3000"
       ORIGIN: ${ORIGIN:-http://localhost:3000}
       WIKI_ASSETS_DIR: /data/assets
-      WIKI_SESSION_SECRET: ${WIKI_SESSION_SECRET:-}
+      # Persistent defaults for restart safety; change both in production .env.
+      WIKI_SESSION_SECRET: ${WIKI_SESSION_SECRET:-dev-only-change-me-session-secret-0123456789abcdef}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:-dev-only-change-me-better-auth-secret-0123456789abcdef}
+      BETTER_AUTH_URL: ${BETTER_AUTH_URL:-${ORIGIN:-http://localhost:3000}}
+      BETTER_AUTH_TRUSTED_ORIGINS: ${BETTER_AUTH_TRUSTED_ORIGINS:-}
+      BETTER_AUTH_MEMBERSHIP_LIMIT: ${BETTER_AUTH_MEMBERSHIP_LIMIT:-1000}
       WIKI_ADMIN_PASSPHRASE: ${WIKI_ADMIN_PASSPHRASE:-}
       WIKI_KROKI_URL: ${WIKI_KROKI_URL:-https://kroki.io}
       PG_POOL_MAX: ${PG_POOL_MAX:-10}
@@ -60,8 +74,29 @@ services:
       READER_CHAT_MODEL: ${READER_CHAT_MODEL:-}
       READER_MAX_QUESTION_CHARS: ${READER_MAX_QUESTION_CHARS:-1000}
       READER_RAG_ENABLED: ${READER_RAG_ENABLED:-false}
-      # App-side S3 (E17) / Redis L2 (E18) variables are not passed yet because the app
-      # does not read them until T-20261223-09 and T-20261223-10 land.
+      JOBS_WORKER_ENABLED: ${JOBS_WORKER_ENABLED:-true}
+      PG_BOSS_DATABASE_URL: ${PG_BOSS_DATABASE_URL:-}
+      PG_BOSS_SCHEMA: ${PG_BOSS_SCHEMA:-pgboss}
+      # Driver defaults to local; S3_BUCKET default matches minio-init (profile s3).
+      ASSET_STORAGE_DRIVER: ${ASSET_STORAGE_DRIVER:-local}
+      S3_BUCKET: ${S3_BUCKET:-lolobase-assets}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_ENDPOINT: ${S3_ENDPOINT:-}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-false}
+      S3_PRESIGN_PUT_TTL_SECONDS: ${S3_PRESIGN_PUT_TTL_SECONDS:-300}
+      S3_PRESIGN_GET_TTL_SECONDS: ${S3_PRESIGN_GET_TTL_SECONDS:-60}
+      ASSET_CDN_ORIGIN: ${ASSET_CDN_ORIGIN:-}
+      REDIS_URL: ${REDIS_URL:-}
+      CACHE_REDIS_URL: ${CACHE_REDIS_URL:-}
+      PUBLIC_DOCS_CDN_MAX_AGE: ${PUBLIC_DOCS_CDN_MAX_AGE:-}
+      APP_BUILD_ID: ${APP_BUILD_ID:-}
+      MCP_MAX_BODY_BYTES: ${MCP_MAX_BODY_BYTES:-1048576}
+      MCP_MAX_BATCH_ITEMS: ${MCP_MAX_BATCH_ITEMS:-20}
+      MCP_MAX_BATCH_CONCURRENCY: ${MCP_MAX_BATCH_CONCURRENCY:-4}
+      MCP_TOKEN_RATE_LIMIT_PER_MIN: ${MCP_TOKEN_RATE_LIMIT_PER_MIN:-120}
+      MCP_IP_RATE_LIMIT_PER_MIN: ${MCP_IP_RATE_LIMIT_PER_MIN:-60}
     volumes:
       - lolobase_data:/data/assets
     ports:
@@ -77,10 +112,13 @@ services:
       retries: 3
       start_period: 20s
 
-  # Opt-in profile for E17 (ObjectStore S3 driver, T-20261223-09). Does NOT start by default
-  # and the application does not use it yet. Official minio/minio community images were
-  # retired by MinIO (Docker Hub repo removed); this is a pinned multi-arch build of the
-  # community-maintained MinIO fork (Silo) with compatible CLI, env vars, and health routes.
+  # Opt-in profile for E17 (S3 ObjectStore driver). Does NOT start by default.
+  # To use it in the app, set in .env: ASSET_STORAGE_DRIVER=s3, S3_ENDPOINT=http://minio:9000,
+  # S3_BUCKET=lolobase-assets (default), S3_FORCE_PATH_STYLE=true, and S3_ACCESS_KEY_ID /
+  # S3_SECRET_ACCESS_KEY matching MINIO_ROOT_USER / MINIO_ROOT_PASSWORD.
+  # Official minio/minio community images were retired by MinIO (Docker Hub repo removed);
+  # this is a pinned multi-arch build of the community-maintained MinIO fork (Silo, AGPL-3.0)
+  # with compatible CLI, env vars, and health routes.
   minio:
     image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
     profiles: ["s3"]
@@ -102,9 +140,30 @@ services:
       retries: 5
       start_period: 10s
 
-  # Opt-in profile for E18 (Redis L2 CacheStore, T-20261223-10). Does NOT start by default
-  # and the application does not connect to Redis yet. Host port is published on 127.0.0.1
-  # only for local debugging; once E18 lands, containers reach it at redis:6379.
+  # Opt-in one-shot bucket initializer (profile s3 only; never starts by default).
+  # Reuses the minio image's bundled mc client — no extra image pull. Idempotent.
+  minio-init:
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    profiles: ["s3"]
+    restart: "no"
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-lolobase}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change-me-minio-root}
+      S3_BUCKET: ${S3_BUCKET:-lolobase-assets}
+    command:
+      - |
+        set -eu
+        mc alias set local http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}" >/dev/null
+        mc mb --ignore-existing "local/$${S3_BUCKET}"
+        echo "S3 bucket ready (private): $${S3_BUCKET}"
+
+  # Opt-in profile for E18 (Redis L2 CacheStore). Does NOT start by default.
+  # Set REDIS_URL=redis://redis:6379 (or CACHE_REDIS_URL) in .env to use it. Host port is published on
+  # 127.0.0.1 only for local debugging; app containers reach it at redis:6379 (falls back to L1 if down).
   redis:
     image: redis:7-alpine
     profiles: ["redis"]

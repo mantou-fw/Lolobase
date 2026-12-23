@@ -173,7 +173,7 @@ export async function assertAuthenticated(): Promise<RequestActor> {
 	}
 	const access = await getActiveWorkspaceAccess();
 	if (!access) {
-		error(403, 'You do not have access to any workspace');
+		error(404, 'Not found');
 	}
 	return access.actor;
 }
@@ -217,7 +217,9 @@ export async function assertWorkspaceAccess(workspaceSlug: string): Promise<Work
 	}
 	const access = await resolveWorkspaceAccess(user.id, workspaceSlug);
 	if (!access) {
-		error(403, `Access denied for workspace "${workspaceSlug}"`);
+		// Cross-org / non-member workspace probes resolve identically to a
+		// non-existent workspace (AMB-2 / AC-E16 uniform 404 non-leak).
+		error(404, 'Not found');
 	}
 	return access;
 }

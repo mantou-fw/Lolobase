@@ -7,12 +7,15 @@ interface CacheEntry<V> {
 export class BoundedLruCache<K, V> {
 	private entries = new Map<K, CacheEntry<V>>();
 	private totalBytes = 0;
+	private readonly maxEntries: number;
+	private readonly maxBytes: number;
+	private readonly sizeOf: (value: V) => number;
 
-	constructor(
-		private readonly maxEntries: number,
-		private readonly maxBytes: number,
-		private readonly sizeOf: (value: V) => number
-	) {}
+	constructor(maxEntries: number, maxBytes: number, sizeOf: (value: V) => number) {
+		this.maxEntries = maxEntries;
+		this.maxBytes = maxBytes;
+		this.sizeOf = sizeOf;
+	}
 
 	get(key: K): V | undefined {
 		const entry = this.entries.get(key);

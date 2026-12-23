@@ -1,4 +1,4 @@
-import { canViewPage } from '../../domain/page/page-access.js';
+import { canRead, canViewPage, type Reader } from '../../domain/page/page-access.js';
 import type { PageSummary } from '../../domain/page/page.types.js';
 import type { RbacRole } from '../../domain/rbac/rbac.types.js';
 import type { TagSummary } from '../../domain/tag/tag.types.js';
@@ -7,9 +7,12 @@ import { findAllPages, replacePageTags, toPageSummary } from '../repositories/pa
 
 export async function listTagsWithCounts(
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
-	role?: RbacRole | null
+	role?: RbacRole | null,
+	reader?: Reader
 ): Promise<TagSummary[]> {
-	const pages = (await findAllPages(workspaceId)).filter((page) => canViewPage(role, page));
+	const pages = (await findAllPages(workspaceId)).filter((page) =>
+		reader ? canRead(reader, page) : canViewPage(role, page)
+	);
 	const counts = new Map<string, number>();
 
 	for (const page of pages) {
@@ -26,9 +29,12 @@ export async function listTagsWithCounts(
 export async function listPagesByTags(
 	selectedTags: string[],
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
-	role?: RbacRole | null
+	role?: RbacRole | null,
+	reader?: Reader
 ): Promise<PageSummary[]> {
-	const pages = (await findAllPages(workspaceId)).filter((page) => canViewPage(role, page));
+	const pages = (await findAllPages(workspaceId)).filter((page) =>
+		reader ? canRead(reader, page) : canViewPage(role, page)
+	);
 	if (selectedTags.length === 0) return pages.map(toPageSummary);
 
 	const required = selectedTags.map((tag) => tag.toLowerCase());

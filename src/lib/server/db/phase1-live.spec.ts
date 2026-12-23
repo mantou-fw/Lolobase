@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { bootstrapDb, resetBootstrapState } from './bootstrap.js';
+import { bootstrapDb, createMigrationPool, resetBootstrapState } from './bootstrap.js';
 import { closeTestDatabase, hasTestDatabaseUrl, loadTestEnv, resetTestDatabase } from './test-helpers.js';
 import { getPool, withTx } from './client.js';
 import { seedDatabase } from './seed-data.js';
@@ -8,6 +8,12 @@ import { pages } from './schema.js';
 loadTestEnv();
 
 const REQUIRED_TABLES = [
+	'account',
+	'invitation',
+	'member',
+	'organizations',
+	'session',
+	'verification',
 	'workspaces',
 	'users',
 	'roles',
@@ -32,6 +38,7 @@ const REQUIRED_TABLES = [
 	'doc_chunks',
 	'search_analytics',
 	'docs_events',
+	'events',
 	'reader_escalations',
 	'github_sync_state',
 	'github_sync_commits',
@@ -47,15 +54,20 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 1 live PostgreSQL verification', (
 		await closeTestDatabase();
 	});
 
-	it('creates all 28 tables, required indexes, extensions, and generated search vectors', async () => {
-		const tableRows = await getPool().query<{ table_name: string }>(
-			`SELECT table_name FROM information_schema.tables
-			 WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
-			 ORDER BY table_name`
-		);
-		const tableNames = tableRows.rows.map((row) => row.table_name);
-		expect(tableNames.length).toBe(28);
-		expect(tableNames.slice().sort()).toEqual([...REQUIRED_TABLES].sort());
+	it('creates all 35 tables, required indexes, extensions, and generated search vectors', async () => {
+		const catalogPool = createMigrationPool();
+		try {
+			const tableRows = await catalogPool.query<{ table_name: string }>(
+				`SELECT table_name FROM information_schema.tables
+				 WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+				 ORDER BY table_name`
+			);
+			const tableNames = tableRows.rows.map((row) => row.table_name);
+			expect(tableNames.length).toBe(35);
+			expect(tableNames.slice().sort()).toEqual([...REQUIRED_TABLES].sort());
+		} finally {
+			await catalogPool.end().catch(() => undefined);
+		}
 
 		const indexRows = await getPool().query<{ indexname: string; indexdef: string }>(
 			`SELECT indexname, indexdef FROM pg_indexes

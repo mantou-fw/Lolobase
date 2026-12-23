@@ -9,7 +9,7 @@ import {
 	parseArgs,
 	stableUuid
 } from '../../../../scripts/migrate-surreal-to-pg.js';
-import { getPool } from './client.js';
+import { getAuthPool, getPool } from './client.js';
 import { isValidUuid } from './record-id.js';
 import {
 	closeTestDatabase,
@@ -211,8 +211,8 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch A: migration safety and reconci
 			]
 		};
 
-		const first = await migrateSurrealToPg({ input: backup, databaseUrl: process.env.DATABASE_URL });
-		const second = await migrateSurrealToPg({ input: backup, databaseUrl: process.env.DATABASE_URL });
+		const first = await migrateSurrealToPg({ input: backup, databaseUrl: process.env.MIGRATION_DATABASE_URL?.trim() || process.env.DATABASE_URL });
+		const second = await migrateSurrealToPg({ input: backup, databaseUrl: process.env.MIGRATION_DATABASE_URL?.trim() || process.env.DATABASE_URL });
 		expect(second.tableCounts).toEqual(first.tableCounts);
 		expect(second.workspaceCounts).toEqual(first.workspaceCounts);
 		expect(second.mappedIdCount).toBe(first.mappedIdCount);
@@ -246,7 +246,7 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch A: migration safety and reconci
 		const backup = minimalBackup(slug);
 		const report = await migrateSurrealToPg({
 			input: backup,
-			databaseUrl: process.env.DATABASE_URL,
+			databaseUrl: process.env.MIGRATION_DATABASE_URL?.trim() || process.env.DATABASE_URL,
 			dryRun: true
 		});
 		expect(report.dryRun).toBe(true);
@@ -285,7 +285,7 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch A: migration safety and reconci
 		});
 		const report = await migrateSurrealToPg({
 			input: backup,
-			databaseUrl: process.env.DATABASE_URL
+			databaseUrl: process.env.MIGRATION_DATABASE_URL?.trim() || process.env.DATABASE_URL
 		});
 		expect(report.brokenLinkCount).toBe(0);
 		expect(report.brokenLinks).toEqual([]);
@@ -369,7 +369,7 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch A: migration safety and reconci
 			]
 		};
 
-		await migrateSurrealToPg({ input: backup, databaseUrl: process.env.DATABASE_URL });
+		await migrateSurrealToPg({ input: backup, databaseUrl: process.env.MIGRATION_DATABASE_URL?.trim() || process.env.DATABASE_URL });
 		const pool = getPool();
 		const workspaces = await pool.query<{ id: string; slug: string }>(
 			`SELECT id, slug FROM workspaces WHERE slug IN ('ws-a','ws-b') ORDER BY slug`
@@ -424,7 +424,7 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch A: migration safety and reconci
 			]
 		};
 		await expect(
-			migrateSurrealToPg({ input: backup, databaseUrl: process.env.DATABASE_URL })
+			migrateSurrealToPg({ input: backup, databaseUrl: process.env.MIGRATION_DATABASE_URL?.trim() || process.env.DATABASE_URL })
 		).rejects.toThrow(/does not match referenced page workspace/);
 
 		const remaining = await getPool().query<{ count: number }>(
@@ -448,20 +448,20 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch A: migration safety and reconci
 				}
 			]
 		});
-		await migrateSurrealToPg({ input: backup, databaseUrl: process.env.DATABASE_URL });
-		const user = await getPool().query<{ id: string; password_hash: string }>(
+		await migrateSurrealToPg({ input: backup, databaseUrl: process.env.MIGRATION_DATABASE_URL?.trim() || process.env.DATABASE_URL });
+		const user = await getAuthPool().query<{ id: string; password_hash: string }>(
 			`SELECT id, password_hash FROM users WHERE email = 'password-user@example.com'`
 		);
 		expect(user.rows[0]?.password_hash).toBe('scrypt$original$hash');
 		const userId = user.rows[0]!.id;
 		const changedHash = 'scrypt$existing$password$must$stay';
-		await getPool().query('UPDATE users SET password_hash = $1 WHERE id = $2', [
+		await getAuthPool().query('UPDATE users SET password_hash = $1 WHERE id = $2', [
 			changedHash,
 			userId
 		]);
 
-		await migrateSurrealToPg({ input: backup, databaseUrl: process.env.DATABASE_URL });
-		const afterRerun = await getPool().query<{ password_hash: string }>(
+		await migrateSurrealToPg({ input: backup, databaseUrl: process.env.MIGRATION_DATABASE_URL?.trim() || process.env.DATABASE_URL });
+		const afterRerun = await getAuthPool().query<{ password_hash: string }>(
 			'SELECT password_hash FROM users WHERE id = $1',
 			[userId]
 		);
@@ -475,7 +475,7 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch A: migration safety and reconci
 		await expect(
 			migrateSurrealToPg({
 				input: minimalBackup(slug),
-				databaseUrl: process.env.DATABASE_URL,
+				databaseUrl: process.env.MIGRATION_DATABASE_URL?.trim() || process.env.DATABASE_URL,
 				reportPath: missingParentReport
 			})
 		).rejects.toThrow();
@@ -488,7 +488,7 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch A: migration safety and reconci
 		const malformedPath = path.join(tempDir, 'malformed.json');
 		await writeFile(malformedPath, '{ not valid json', 'utf8');
 		await expect(
-			migrateSurrealToPg({ inputPath: malformedPath, databaseUrl: process.env.DATABASE_URL })
+			migrateSurrealToPg({ inputPath: malformedPath, databaseUrl: process.env.MIGRATION_DATABASE_URL?.trim() || process.env.DATABASE_URL })
 		).rejects.toThrow();
 		const workspaces = await getPool().query<{ count: number }>(
 			'SELECT count(*)::int AS count FROM workspaces'
@@ -502,7 +502,7 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch A: migration safety and reconci
 		const reportPath = path.join(tempDir, 'report.json');
 		const report = await migrateSurrealToPg({
 			input: minimalBackup(slug),
-			databaseUrl: process.env.DATABASE_URL,
+			databaseUrl: process.env.MIGRATION_DATABASE_URL?.trim() || process.env.DATABASE_URL,
 			reportPath
 		});
 		const written = JSON.parse(await (await import('node:fs/promises')).readFile(reportPath, 'utf8'));

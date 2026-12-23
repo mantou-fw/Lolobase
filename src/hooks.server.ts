@@ -3,8 +3,21 @@ import type { Handle } from '@sveltejs/kit/hooks';
 import { AUTH_COOKIE_NAME } from '#lib/server/security/auth-guard.js';
 import { WORKSPACE_COOKIE_NAME } from '#lib/server/security/workspace-context.js';
 import { verifyNativeAccessToken } from '#lib/server/services/auth.service.js';
-import { PUBLIC_DOCS_HTML_CACHE_CONTROL } from '#lib/server/services/public-docs.service.js';
+import { resolvePublicDocsHtmlCacheControl } from '#lib/server/services/public-docs.service.js';
+import { runWithRequestCache } from '#lib/server/cache/request-cache.js';
 import { resolveActiveWorkspaceMembership } from '#lib/server/repositories/membership.repo.js';
+import { findPublicUserById } from '#lib/server/repositories/user.repo.js';
+import { getBetterAuth } from '#lib/server/auth.js';
+import { getAssetStorageCspOrigins } from '#lib/server/storage/object-store.js';
+import { runWithTenantContext } from '#lib/server/db/tenant-context.js';
+import { withTx } from '#lib/server/db/client.js';
+import { resolveTenantContext } from '#lib/server/repositories/tenant-resolver.js';
+import { buildNotModifiedHeaders, etagMatches } from '#lib/server/security/http-cache.js';
+
+function hasBetterAuthCookie(cookieHeader: string | null): boolean {
+	if (!cookieHeader) return false;
+	return /(?:^|;\s*)(?:__Secure-)?better-auth\.session_token=/.test(cookieHeader);
+}
 
 const PUBLIC_EXACT_PATHS = new Set([
 	'/_auth',
@@ -34,57 +47,229 @@ function isApiRoute(pathname: string): boolean {
 	return pathname === '/_api' || pathname.startsWith(API_PREFIX);
 }
 
+function isAuthApiRoute(pathname: string): boolean {
+	return pathname.startsWith('/_api/auth');
+}
+
 function buildSafeRedirectTarget(pathname: string, search: string): string {
 	const combined = `${pathname}${search}`;
 	if (!combined.startsWith('/') || combined.startsWith('//')) return '/';
 	return combined;
 }
 
+function notFoundResponse(): Response {
+	return new Response('Not found', {
+		status: 404,
+		headers: {
+			'Content-Type': 'text/plain; charset=utf-8',
+			'Cache-Control': 'no-store',
+			Vary: 'Cookie',
+			'X-Content-Type-Options': 'nosniff'
+		}
+	});
+}
+
+function appendCookieVary(headers: Headers): void {
+	const existing = headers.get('vary');
+	if (!existing) {
+		headers.set('Vary', 'Cookie');
+		return;
+	}
+	const entries = existing.split(',').map((entry) => entry.trim().toLowerCase());
+	if (!entries.includes('cookie')) headers.set('Vary', `${existing}, Cookie`);
+}
+
+function buildStorageHtmlCsp(origins: readonly string[]): string {
+	const storageOrigins = origins.join(' ');
+	return [
+		"default-src 'self'",
+		"script-src 'self'",
+		"style-src 'self' 'unsafe-inline'",
+		`img-src 'self' data: blob: ${storageOrigins}`,
+		`media-src 'self' data: blob: ${storageOrigins}`,
+		`connect-src 'self' ${storageOrigins}`,
+		"font-src 'self' data:",
+		"object-src 'none'",
+		"base-uri 'self'",
+		"frame-ancestors 'self'"
+	].join('; ');
+}
+
 export const handle: Handle = async ({ event, resolve }) => {
-	const token = event.cookies.get(AUTH_COOKIE_NAME);
-	const user = await verifyNativeAccessToken(token);
-	const rawWorkspaceCookie = event.cookies.get(WORKSPACE_COOKIE_NAME);
-	const membership = user
-		? await resolveActiveWorkspaceMembership(user.id, rawWorkspaceCookie)
-		: null;
-
-	event.locals.user = user;
-	// Workspace-scoped membership role is authoritative (never users.role).
-	event.locals.role = membership?.role ?? null;
-	event.locals.workspaceSlug = membership?.workspaceSlug ?? null;
-
-	if (!user && !isPublicPath(event.url.pathname) && !isApiRoute(event.url.pathname)) {
-		const target = buildSafeRedirectTarget(event.url.pathname, event.url.search);
-		const query =
-			target === '/'
-				? 'mode=signup'
-				: `mode=signup&redirect=${encodeURIComponent(target)}`;
-		redirect(303, `/_auth?${query}`);
+	const pathname = event.url.pathname;
+	// Health probes are unauthenticated and must work even while dependencies
+	// are still warming up; never add DB round-trips or redirects here.
+	if (pathname === '/_health') {
+		return runWithRequestCache(() => resolve(event));
 	}
 
-	const response = await resolve(event);
-	const pathname = event.url.pathname;
+	const request = (event as { request?: Request }).request;
+	const hostHeader = request?.headers?.get('host') ?? null;
+	let requestHostname = event.url.hostname;
+	if (hostHeader) {
+		const trimmed = hostHeader.trim();
+		if (trimmed.startsWith('[')) {
+			const end = trimmed.indexOf(']');
+			requestHostname = end > 0 ? trimmed.slice(0, end + 1) : trimmed;
+		} else if (trimmed) {
+			requestHostname = trimmed.split(':')[0] || requestHostname;
+		}
+	}
+	// Host/URL tenant resolution (E16.3). Unknown hosts fall back to the
+	// default organization for single-tenant self-host compatibility. This also
+	// triggers lazy bootstrap before any auth-pool configuration is needed.
+	const org = await resolveTenantContext({ hostname: requestHostname });
+	const tenantContext = { orgId: org.orgId, source: org.source };
+	const cookieHeader = request?.headers?.get('cookie') ?? null;
+	const token = event.cookies.get(AUTH_COOKIE_NAME);
+	const hasBetterAuth = hasBetterAuthCookie(cookieHeader);
+	let resolvedUser = await verifyNativeAccessToken(token);
+	if (!resolvedUser && hasBetterAuth && request) {
+		try {
+			const session = await getBetterAuth().api.getSession({
+				headers: request.headers
+			});
+			if (session?.user?.id) {
+				resolvedUser = await findPublicUserById(session.user.id);
+			}
+		} catch {
+			// Invalid/expired Better Auth cookie: stay anonymous.
+		}
+	}
+	const rawWorkspaceCookie = event.cookies.get(WORKSPACE_COOKIE_NAME);
+
+	let response: Response;
+	try {
+		response = await runWithTenantContext(tenantContext, () =>
+			withTx(async () => {
+				let user = resolvedUser;
+				if (!user && token) {
+					// Sessions created under the resolved org (non-default) are visible here.
+					user = await verifyNativeAccessToken(token);
+				}
+				if (!user && hasBetterAuth && request) {
+					try {
+						const session = await getBetterAuth().api.getSession({
+							headers: request.headers
+						});
+						if (session?.user?.id) {
+							user = await findPublicUserById(session.user.id);
+						}
+					} catch {
+						// Invalid/expired Better Auth cookie: stay anonymous.
+					}
+				}
+				const membership = user
+					? await resolveActiveWorkspaceMembership(user.id, rawWorkspaceCookie)
+					: null;
+
+				event.locals.user = user;
+				// Workspace-scoped membership role is authoritative (never users.role).
+				event.locals.role = membership?.role ?? null;
+				event.locals.workspaceSlug = membership?.workspaceSlug ?? null;
+
+				const publicPath = isPublicPath(pathname);
+				const apiRoute = isApiRoute(pathname);
+				const authApiRoute = isAuthApiRoute(pathname);
+				const hasCredentials = Boolean(token || hasBetterAuth);
+				if (!user && !publicPath && !apiRoute) {
+					if (hasCredentials) return notFoundResponse();
+					const target = buildSafeRedirectTarget(pathname, event.url.search ?? '');
+					const query =
+						target === '/'
+							? 'mode=signup'
+							: `mode=signup&redirect=${encodeURIComponent(target)}`;
+					redirect(303, `/_auth?${query}`);
+				}
+				// Cross-org authenticated probes for non-public pages/APIs/assets
+				// resolve to a uniform 404 (AMB-2 / AC-E16); public docs under /w/*
+				// and public text endpoints remain readable as public docs.
+				if (user && !membership && !publicPath && !authApiRoute) {
+					return notFoundResponse();
+				}
+
+				return runWithRequestCache(() => resolve(event));
+			})
+		);
+	} catch (thrown) {
+		// SvelteKit redirect/error objects are thrown intentionally; let them through.
+		throw thrown;
+	}
+
+	const headers = new Headers(response.headers);
+	const isAuthenticated = Boolean(event.locals.user);
 	const isDocsHtmlRoute =
 		(pathname === '/w' || pathname.startsWith('/w/')) &&
 		!pathname.endsWith('.md') &&
 		!pathname.includes('/_assets/') &&
 		!/\/_api(?:\/|$)/.test(pathname);
-	if (isDocsHtmlRoute) {
-		const headers = new Headers(response.headers);
-		if (event.locals.user) {
-			headers.set('Cache-Control', 'private, no-store');
-			headers.set('Vary', 'Cookie');
+	const isPublicTextRoute =
+		pathname.endsWith('.md') ||
+		pathname === '/llms.txt' ||
+		pathname === '/llms-full.txt' ||
+		pathname === '/sitemap.xml' ||
+		pathname === '/skill.md';
+	const isPublicAssetRoute = pathname.startsWith('/w/') && pathname.includes('/_assets/');
+	const isDualPublicRoute =
+		isDocsHtmlRoute || isPublicTextRoute || isPublicAssetRoute;
+
+	if (isAuthenticated) {
+		// AMB-3 strict reading: any authenticated request is private, no-store
+		// and never shares browser/proxy/shared caches.
+		headers.set('Cache-Control', 'private, no-store');
+		if (isDualPublicRoute) appendCookieVary(headers);
+	} else if (isDocsHtmlRoute) {
+		if (response.status === 304) {
+			appendCookieVary(headers);
 		} else if (response.status >= 300) {
 			headers.set('Cache-Control', 'no-store');
-			headers.set('Vary', 'Cookie');
+			appendCookieVary(headers);
 		} else if (response.status === 200) {
-			headers.set('Cache-Control', PUBLIC_DOCS_HTML_CACHE_CONTROL);
+			headers.set('Cache-Control', resolvePublicDocsHtmlCacheControl());
+			appendCookieVary(headers);
 		}
-		return new Response(response.body, {
-			status: response.status,
-			statusText: response.statusText,
-			headers
-		});
+	} else if (isPublicAssetRoute || isPublicTextRoute) {
+		if (response.status === 304) {
+			appendCookieVary(headers);
+		} else if (response.status >= 300) {
+			headers.set('Cache-Control', 'no-store');
+			appendCookieVary(headers);
+		} else {
+			appendCookieVary(headers);
+		}
+	} else if (response.status >= 300 && pathname.startsWith('/_api/')) {
+		headers.set('Cache-Control', 'no-store');
 	}
-	return response;
+
+	if (!isAuthenticated) {
+		const etag = headers.get('etag');
+		const ifNoneMatch = request?.headers?.get('if-none-match');
+		const method = (request?.method ?? 'GET').toUpperCase();
+		if (
+			response.status === 200 &&
+			(method === 'GET' || method === 'HEAD') &&
+			etag &&
+			etagMatches(ifNoneMatch, etag)
+		) {
+			return new Response(null, {
+				status: 304,
+				headers: buildNotModifiedHeaders(headers)
+			});
+		}
+	}
+
+	const storageOrigins = getAssetStorageCspOrigins();
+	if (
+		storageOrigins.length > 0 &&
+		(isDocsHtmlRoute ||
+			(headers.get('content-type') ?? '').toLowerCase().includes('text/html'))
+	) {
+		headers.set('Content-Security-Policy', buildStorageHtmlCsp(storageOrigins));
+	}
+
+	return new Response(response.body, {
+		status: response.status,
+		statusText: response.statusText,
+		headers
+	});
 };

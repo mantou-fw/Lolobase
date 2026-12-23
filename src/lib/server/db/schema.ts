@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+	bigint,
 	boolean,
 	customType,
 	date,
@@ -40,8 +41,12 @@ export type PageStatus = 'published' | 'draft';
 export type PageVisibility = 'public' | 'workspace' | 'private';
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected';
 export type DocsEventType = 'copy_markdown' | 'mcp_tool_call';
+export type EventActorKind = 'human' | 'ai_agent' | 'bot' | 'system';
 export type ReaderEscalationStatus = 'open' | 'triaged' | 'closed';
 export type GitHubDeliveryStatus = 'processing' | 'completed' | 'failed';
+export type WorkspaceSourceOfTruth = 'database' | 'git';
+export type AssetStorageDriver = 'local' | 's3';
+export type AssetLifecycleStatus = 'pending' | 'ready' | 'deleting' | 'failed';
 
 export interface PageFrontmatter {
 	[key: string]: unknown;
@@ -78,10 +83,30 @@ const tsvector = customType<{ data: string; driverData: string }>({
 const timestampWithTimezone = (name: string) =>
 	timestamp(name, { withTimezone: true, mode: 'date' });
 
+/** Better Auth organization (tenant root). */
+export const organizations = pgTable(
+	'organizations',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		name: text('name').notNull(),
+		slug: text('slug').notNull(),
+		logo: text('logo'),
+		metadata: text('metadata'),
+		/** Monotonic permission-revision counter (E18 cache invalidation). */
+		permissionRevision: bigint('permission_revision', { mode: 'number' }).notNull().default(1),
+		createdAt: timestampWithTimezone('created_at').notNull().defaultNow(),
+		updatedAt: timestampWithTimezone('updated_at').notNull().defaultNow()
+	},
+	(t) => [uniqueIndex('organizations_slug_unique').on(t.slug)]
+);
+
 export const workspaces = pgTable(
 	'workspaces',
 	{
 		id: uuid('id').primaryKey().defaultRandom(),
+		organizationId: uuid('organization_id')
+			.notNull()
+			.references(() => organizations.id, { onDelete: 'cascade' }),
 		slug: text('slug').notNull(),
 		name: text('name').notNull(),
 		description: text('description').notNull().default(''),
@@ -90,13 +115,21 @@ export const workspaces = pgTable(
 		showDraftsInSidebar: boolean('show_drafts_in_sidebar').notNull().default(true),
 		requireApprovalForEdits: boolean('require_approval_for_edits').notNull().default(false),
 		isDefault: boolean('is_default').notNull().default(false),
+		/** Monotonic content revision bumped in-transaction on public content mutations. */
+		contentRevision: bigint('content_revision', { mode: 'number' }).notNull().default(1),
+		/** Exclusive content source of truth (D-20261223-04). */
+		sourceOfTruth: text('source_of_truth')
+			.$type<WorkspaceSourceOfTruth>()
+			.notNull()
+			.default('database'),
 		/** Validated public docs manifest (docs.json content) for this workspace. */
 		docsManifest: jsonb('docs_manifest').$type<Record<string, unknown>>().notNull().default({}),
 		createdAt: timestampWithTimezone('created_at').notNull().defaultNow(),
 		updatedAt: timestampWithTimezone('updated_at').notNull().defaultNow()
 	},
 	(t) => [
-		uniqueIndex('workspaces_slug_unique').on(t.slug),
+		uniqueIndex('workspaces_organization_slug_unique').on(t.organizationId, t.slug),
+		index('workspaces_organization_idx').on(t.organizationId),
 		index('workspaces_is_default_idx').on(t.isDefault)
 	]
 );
@@ -112,12 +145,120 @@ export const users = pgTable(
 		role: text('role').notNull().default('editor'),
 		passwordHash: text('password_hash').notNull().default(''),
 		avatarColor: text('avatar_color').notNull().default('#6366f1'),
+		/** Better Auth user fields. */
+		emailVerified: boolean('email_verified').notNull().default(false),
+		image: text('image'),
 		createdAt: timestampWithTimezone('created_at').notNull().defaultNow(),
 		updatedAt: timestampWithTimezone('updated_at').notNull().defaultNow()
 	},
 	(t) => [
 		uniqueIndex('users_email_unique').on(t.email),
 		index('users_role_idx').on(t.role)
+	]
+);
+
+/** Better Auth credential / OAuth account rows. */
+export const accounts = pgTable(
+	'account',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		accountId: text('account_id').notNull(),
+		providerId: text('provider_id').notNull(),
+		userId: uuid('user_id')
+			.notNull()
+			.references(() => users.id, { onDelete: 'cascade' }),
+		accessToken: text('access_token'),
+		refreshToken: text('refresh_token'),
+		idToken: text('id_token'),
+		accessTokenExpiresAt: timestampWithTimezone('access_token_expires_at'),
+		refreshTokenExpiresAt: timestampWithTimezone('refresh_token_expires_at'),
+		scope: text('scope'),
+		password: text('password'),
+		createdAt: timestampWithTimezone('created_at').notNull().defaultNow(),
+		updatedAt: timestampWithTimezone('updated_at').notNull().defaultNow()
+	},
+	(t) => [
+		uniqueIndex('account_provider_account_unique').on(t.providerId, t.accountId),
+		index('account_user_idx').on(t.userId)
+	]
+);
+
+/** Better Auth browser sessions (separate from legacy native API token table `sessions`). */
+export const authSessions = pgTable(
+	'session',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		expiresAt: timestampWithTimezone('expires_at').notNull(),
+		token: text('token').notNull(),
+		createdAt: timestampWithTimezone('created_at').notNull().defaultNow(),
+		updatedAt: timestampWithTimezone('updated_at').notNull().defaultNow(),
+		ipAddress: text('ip_address'),
+		userAgent: text('user_agent'),
+		userId: uuid('user_id')
+			.notNull()
+			.references(() => users.id, { onDelete: 'cascade' }),
+		activeOrganizationId: uuid('active_organization_id')
+	},
+	(t) => [
+		uniqueIndex('session_token_unique').on(t.token),
+		index('session_user_idx').on(t.userId),
+		index('session_expires_idx').on(t.expiresAt)
+	]
+);
+
+export const verifications = pgTable(
+	'verification',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		identifier: text('identifier').notNull(),
+		value: text('value').notNull(),
+		expiresAt: timestampWithTimezone('expires_at').notNull(),
+		createdAt: timestampWithTimezone('created_at').notNull().defaultNow(),
+		updatedAt: timestampWithTimezone('updated_at').notNull().defaultNow()
+	},
+	(t) => [index('verification_identifier_idx').on(t.identifier)]
+);
+
+/** Better Auth organization plugin member rows (organization-level; workspace_members remains workspace RBAC). */
+export const organizationMembers = pgTable(
+	'member',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		organizationId: uuid('organization_id')
+			.notNull()
+			.references(() => organizations.id, { onDelete: 'cascade' }),
+		userId: uuid('user_id')
+			.notNull()
+			.references(() => users.id, { onDelete: 'cascade' }),
+		role: text('role').notNull().default('member'),
+		createdAt: timestampWithTimezone('created_at').notNull().defaultNow()
+	},
+	(t) => [
+		uniqueIndex('member_organization_user_unique').on(t.organizationId, t.userId),
+		index('member_organization_idx').on(t.organizationId),
+		index('member_user_idx').on(t.userId)
+	]
+);
+
+export const invitations = pgTable(
+	'invitation',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		organizationId: uuid('organization_id')
+			.notNull()
+			.references(() => organizations.id, { onDelete: 'cascade' }),
+		email: text('email').notNull(),
+		role: text('role').notNull().default('member'),
+		status: text('status').notNull().default('pending'),
+		expiresAt: timestampWithTimezone('expires_at'),
+		createdAt: timestampWithTimezone('created_at').notNull().defaultNow(),
+		inviterId: uuid('inviter_id')
+			.notNull()
+			.references(() => users.id, { onDelete: 'cascade' })
+	},
+	(t) => [
+		index('invitation_organization_idx').on(t.organizationId),
+		index('invitation_email_idx').on(t.email)
 	]
 );
 
@@ -189,6 +330,7 @@ export const sessions = pgTable(
 		lastSeenAt: timestampWithTimezone('last_seen_at').notNull().defaultNow(),
 		userAgent: text('user_agent').notNull().default(''),
 		ipAddress: text('ip_address').notNull().default(''),
+		legacySession: boolean('legacy_session').notNull().default(true),
 		createdAt: timestampWithTimezone('created_at').notNull().defaultNow()
 	},
 	(t) => [
@@ -244,6 +386,10 @@ export const pages = pgTable(
 		workspaceId: uuid('workspace_id')
 			.notNull()
 			.references(() => workspaces.id, { onDelete: 'cascade' }),
+		organizationId: uuid('organization_id')
+			.notNull()
+			.default(sql`NULL::uuid`)
+			.references(() => organizations.id, { onDelete: 'cascade' }),
 		folderId: uuid('folder_id').references(() => folders.id, { onDelete: 'set null' }),
 		slug: text('slug').notNull(),
 		title: text('title').notNull(),
@@ -463,17 +609,31 @@ export const assets = pgTable(
 		workspaceId: uuid('workspace_id')
 			.notNull()
 			.references(() => workspaces.id, { onDelete: 'cascade' }),
+		organizationId: uuid('organization_id')
+			.notNull()
+			.default(sql`NULL::uuid`)
+			.references(() => organizations.id, { onDelete: 'cascade' }),
 		fileName: text('file_name').notNull(),
 		storedName: text('stored_name').notNull(),
 		mimeType: text('mime_type').notNull(),
 		kind: text('kind').notNull(),
 		sizeBytes: integer('size_bytes').notNull().default(0),
+		/** ObjectStore driver and formal/temporary object key. */
+		driver: text('driver').$type<AssetStorageDriver>().notNull().default('local'),
+		objectKey: text('object_key').notNull().default(''),
+		status: text('status').$type<AssetLifecycleStatus>().notNull().default('ready'),
+		sha256: text('sha256'),
+		etag: text('etag'),
+		readyAt: timestampWithTimezone('ready_at'),
 		uploadedBy: uuid('uploaded_by').references(() => users.id, { onDelete: 'set null' }),
 		createdAt: timestampWithTimezone('created_at').notNull().defaultNow()
 	},
 	(t) => [
 		uniqueIndex('assets_stored_name_unique').on(t.storedName),
-		index('assets_workspace_idx').on(t.workspaceId)
+		index('assets_workspace_idx').on(t.workspaceId),
+		index('assets_status_idx').on(t.status),
+		index('assets_workspace_status_idx').on(t.workspaceId, t.status),
+		index('assets_driver_object_key_idx').on(t.driver, t.objectKey)
 	]
 );
 
@@ -739,6 +899,43 @@ export const docsEvents = pgTable(
 	]
 );
 
+/**
+ * Unified append-only analytics/audit events (F4). Never stores raw client IP
+ * addresses; tenant isolation is enforced via organization_id + RLS.
+ */
+export const events = pgTable(
+	'events',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		organizationId: uuid('organization_id')
+			.notNull()
+			.references(() => organizations.id, { onDelete: 'cascade' }),
+		workspaceId: uuid('workspace_id').references(() => workspaces.id, {
+			onDelete: 'cascade'
+		}),
+		type: text('type').notNull(),
+		actorKind: text('actor_kind').$type<EventActorKind>().notNull().default('system'),
+		actorId: text('actor_id'),
+		path: text('path').notNull().default(''),
+		meta: jsonb('meta').$type<Record<string, unknown>>().notNull().default({}),
+		createdAt: timestampWithTimezone('created_at').notNull().defaultNow()
+	},
+	(t) => [
+		index('events_org_workspace_type_created_idx').on(
+			t.organizationId,
+			t.workspaceId,
+			t.type,
+			t.createdAt
+		),
+		index('events_org_workspace_created_idx').on(
+			t.organizationId,
+			t.workspaceId,
+			t.createdAt
+		),
+		index('events_org_created_idx').on(t.organizationId, t.createdAt)
+	]
+);
+
 export const githubSyncState = pgTable(
 	'github_sync_state',
 	{
@@ -823,6 +1020,7 @@ export const searchAnalytics = pgTable(
 	]
 );
 
+export type OrganizationRow = typeof organizations.$inferSelect;
 export type WorkspaceRow = typeof workspaces.$inferSelect;
 export type NewWorkspaceRow = typeof workspaces.$inferInsert;
 export type UserRow = typeof users.$inferSelect;
@@ -851,6 +1049,7 @@ export type DocChunkRow = typeof docChunks.$inferSelect;
 export type SearchAnalyticsRow = typeof searchAnalytics.$inferSelect;
 export type ReaderEscalationRow = typeof readerEscalations.$inferSelect;
 export type DocsEventRow = typeof docsEvents.$inferSelect;
+export type EventRow = typeof events.$inferSelect;
 export type GitHubSyncStateRow = typeof githubSyncState.$inferSelect;
 export type GitHubSyncCommitRow = typeof githubSyncCommits.$inferSelect;
 export type GitHubWebhookDeliveryRow = typeof githubWebhookDeliveries.$inferSelect;

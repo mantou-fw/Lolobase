@@ -1,5 +1,5 @@
 import type { BrokenLinkItem, GraphNode, KnowledgeGraph } from '../../domain/graph/graph.types.js';
-import { canViewPage } from '../../domain/page/page-access.js';
+import { canRead, canViewPage, type Reader } from '../../domain/page/page-access.js';
 import type { RbacRole } from '../../domain/rbac/rbac.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { findBrokenLinksByWorkspace, listAllGraphEdges } from '../repositories/link.repo.js';
@@ -7,14 +7,17 @@ import { findAllPages } from '../repositories/page.repo.js';
 
 export async function buildKnowledgeGraph(
 	workspaceId: string = DEFAULT_WORKSPACE_SLUG,
-	role?: RbacRole | null
+	role?: RbacRole | null,
+	reader?: Reader
 ): Promise<KnowledgeGraph> {
 	const [allPages, allEdges, brokenRecords] = await Promise.all([
 		findAllPages(workspaceId),
 		listAllGraphEdges(workspaceId),
 		findBrokenLinksByWorkspace(workspaceId)
 	]);
-	const pages = allPages.filter((page) => canViewPage(role, page));
+	const pages = allPages.filter((page) =>
+		reader ? canRead(reader, page) : canViewPage(role, page)
+	);
 	const existingPaths = new Set(pages.map((page) => page.path));
 	const edges = allEdges.filter(
 		(edge) => existingPaths.has(edge.sourcePath) && existingPaths.has(edge.targetPath)

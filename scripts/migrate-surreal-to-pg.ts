@@ -305,6 +305,12 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 	const ownsPool = !options.pool;
 	const pool = options.pool ?? new Pool({ connectionString: databaseUrl });
 	const client = await pool.connect();
+	// Tenant-scoped tables enforce PostgreSQL RLS; bind the single-tenant target
+	// organization for this migration session (fixed default org id from 0010).
+	await client.query(
+		"SELECT set_config('app.org_id', '00000000-0000-4000-8000-000000000001', false)"
+	);
+	await client.query("SELECT set_config('app.migration', 'on', false)");
 	// Workspace-scoped legacy ids are namespaced by workspace slug; global ids
 	// (workspaces/roles/users) live in a separate map so two workspaces can reuse
 	// the same legacy page/task/note ids without colliding.
@@ -646,11 +652,18 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 		const now = new Date().toISOString();
 		const row = await client.query<{ id: string }>(
 			`INSERT INTO workspaces (
-				id, slug, name, description, icon, home_path,
+				id, organization_id, slug, name, description, icon, home_path,
 				show_drafts_in_sidebar, require_approval_for_edits, is_default,
 				created_at, updated_at
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-			ON CONFLICT (slug) DO UPDATE SET
+			) VALUES (
+				$1,
+				coalesce(
+					(SELECT id FROM organizations WHERE slug = $12 ORDER BY created_at LIMIT 1),
+					'00000000-0000-4000-8000-000000000001'
+				),
+				$2,$3,$4,$5,$6,$7,$8,$9,$10,$11
+			)
+			ON CONFLICT (organization_id, slug) DO UPDATE SET
 				name = EXCLUDED.name,
 				description = EXCLUDED.description,
 				icon = EXCLUDED.icon,
@@ -671,7 +684,8 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 				asBoolean(field(record, 'requireApprovalForEdits', 'require_approval_for_edits'), false),
 				asBoolean(field(record, 'isDefault', 'is_default'), false),
 				asIso(field(record, 'createdAt', 'created_at'), now),
-				asIso(field(record, 'updatedAt', 'updated_at'), now)
+				asIso(field(record, 'updatedAt', 'updated_at'), now),
+				'default'
 			]
 		);
 		const actualId = row.rows[0].id;
@@ -966,6 +980,14 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 				 VALUES ($1,$2,$3,$4,$5,$5,$5)
 				 ON CONFLICT (workspace_id, user_id) DO UPDATE SET role_id = EXCLUDED.role_id, updated_at = EXCLUDED.updated_at`,
 				[stableUuid(`workspace_members:${userWorkspace}:${actualId}`), userWorkspace, actualId, roleId, now]
+			);
+			// Two-layer authorization requires an explicit active Better Auth
+			// organization member row in addition to workspace_members.
+			await client.query(
+				`INSERT INTO member (organization_id, user_id, role)
+				 SELECT o.id, $1, $2 FROM organizations o WHERE o.slug = 'default'
+				 ON CONFLICT (organization_id, user_id) DO NOTHING`,
+				[actualId, roleSlug === 'admin' || roleSlug === 'owner' ? 'owner' : 'member']
 			);
 			incrementImport(userWorkspaceSlug, 'workspace_members');
 		}

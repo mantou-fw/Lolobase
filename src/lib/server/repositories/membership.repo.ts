@@ -4,7 +4,7 @@ import { normalizeSegment } from '../../domain/page/page-path.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { getDb } from '../db/bootstrap.js';
 import { isValidUuid } from '../db/record-id.js';
-import { roles, workspaceMembers, workspaces } from '../db/schema.js';
+import { organizationMembers, roles, workspaceMembers, workspaces } from '../db/schema.js';
 import { mapRoleRowToRbacRole } from './rbac.repo.js';
 import type { WorkspaceExecutor } from './workspace-scope.js';
 
@@ -33,6 +33,13 @@ async function selectMemberships(
 		})
 		.from(workspaceMembers)
 		.innerJoin(workspaces, eq(workspaceMembers.workspaceId, workspaces.id))
+		.innerJoin(
+			organizationMembers,
+			and(
+				eq(organizationMembers.organizationId, workspaces.organizationId),
+				eq(organizationMembers.userId, userId)
+			)
+		)
 		.innerJoin(roles, eq(workspaceMembers.roleId, roles.id))
 		.where(eq(workspaceMembers.userId, userId))
 		.orderBy(desc(workspaces.isDefault), asc(workspaceMembers.joinedAt));
@@ -69,6 +76,13 @@ export async function findUserWorkspaceMembership(
 		})
 		.from(workspaceMembers)
 		.innerJoin(workspaces, eq(workspaceMembers.workspaceId, workspaces.id))
+		.innerJoin(
+			organizationMembers,
+			and(
+				eq(organizationMembers.organizationId, workspaces.organizationId),
+				eq(organizationMembers.userId, userId)
+			)
+		)
 		.innerJoin(roles, eq(workspaceMembers.roleId, roles.id))
 		.where(and(eq(workspaceMembers.userId, userId), eq(workspaces.slug, slug)))
 		.limit(1);

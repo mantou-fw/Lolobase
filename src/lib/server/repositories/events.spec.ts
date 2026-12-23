@@ -1,0 +1,130 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { getPool } from '../db/client.js';
+import { runWithTenantContext } from '../db/tenant-context.js';
+import {
+	closeTestDatabase,
+	hasTestDatabaseUrl,
+	loadTestEnv,
+	resetTestDatabase
+} from '../db/test-helpers.js';
+import { DEFAULT_ORGANIZATION_ID } from './organization.repo.js';
+import { recordEvent, listEvents } from './events.repo.js';
+import { recordMcpToolCall } from '../services/analytics.service.js';
+import { recordSearchAnalytics } from './search.repo.js';
+import { insertReaderEscalation } from './reader.repo.js';
+
+loadTestEnv();
+
+describe.skipIf(!hasTestDatabaseUrl())('F4 unified events table', () => {
+	beforeAll(async () => {
+		await resetTestDatabase();
+	});
+
+	afterAll(async () => {
+		await closeTestDatabase();
+	});
+
+	it('records unified events from tracked actions without raw IP and keeps legacy docs_events', async () => {
+		const search = await recordSearchAnalytics({
+			workspaceId: 'default',
+			query: 'lolobase',
+			scope: 'all',
+			resultCount: 2,
+			zeroResult: false,
+			durationMs: 12
+		});
+		expect(search).not.toBeNull();
+		await recordMcpToolCall({
+			workspaceSlug: 'default',
+			toolName: 'search_docs',
+			success: true,
+			durationMs: 25
+		});
+		await insertReaderEscalation({
+			workspaceId: 'default',
+			question: 'How do I deploy?',
+			pagePath: 'home',
+			pageUrl: '/w/default/home',
+			contact: 'user@example.com'
+		});
+		await recordEvent({
+			workspaceSlug: 'default',
+			type: 'copy_markdown',
+			actorKind: 'human',
+			actorId: '00000000-0000-4000-8000-000000000001',
+			path: 'home',
+			meta: { ip: '203.0.113.10', ip_address: '203.0.113.11', rawIp: '203.0.113.12', safe: 'ok' }
+		});
+
+		const rows = await getPool().query<{
+			organization_id: string;
+			workspace_id: string;
+			type: string;
+			actor_kind: string;
+			path: string;
+			meta: Record<string, unknown>;
+		}>(
+			`SELECT organization_id, workspace_id, type, actor_kind, path, meta
+			 FROM events ORDER BY created_at, type`
+		);
+		const types = rows.rows.map((row) => row.type);
+		expect(types).toEqual(expect.arrayContaining(['search', 'mcp_tool_call', 'reader_escalation', 'copy_markdown']));
+		expect(rows.rows.every((row) => row.organization_id === DEFAULT_ORGANIZATION_ID)).toBe(true);
+		expect(rows.rows.every((row) => Boolean(row.workspace_id))).toBe(true);
+		expect(rows.rows.find((row) => row.type === 'mcp_tool_call')?.actor_kind).toBe('ai_agent');
+		expect(rows.rows.find((row) => row.type === 'search')?.actor_kind).toBe('system');
+		expect(rows.rows.find((row) => row.type === 'reader_escalation')?.actor_kind).toBe('human');
+
+		const copyMeta = rows.rows.find((row) => row.type === 'copy_markdown')?.meta ?? {};
+		expect(copyMeta.safe).toBe('ok');
+		expect(JSON.stringify(copyMeta)).not.toContain('203.0.113');
+
+		const legacy = await getPool().query<{ count: number }>(
+			`SELECT count(*)::int AS count FROM docs_events`
+		);
+		expect(legacy.rows[0]?.count).toBeGreaterThanOrEqual(1);
+
+		const listed = await listEvents({ workspaceSlug: 'default', type: 'copy_markdown' });
+		expect(listed.length).toBe(1);
+		expect(listed[0]?.path).toBe('home');
+	});
+
+	it('has composite indexes, RLS policy, and idempotent legacy backfill', async () => {
+		const indexes = await getPool().query<{ indexname: string }>(
+			`SELECT indexname FROM pg_indexes
+			 WHERE schemaname = 'public' AND tablename = 'events'`
+		);
+		const names = indexes.rows.map((row) => row.indexname);
+		expect(names).toContain('events_org_workspace_type_created_idx');
+		expect(names).toContain('events_org_workspace_created_idx');
+
+		const rls = await getPool().query<{ relrowsecurity: boolean; relforcerowsecurity: boolean }>(
+			`SELECT c.relrowsecurity, c.relforcerowsecurity
+			 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+			 WHERE n.nspname = 'public' AND c.relname = 'events'`
+		);
+		expect(rls.rows[0]).toEqual({ relrowsecurity: true, relforcerowsecurity: true });
+
+		const orgId = '00000000-0000-4000-8000-0000000000e4';
+		await getPool().query(`INSERT INTO organizations (id, name, slug) VALUES ($1, 'Events Org', 'events-org')`, [orgId]);
+		const ws = await getPool().query<{ id: string }>(
+			`SELECT id FROM workspaces WHERE slug = 'default' LIMIT 1`
+		);
+		await runWithTenantContext({ orgId }, () =>
+			recordEvent({
+				organizationId: orgId,
+				workspaceId: undefined,
+				type: 'system_event',
+				actorKind: 'system',
+				meta: {}
+			})
+		);
+		// RLS hides the event from the default-org session.
+		const visible = await getPool().query(
+			`SELECT id FROM events WHERE organization_id = $1`,
+			[orgId]
+		);
+		expect(visible.rows).toHaveLength(0);
+		expect(ws.rows[0]?.id).toBeTruthy();
+	});
+});

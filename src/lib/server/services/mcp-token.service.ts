@@ -19,6 +19,8 @@ import {
 import { findUserWorkspaceMembership } from '../repositories/membership.repo.js';
 import { findPublicUserById } from '../repositories/user.repo.js';
 import { findWorkspaceBySlug } from '../repositories/workspace.repo.js';
+import { withTx } from '../db/client.js';
+import { runWithTenantContext } from '../db/tenant-context.js';
 
 export interface McpActorInput {
 	id: string;
@@ -32,11 +34,13 @@ export interface AuthenticatedMcpContext {
 	user: PublicUser;
 	role: RbacRole;
 	workspaceId: string;
+	/** Owning organization UUID; used for tenant-scoped MCP queries. */
+	organizationId: string;
 }
 
 export interface McpAuthFailure {
 	ok: false;
-	status: 401 | 403;
+	status: 401;
 	message: string;
 }
 
@@ -179,35 +183,52 @@ export async function authenticateMcpBearerToken(
 		return { ok: false, status: 401, message: 'MCP token has expired' };
 	}
 
-	const user = await findPublicUserById(row.ownerId);
-	if (!user) {
-		return { ok: false, status: 401, message: 'Token owner account no longer exists' };
+	const organizationId = row.organizationId ?? '';
+	if (!organizationId) {
+		return { ok: false, status: 401, message: 'Invalid MCP token' };
 	}
+	return runWithTenantContext({ orgId: organizationId, source: 'session' }, () =>
+		withTx(async () => {
+			const user = await findPublicUserById(row.ownerId);
+			if (!user) {
+				return {
+					ok: false as const,
+					status: 401 as const,
+					message: 'Token owner account no longer exists'
+				};
+			}
 
-	// Token execution is bound to the token's workspace and requires the owner
-	// to still hold a membership with mcp:use there.
-	const membership = await findUserWorkspaceMembership(row.ownerId, row.workspaceId);
-	if (!membership) {
-		return {
-			ok: false,
-			status: 403,
-			message: 'Token owner is no longer a member of the token workspace'
-		};
-	}
-	const role = membership.role;
-	if (!hasPermission(role, 'mcp:use')) {
-		return { ok: false, status: 403, message: 'Token owner lacks mcp:use permission' };
-	}
+			// Token execution is bound to the token's workspace and requires the owner
+			// to still hold an active org member + workspace membership with mcp:use.
+			const membership = await findUserWorkspaceMembership(row.ownerId, row.workspaceId);
+			if (!membership) {
+				return {
+					ok: false as const,
+					status: 401 as const,
+					message: 'Token owner is no longer a member of the token workspace'
+				};
+			}
+			const role = membership.role;
+			if (!hasPermission(role, 'mcp:use')) {
+				return {
+					ok: false as const,
+					status: 401 as const,
+					message: 'Token owner lacks mcp:use permission'
+				};
+			}
 
-	await touchMcpTokenLastUsed(row.id, row.workspaceId);
+			await touchMcpTokenLastUsed(row.id, row.workspaceId);
 
-	return {
-		ok: true,
-		context: {
-			token: toPublicMcpToken(row),
-			user,
-			role,
-			workspaceId: row.workspaceId
-		}
-	};
+			return {
+				ok: true as const,
+				context: {
+					token: toPublicMcpToken(row),
+					user,
+					role,
+					workspaceId: row.workspaceId,
+					organizationId
+				}
+			};
+		})
+	);
 }

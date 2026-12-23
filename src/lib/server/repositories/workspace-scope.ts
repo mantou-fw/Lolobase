@@ -1,7 +1,7 @@
 import { eq } from 'drizzle-orm';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { getDb } from '../db/bootstrap.js';
-import type { Database, DbTransaction } from '../db/client.js';
+import { getCurrentDb, type Database, type DbTransaction } from '../db/client.js';
 import { workspaces } from '../db/schema.js';
 
 export type WorkspaceExecutor = Database | DbTransaction;
@@ -34,10 +34,18 @@ export async function requireWorkspaceIdBySlug(
 	return workspaceId;
 }
 
+/**
+ * Resolves a workspace and the executor that must be used for its queries.
+ * Inside `withTx()`, both the slug lookup and the returned `db` are bound to
+ * the active transaction connection so tenant-local state is preserved.
+ */
 export async function openWorkspaceScope(
 	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<{ db: Database; workspaceId: string }> {
-	const db = await getDb();
+	// Ensure bootstrap has run outside/inside the caller's transaction, then
+	// always resolve the current transaction-aware executor.
+	await getDb();
+	const db = getCurrentDb();
 	const workspaceId = await requireWorkspaceIdBySlug(db, workspaceSlug);
 	return { db, workspaceId };
 }
@@ -45,7 +53,8 @@ export async function openWorkspaceScope(
 export async function findWorkspaceScope(
 	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<{ db: Database; workspaceId: string | null }> {
-	const db = await getDb();
+	await getDb();
+	const db = getCurrentDb();
 	const workspaceId = await resolveWorkspaceIdBySlug(db, workspaceSlug);
 	return { db, workspaceId };
 }

@@ -8,8 +8,11 @@ import { canAccessPage } from '../../domain/rbac/rbac.policy.js';
 import { getPageDetailByPath, listPageSummaries } from '../services/page.service.js';
 import { recordMcpToolCall } from '../services/analytics.service.js';
 import type { AuthenticatedMcpContext } from '../services/mcp-token.service.js';
+import { mcpReader } from '../../domain/page/page-access.js';
 import { hasAllTokenScopes, mayCallMcpTool, McpToolError } from './context.js';
 import { MCP_TOOLS } from './tools.js';
+import { withTx } from '../db/client.js';
+import { runWithTenantContext } from '../db/tenant-context.js';
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
 
@@ -76,26 +79,30 @@ async function handleToolCall(
 				content: [{ type: 'text', text: JSON.stringify(data, null, 2) }]
 			};
 		} catch (err) {
-			const message =
-				err instanceof McpToolError
-					? err.message
-					: err instanceof Error
-						? err.message
-						: 'Tool execution failed';
+			if (err instanceof McpToolError) {
+				return {
+					isError: true,
+					content: [{ type: 'text', text: err.message }]
+				};
+			}
+			console.error(
+				'[mcp] tool execution failed:',
+				err instanceof Error ? err.message : 'unknown error'
+			);
 			return {
 				isError: true,
-				content: [{ type: 'text', text: message }]
+				content: [{ type: 'text', text: 'Tool execution failed' }]
 			};
 		}
 	} finally {
 		if (name) {
-			void recordMcpToolCall({
+			await recordMcpToolCall({
 				workspaceSlug: ctx.workspaceId,
 				toolName: name.slice(0, 100),
 				success,
 				durationMs: Date.now() - startedAt
 			}).catch(() => {
-				// Analytics is fire-and-forget and must never affect the MCP tool response.
+				// Analytics is best-effort and must never affect the MCP tool response.
 			});
 		}
 	}
@@ -112,7 +119,12 @@ async function handleResourcesList(ctx: AuthenticatedMcpContext) {
 	if (!hasAllTokenScopes(ctx, ['mcp:read', 'pages:read'])) {
 		return { resources: hasAllTokenScopes(ctx, ['mcp:read']) ? [guideResource] : [] };
 	}
-	const pages = await listPageSummaries(ctx.workspaceId, ctx.role);
+	const reader = mcpReader(ctx.role, ctx.token.scopes, {
+		workspaceSlug: ctx.workspaceId,
+		organizationId: ctx.organizationId,
+		userId: ctx.user.id
+	});
+	const pages = await listPageSummaries(ctx.workspaceId, ctx.role, reader);
 	return {
 		resources: [
 			guideResource,
@@ -151,15 +163,20 @@ async function handleResourceRead(
 	}
 	const prefix = `wiki://${ctx.workspaceId}/`;
 	if (!uri.startsWith(prefix)) {
-		throw new McpToolError(`Resource URI outside token workspace: ${uri}`);
+		throw new McpToolError('Resource not found');
 	}
 	const pagePath = uri.slice(prefix.length);
 	if (!canAccessPage(ctx.role, 'pages:read', pagePath)) {
-		throw new McpToolError(`Resource not accessible: ${uri}`);
+		throw new McpToolError('Resource not found');
 	}
-	const page = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role);
+	const reader = mcpReader(ctx.role, ctx.token.scopes, {
+		workspaceSlug: ctx.workspaceId,
+		organizationId: ctx.organizationId,
+		userId: ctx.user.id
+	});
+	const page = await getPageDetailByPath(pagePath, ctx.workspaceId, ctx.role, reader);
 	if (!page) {
-		throw new McpToolError(`Resource not found: ${uri}`);
+		throw new McpToolError('Resource not found');
 	}
 	return {
 		contents: [
@@ -204,7 +221,7 @@ function handlePromptGet(params: Record<string, unknown> | undefined) {
 	};
 }
 
-export async function handleMcpRpcMessage(
+async function handleMcpRpcMessageInner(
 	ctx: AuthenticatedMcpContext,
 	rawBody: unknown
 ): Promise<JsonRpcResponse | null> {
@@ -275,10 +292,30 @@ export async function handleMcpRpcMessage(
 			const result = await handleResourceRead(ctx, req.params);
 			return okResponse(id, result);
 		} catch (err) {
-			const message = err instanceof Error ? err.message : 'Unable to read resource';
+			if (!(err instanceof McpToolError)) {
+				console.error(
+					'[mcp] resource read failed:',
+					err instanceof Error ? err.message : 'unknown error'
+				);
+			}
+			const message =
+				err instanceof McpToolError ? err.message : 'Resource not found';
 			return errorResponse(id, -32002, message);
 		}
 	}
 
 	return errorResponse(id, -32601, `Method not found: ${req.method}`);
+}
+
+export async function handleMcpRpcMessage(
+	ctx: AuthenticatedMcpContext,
+	rawBody: unknown
+): Promise<JsonRpcResponse | null> {
+	if (ctx.organizationId) {
+		return runWithTenantContext(
+			{ orgId: ctx.organizationId, source: 'session' },
+			() => withTx(() => handleMcpRpcMessageInner(ctx, rawBody))
+		);
+	}
+	return handleMcpRpcMessageInner(ctx, rawBody);
 }

@@ -29,6 +29,7 @@ ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=3000 \
     ORIGIN=http://localhost:3000 \
+    BODY_SIZE_LIMIT=20M \
     WIKI_ASSETS_DIR=/data/assets
 
 WORKDIR /app
