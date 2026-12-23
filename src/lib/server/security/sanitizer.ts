@@ -63,6 +63,7 @@ const ALLOWED_ATTRIBUTES: sanitizeHtml.IOptions['allowedAttributes'] = {
 	span: ['class', 'aria-hidden', 'style', 'data-line'],
 	div: [
 		'class',
+		'role',
 		'data-code-block',
 		'data-language',
 		'data-title',
@@ -74,7 +75,11 @@ const ALLOWED_ATTRIBUTES: sanitizeHtml.IOptions['allowedAttributes'] = {
 		'data-excalidraw-source',
 		'data-embed-type',
 		'data-kanban-board-id',
-		'data-note-id'
+		'data-note-id',
+		'data-mdx-tabs',
+		'data-mdx-tab-label',
+		'data-mdx-code-group',
+		'data-mdx-code-group-title'
 	],
 	table: ['class'],
 	details: ['class', 'open'],
@@ -111,9 +116,31 @@ const SHIKI_STYLE_PROPERTIES: Record<string, RegExp[]> = {
 };
 const SAFE_LANGUAGE_RE = /^[a-z0-9+#._-]{1,32}$/;
 const HIGHLIGHTED_LINES_RE = /^\d{1,6}(?:,\d{1,6}){0,4999}$/;
+// Only inert structural roles emitted by the markdown component pipeline.
+const SAFE_DIV_ROLES = new Set(['tabpanel', 'tablist', 'tab', 'group', 'region', 'note']);
+
+function sanitizeShortLabel(raw: string): string {
+	const normalized = raw
+		.replace(/[\u0000-\u001f\u007f]/g, ' ')
+		.replace(/\s+/g, ' ')
+		.trim();
+	return [...normalized].slice(0, 200).join('');
+}
 
 function sanitizeDataAttributes(attribs: Record<string, string>): Record<string, string> {
 	const next = { ...attribs };
+	if (next.role !== undefined && !SAFE_DIV_ROLES.has(next.role.trim().toLowerCase())) {
+		delete next.role;
+	}
+	for (const key of ['data-mdx-tabs', 'data-mdx-code-group']) {
+		if (next[key] !== undefined && next[key] !== 'true') delete next[key];
+	}
+	for (const key of ['data-mdx-tab-label', 'data-mdx-code-group-title']) {
+		if (next[key] === undefined) continue;
+		const label = sanitizeShortLabel(next[key]!);
+		if (!label) delete next[key];
+		else next[key] = label;
+	}
 	const uuidAttrs = ['data-drawing-id', 'data-kanban-board-id', 'data-note-id'];
 	for (const key of uuidAttrs) {
 		if (next[key] !== undefined && !UUID_RE.test(next[key]!.trim())) delete next[key];

@@ -12,7 +12,11 @@ import { getAssetStorageCspOrigins } from '#lib/server/storage/object-store.js';
 import { runWithTenantContext } from '#lib/server/db/tenant-context.js';
 import { withTx } from '#lib/server/db/client.js';
 import { resolveTenantContext } from '#lib/server/repositories/tenant-resolver.js';
-import { buildNotModifiedHeaders, etagMatches } from '#lib/server/security/http-cache.js';
+import {
+	mergeCspWithStorageOrigins,
+	prepareNotModifiedHeaders
+} from '#lib/server/security/csp.js';
+import { etagMatches } from '#lib/server/security/http-cache.js';
 
 function hasBetterAuthCookie(cookieHeader: string | null): boolean {
 	if (!cookieHeader) return false;
@@ -77,22 +81,6 @@ function appendCookieVary(headers: Headers): void {
 	}
 	const entries = existing.split(',').map((entry) => entry.trim().toLowerCase());
 	if (!entries.includes('cookie')) headers.set('Vary', `${existing}, Cookie`);
-}
-
-function buildStorageHtmlCsp(origins: readonly string[]): string {
-	const storageOrigins = origins.join(' ');
-	return [
-		"default-src 'self'",
-		"script-src 'self'",
-		"style-src 'self' 'unsafe-inline'",
-		`img-src 'self' data: blob: ${storageOrigins}`,
-		`media-src 'self' data: blob: ${storageOrigins}`,
-		`connect-src 'self' ${storageOrigins}`,
-		"font-src 'self' data:",
-		"object-src 'none'",
-		"base-uri 'self'",
-		"frame-ancestors 'self'"
-	].join('; ');
 }
 
 export const handle: Handle = async ({ event, resolve }) => {
@@ -253,7 +241,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 		) {
 			return new Response(null, {
 				status: 304,
-				headers: buildNotModifiedHeaders(headers)
+				headers: prepareNotModifiedHeaders(headers)
 			});
 		}
 	}
@@ -264,7 +252,11 @@ export const handle: Handle = async ({ event, resolve }) => {
 		(isDocsHtmlRoute ||
 			(headers.get('content-type') ?? '').toLowerCase().includes('text/html'))
 	) {
-		headers.set('Content-Security-Policy', buildStorageHtmlCsp(storageOrigins));
+		// Preserve SvelteKit's per-request nonce while extending storage origins.
+		headers.set(
+			'Content-Security-Policy',
+			mergeCspWithStorageOrigins(headers.get('Content-Security-Policy'), storageOrigins)
+		);
 	}
 
 	return new Response(response.body, {

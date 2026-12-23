@@ -193,6 +193,33 @@
 .mdx-tab-content > :last-child { margin-bottom: 0; }
 .mdx-code-group { @apply my-5 space-y-2; }
 .mdx-code-group-title { @apply text-xs font-semibold uppercase tracking-wide text-muted-foreground; }
+/* Public docs enhancer (CSP-safe client behaviour; all markup comes from bundled JS). */
+.code-block,
+pre.code-block-pre { position: relative; }
+.code-block-copy {
+	@apply absolute top-2 right-2 z-10 rounded-md border border-border bg-background/90 px-2 py-0.5 text-[11px] font-medium text-muted-foreground shadow-sm transition-colors;
+}
+.code-block-copy:hover { @apply text-foreground; }
+.code-block-copy.copied { @apply border-emerald-500/50 text-emerald-600; }
+.mdx-tablist {
+	@apply mb-3 flex flex-wrap gap-1.5 border-b border-border pb-2;
+}
+.mdx-tablist-tab {
+	@apply rounded-md px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors;
+}
+.mdx-tablist-tab[aria-selected='true'] { @apply bg-primary/10 text-primary; }
+.mdx-tablist-tab:focus-visible { @apply ring-1 ring-ring outline-none; }
+.mdx-code-group-tablist { margin-bottom: 0.5rem; }
+.mdx-tab[hidden],
+.mdx-tablist[hidden],
+.mdx-tab-label[hidden],
+.mdx-code-group [role='tabpanel'][hidden] { display: none !important; }
+.wiki-mermaid-rendered {
+	@apply my-4 overflow-x-auto rounded-lg border border-border bg-card p-4 text-center;
+}
+.wiki-mermaid-error {
+	@apply my-4 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive;
+}
 .mdx-card-group { @apply my-5 grid gap-3 sm:grid-cols-2; }
 .mdx-card {
 	@apply block rounded-lg border border-border bg-card p-4 no-underline transition-colors hover:border-primary/50 hover:bg-muted/30;
@@ -284,4 +311,6 @@ pre.shiki span {
 	@apply flex cursor-pointer items-center justify-between gap-2 rounded-lg bg-muted/60 px-3 py-1.5 text-xs;
 }
 .code-block-details[open] .code-block-summary { @apply rounded-b-none; }
+.code-block-header,
+.code-block-summary { padding-right: 4.5rem; }
 .code-block-details pre.code-block-pre { @apply rounded-t-none border-0; }

@@ -16,6 +16,18 @@ export default defineConfig({
 				experimental: { async: true }
 			},
 			adapter: adapter(),
+			// AMB-P1-11: SvelteKit's hydration bootstrap is inline, so it needs a
+			// per-request nonce (never 'unsafe-inline'). Storage-origin extensions to
+			// img/media/connect are merged in hooks.server.ts without dropping the nonce.
+			csp: {
+				mode: 'nonce',
+				directives: {
+					'script-src': ['self'],
+					'style-src': ['self', 'unsafe-inline'],
+					'object-src': ['none'],
+					'base-uri': ['self']
+				}
+			},
 			experimental: { remoteFunctions: true }
 		})
 	],
