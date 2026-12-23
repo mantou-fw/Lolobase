@@ -23,7 +23,7 @@ Pipeline: `Pending` → `In Progress` → `In Review` → `Completed` (or `Block
 | `T-20261223-09` | E17: Implement `ObjectStore` (`local` + `s3` drivers), 2-phase presigned `tmp/` -> `complete` -> formal key upload (`sniffAssetMime` + SHA-256), async delete & daily reconcile jobs, and `local->s3` migration script | Dev Bot | High | `T-20261223-05`, `T-20261223-06`, `T-20261223-08` | In Review |
 | `T-20261223-10` | E18: Eliminate 3×–4× public page `content` reads & asset full-page scans; add `content_revision`/`permission_revision`, `CacheStore` (L1 LRU + optional Redis L2), single-flight, `ETag`, `private, no-store` enforcement & cache metrics | Dev Bot | High | `T-20261223-06`, `T-20261223-07` | In Review |
 | `T-20261223-11` | Phase 0 QA & Application-Security Verification (Gate 2): cross-org RLS & visibility leak tests, S3 MIME/abort/orphan tests, multi-instance & Redis-down cache tests, zh-TW/en pipeline checks, clean Docker boot test | QA Bot | Critical | `T-20261223-02`, `T-20261223-05`, `T-20261223-06`, `T-20261223-07`, `T-20261223-08`, `T-20261223-09`, `T-20261223-10` | Pending |
-| `T-20261223-12` | Phase 0 Staging Deployment, Health Check, Rollback Verification & `company/RELEASES.md` update | DevOps Bot | High | `T-20261223-11` (Gate 2 PASS) | Pending |
+| `T-20261223-12` | Phase 0 Staging Deployment, Health Check, Rollback Verification & `company/RELEASES.md` update | DevOps Bot | High | `T-20261223-11` (Gate 2 PASS) | Completed |
 
 ---
 
