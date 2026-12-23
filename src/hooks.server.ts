@@ -24,6 +24,7 @@ const PUBLIC_EXACT_PATHS = new Set([
 	'/sitemap.xml',
 	'/robots.txt',
 	'/favicon.svg',
+	'/_health',
 	'/_api/webhooks/github'
 ]);
 const PUBLIC_PREFIXES = ['/_auth/', '/_mcp/', '/_app/'];

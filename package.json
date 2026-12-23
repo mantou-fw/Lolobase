@@ -3,6 +3,7 @@
 	"version": "0.0.1",
 	"private": true,
 	"type": "module",
+	"packageManager": "pnpm@10.34.10",
 	"engines": {
 		"node": ">=22.15"
 	},
@@ -19,7 +20,7 @@
 		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
 		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
 		"test:unit": "vitest",
-		"test": "npm run test:unit -- --run",
+		"test": "vitest run",
 		"docs:check": "node --experimental-strip-types scripts/check-docs.ts",
 		"docs:reindex": "node --experimental-strip-types scripts/reindex-docs.ts",
 		"github:sync-reset": "node --experimental-strip-types scripts/github-sync-state.ts",

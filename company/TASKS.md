@@ -10,8 +10,10 @@ Pipeline: `Pending` → `In Progress` → `In Review` → `Completed` (or `Block
 
 | Task ID | Title | Owner | Priority | Dependencies | Status |
 | --- | --- | --- | --- | --- | --- |
-| `T-20261223-01` | Set up GitHub Actions CI (`pnpm check`, unit/integration tests with PG+pgvector, `docs:check`, `pnpm build`; fix `package.json` `test` script) | DevOps Bot | Critical | Gate 1 | Pending |
-| `T-20261223-02` | Add production `Dockerfile`, `docker-compose.yml` (PG+pgvector + optional MinIO/Redis profiles), `.env.example`, and clean-VM startup README | DevOps Bot | Critical | Gate 1 | Pending |
+| `T-20261223-01` | Set up GitHub Actions CI (`pnpm check`, unit/integration tests with PG+pgvector, `docs:check`, `pnpm build`; fix `package.json` `test` script) | DevOps Bot | Critical | Gate 1 | Completed |
+| `T-20261223-02` | Add production `Dockerfile`, `docker-compose.yml` (PG+pgvector + optional MinIO/Redis profiles), `.env.example`, and clean-VM startup README | DevOps Bot | Critical | Gate 1 | Completed |
+| `T-20261223-03` | Fix `withTx()` `AsyncLocalStorage` transaction binding across `db/client.ts`, `db/bootstrap.ts`, and `repositories/workspace-scope.ts` + connection-affinity tests | Dev Bot | Critical | `T-20261223-01` | Pending |
+| `T-20261223-07` | F1: Unify Markdown/MDX rendering onto a single remark/rehype AST pipeline (HTML, plain Markdown, heading chunks, TOC, link graph & asset refs) with XSS & zh-TW/en snapshot tests | Dev Bot | High | `T-20261223-01` | Pending |
 | `T-20261223-03` | Fix `withTx()` `AsyncLocalStorage` transaction binding across `db/client.ts`, `db/bootstrap.ts`, and `repositories/workspace-scope.ts` + connection-affinity tests | Dev Bot | Critical | `T-20261223-01` | In Review |
 | `T-20261223-04` | E16 Part 1: Integrate Better Auth + Organization plugin, preserve `scrypt$salt$hash` & user UUIDs, add `organization_id` + `TenantContext`, write idempotent data migration | Dev Bot | Critical | `T-20261223-03` | In Review |
 | `T-20261223-05` | E16 Part 2: Enable `ENABLE`/`FORCE` PostgreSQL RLS with `set_config('app.org_id')`, non-BYPASSRLS app role, separate Better Auth pool, pgvector iterative scan check, and cross-org isolation tests | Dev Bot | Critical | `T-20261223-04` | In Review |

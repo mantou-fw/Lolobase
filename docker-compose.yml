@@ -1,0 +1,124 @@
+name: lolobase
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-lolobase}
+      # Dev-only default password. Override POSTGRES_PASSWORD in .env before exposing anything.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-lolobase}
+      POSTGRES_DB: ${POSTGRES_DB:-lolobase}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Runs only on first initialization of an empty pgdata volume.
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/10-extensions.sql:ro
+    ports:
+      # Bound to loopback only so the database is never exposed on public interfaces.
+      # POSTGRES_PORT is only the host-side port; containers reach PostgreSQL at postgres:5432.
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  lolobase:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Always point at the compose-network postgres service. A local-dev DATABASE_URL
+      # in .env is intentionally NOT used here so containers never try host localhost.
+      DATABASE_URL: "postgres://${POSTGRES_USER:-lolobase}:${POSTGRES_PASSWORD:-lolobase}@postgres:5432/${POSTGRES_DB:-lolobase}"
+      HOST: "0.0.0.0"
+      PORT: "3000"
+      ORIGIN: ${ORIGIN:-http://localhost:3000}
+      WIKI_ASSETS_DIR: /data/assets
+      WIKI_SESSION_SECRET: ${WIKI_SESSION_SECRET:-}
+      WIKI_ADMIN_PASSPHRASE: ${WIKI_ADMIN_PASSPHRASE:-}
+      WIKI_KROKI_URL: ${WIKI_KROKI_URL:-https://kroki.io}
+      PG_POOL_MAX: ${PG_POOL_MAX:-10}
+      PG_SSL_MODE: ${PG_SSL_MODE:-disable}
+      PGVECTOR_ENABLED: ${PGVECTOR_ENABLED:-true}
+      PUBLIC_SITE_URL: ${PUBLIC_SITE_URL:-}
+      OPENAPI_ALLOWED_BASE_URLS: ${OPENAPI_ALLOWED_BASE_URLS:-}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+      GITHUB_SYNC_TOKEN: ${GITHUB_SYNC_TOKEN:-}
+      GITHUB_API_URL: ${GITHUB_API_URL:-https://api.github.com}
+      GITHUB_SYNC_REPOS_JSON: ${GITHUB_SYNC_REPOS_JSON:-}
+      GITHUB_SYNC_WORKSPACE_SLUG: ${GITHUB_SYNC_WORKSPACE_SLUG:-default}
+      EMBEDDING_API_URL: ${EMBEDDING_API_URL:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+      EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-1536}
+      READER_CHAT_API_URL: ${READER_CHAT_API_URL:-}
+      READER_CHAT_API_KEY: ${READER_CHAT_API_KEY:-}
+      READER_CHAT_MODEL: ${READER_CHAT_MODEL:-}
+      READER_MAX_QUESTION_CHARS: ${READER_MAX_QUESTION_CHARS:-1000}
+      READER_RAG_ENABLED: ${READER_RAG_ENABLED:-false}
+      # App-side S3 (E17) / Redis L2 (E18) variables are not passed yet because the app
+      # does not read them until T-20261223-09 and T-20261223-10 land.
+    volumes:
+      - lolobase_data:/data/assets
+    ports:
+      - "${LOLOBASE_PORT:-3000}:3000"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:' + (process.env.PORT || '3000') + '/_health', { signal: AbortSignal.timeout(4000) }).then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # Opt-in profile for E17 (ObjectStore S3 driver, T-20261223-09). Does NOT start by default
+  # and the application does not use it yet. Official minio/minio community images were
+  # retired by MinIO (Docker Hub repo removed); this is a pinned multi-arch build of the
+  # community-maintained MinIO fork (Silo) with compatible CLI, env vars, and health routes.
+  minio:
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    profiles: ["s3"]
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-lolobase}
+      # Must be >= 8 characters. Change the default in .env for any shared host.
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change-me-minio-root}
+    volumes:
+      - minio_data:/data
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # Opt-in profile for E18 (Redis L2 CacheStore, T-20261223-10). Does NOT start by default
+  # and the application does not connect to Redis yet. Host port is published on 127.0.0.1
+  # only for local debugging; once E18 lands, containers reach it at redis:6379.
+  redis:
+    image: redis:7-alpine
+    profiles: ["redis"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  pgdata:
+  lolobase_data:
+  minio_data:
