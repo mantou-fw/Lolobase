@@ -59,11 +59,11 @@ export type {
 	PublicDocsShell
 } from '../../domain/docs/public-docs.types.js';
 
-export const PUBLIC_DOCS_CACHE_CONTROL = 'public, max-age=300, s-maxage=600';
+export const PUBLIC_DOCS_CACHE_CONTROL = 'public, max-age=0, must-revalidate';
 export const PUBLIC_DOCS_HTML_CACHE_CONTROL = 'public, max-age=0, must-revalidate';
 export const PUBLIC_DOCS_CACHE_TTL_MS = 5 * 60 * 1000;
 
-/** Optional CDN s-maxage only when explicitly configured. */
+/** Optional CDN s-maxage only when explicitly configured (off by default). */
 export function resolvePublicDocsHtmlCacheControl(): string {
 	const raw = process.env.PUBLIC_DOCS_CDN_MAX_AGE?.trim();
 	if (raw) {
@@ -73,6 +73,10 @@ export function resolvePublicDocsHtmlCacheControl(): string {
 		}
 	}
 	return PUBLIC_DOCS_HTML_CACHE_CONTROL;
+}
+
+export function resolvePublicDocsCacheControl(): string {
+	return resolvePublicDocsHtmlCacheControl();
 }
 
 export function computePublicDocsEtag(input: {
@@ -88,6 +92,23 @@ export function computePublicDocsEtag(input: {
 		.slice(0, 24);
 	return `"${input.contentRevision}-${digest}"`;
 }
+
+/** Content-addressed ETag for public text endpoints (.md, llms.txt, sitemap.xml). */
+export function computePublicTextEtag(input: {
+	kind: 'markdown' | 'llms' | 'llms-full' | 'sitemap' | 'skill' | 'search';
+	workspaceSlug?: string;
+	pagePath?: string;
+	body: string;
+}): string {
+	const buildId = process.env.APP_BUILD_ID ?? process.env.BUILD_ID ?? 'dev';
+	const digest = createHash('sha256')
+		.update(
+			`${input.kind}:${input.workspaceSlug ?? ''}:${input.pagePath ?? ''}:${buildId}:${input.body}`
+		)
+		.digest('base64url')
+		.slice(0, 24);
+	return `"${input.kind}-${digest}"`;
+}
 export const PUBLIC_DOCS_MARKDOWN_CONTENT_TYPE = 'text/markdown; charset=utf-8';
 export const PUBLIC_DOCS_TEXT_CONTENT_TYPE = 'text/plain; charset=utf-8';
 export const PUBLIC_DOCS_SITEMAP_CONTENT_TYPE = 'application/xml; charset=utf-8';
@@ -97,7 +118,21 @@ export function getPublicDocsHtmlResponseHeaders(
 ): Record<string, string> {
 	return isAuthenticated
 		? { 'Cache-Control': 'private, no-store', Vary: 'Cookie' }
-		: { 'Cache-Control': resolvePublicDocsHtmlCacheControl() };
+		: { 'Cache-Control': resolvePublicDocsHtmlCacheControl(), Vary: 'Cookie' };
+}
+
+export function getPublicDocsTextResponseHeaders(
+	isAuthenticated: boolean,
+	etag?: string
+): Record<string, string> {
+	if (isAuthenticated) {
+		return { 'Cache-Control': 'private, no-store', Vary: 'Cookie' };
+	}
+	return {
+		'Cache-Control': resolvePublicDocsCacheControl(),
+		Vary: 'Cookie',
+		...(etag ? { ETag: etag } : {})
+	};
 }
 
 export function getPublicDocsRedirectHeaders(): Record<string, string> {
@@ -316,7 +351,8 @@ export async function getPublicPages(
 
 export async function getPublicPageRecord(
 	pagePath: string,
-	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG
+	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG,
+	options: { bypassCache?: boolean } = {}
 ): Promise<PublicPageRecord | null> {
 	return runPublicInTenant(async () => {
 		const slug = resolvePublicWorkspaceSlug(workspaceSlug);
@@ -334,7 +370,7 @@ export async function getPublicPageRecord(
 			context.workspace.slug,
 			normalizedPath
 		]);
-		return cacheGetOrSet(key, PUBLIC_DOCS_CACHE_TTL_MS, async () => {
+		const compute = async () => {
 			const record = await findPublicPageByPath(normalizedPath, slug);
 			if (
 				!record ||
@@ -347,16 +383,54 @@ export async function getPublicPageRecord(
 				return null;
 			}
 			return record;
-		});
+		};
+		if (options.bypassCache) return compute();
+		return cacheGetOrSet(key, PUBLIC_DOCS_CACHE_TTL_MS, compute);
 	});
 }
 
 export async function getPublicPageMarkdown(
 	pagePath: string,
-	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG
+	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG,
+	options: { bypassCache?: boolean; origin?: string } = {}
 ): Promise<string | null> {
-	const page = await getPublicPageRecord(pagePath, workspaceSlug);
-	return page ? page.content : null;
+	const page = await getPublicPageRecord(pagePath, workspaceSlug, {
+		bypassCache: options.bypassCache
+	});
+	if (!page) return null;
+	const slug = resolvePublicWorkspaceSlug(workspaceSlug);
+	if (!slug) return null;
+	const snippets = await getWorkspaceDocsSnippetMap(slug);
+	const origin = getPublicSiteOrigin(options.origin);
+	const rendered = renderPublicMarkdownDocument(page.content, slug, snippets, origin);
+	return rendered.markdown;
+}
+
+export async function getPublicPageMarkdownResult(
+	pagePath: string,
+	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG,
+	options: { bypassCache?: boolean; origin?: string } = {}
+): Promise<{ content: string; etag: string; pagePath: string; workspaceSlug: string } | null> {
+	const page = await getPublicPageRecord(pagePath, workspaceSlug, {
+		bypassCache: options.bypassCache
+	});
+	if (!page) return null;
+	const slug = resolvePublicWorkspaceSlug(workspaceSlug);
+	if (!slug) return null;
+	const snippets = await getWorkspaceDocsSnippetMap(slug);
+	const origin = getPublicSiteOrigin(options.origin);
+	const rendered = renderPublicMarkdownDocument(page.content, slug, snippets, origin);
+	return {
+		content: rendered.markdown,
+		etag: computePublicTextEtag({
+			kind: 'markdown',
+			workspaceSlug: slug,
+			pagePath: page.path,
+			body: rendered.markdown
+		}),
+		pagePath: page.path,
+		workspaceSlug: slug
+	};
 }
 
 export async function findPublicPageRecord(
@@ -386,9 +460,10 @@ export type PublicDocsRedirectDecision =
 /** Resolve whether a public page redirects; invalid/excluded destinations are blocked. */
 export async function resolvePublicDocsRedirectDecision(
 	pagePath: string,
-	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG
+	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG,
+	options: { bypassCache?: boolean } = {}
 ): Promise<PublicDocsRedirectDecision> {
-	const source = await getPublicPageRecord(pagePath, workspaceSlug);
+	const source = await getPublicPageRecord(pagePath, workspaceSlug, options);
 	if (!source) return { kind: 'none' };
 	const context = await loadPublicManifestContext(workspaceSlug);
 	if (!context) return { kind: 'invalid' };
@@ -405,9 +480,10 @@ export async function resolvePublicDocsRedirectDecision(
 /** Find a safe manifest redirect (source and destination must both be public docs). */
 export async function findPublicDocsRedirect(
 	pagePath: string,
-	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG
+	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG,
+	options: { bypassCache?: boolean } = {}
 ): Promise<string | null> {
-	const decision = await resolvePublicDocsRedirectDecision(pagePath, workspaceSlug);
+	const decision = await resolvePublicDocsRedirectDecision(pagePath, workspaceSlug, options);
 	return decision.kind === 'redirect' ? decision.to : null;
 }
 
@@ -535,11 +611,14 @@ function buildPublicDocsShell(
 	};
 }
 
-export async function getPublicDocsHomePath(workspaceSlug: string): Promise<string | null> {
+export async function getPublicDocsHomePath(
+	workspaceSlug: string,
+	options: { bypassCache?: boolean } = {}
+): Promise<string | null> {
 	return runPublicInTenant(async () => {
 		const context = await loadPublicManifestContext(workspaceSlug);
 		if (!context) return null;
-		const pages = await getCachedPublicSummaries(context);
+		const pages = await getCachedPublicSummaries(context, !options.bypassCache);
 		if (pages.length === 0) return null;
 		return context.workspace.homePath || 'home';
 	});
@@ -743,8 +822,10 @@ export interface PublicDocsSearchResult {
 export async function searchPublicDocs(
 	workspaceSlug: string,
 	query: string,
-	limit = 20
+	limit = 20,
+	options: { bypassCache?: boolean } = {}
 ): Promise<PublicDocsSearchResult[]> {
+	void options;
 	return runPublicInTenant(async () => {
 	const pages = await listExposedPublicPages(workspaceSlug);
 	const normalizedQuery = collapseWhitespace(query).toLowerCase();
@@ -777,13 +858,14 @@ export async function searchPublicDocs(
 /** Markdown link index for all visibility=public published pages in one workspace. */
 export async function buildLlmsTxt(
 	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG,
-	origin = ''
+	origin = '',
+	options: { bypassCache?: boolean } = {}
 ): Promise<string> {
 	return runPublicInTenant(async () => {
 	const slug = resolvePublicWorkspaceSlug(workspaceSlug);
 	const context = slug ? await loadPublicManifestContext(slug) : null;
 	const pages: PublicPageSummaryRecord[] = context
-		? await getCachedPublicSummaries(context)
+		? await getCachedPublicSummaries(context, !options.bypassCache)
 		: [];
 	const lines: string[] = [
 		'# Lolobase Wiki',
@@ -811,11 +893,14 @@ export async function buildLlmsTxt(
 /** Merged full Markdown for all visibility=public published pages in one workspace. */
 export async function buildLlmsFullTxt(
 	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG,
-	origin = ''
+	origin = '',
+	options: { bypassCache?: boolean } = {}
 ): Promise<string> {
 	return runPublicInTenant(async () => {
 	const slug = resolvePublicWorkspaceSlug(workspaceSlug);
 	const pages = slug ? await listExposedPublicPages(slug) : [];
+	const snippets = slug ? await getWorkspaceDocsSnippetMap(slug) : {};
+	const siteOrigin = getPublicSiteOrigin(origin);
 	const lines: string[] = [
 		'# Lolobase Wiki - Full Documentation',
 		'',
@@ -833,14 +918,24 @@ export async function buildLlmsFullTxt(
 		if (collapseWhitespace(page.description)) {
 			lines.push(`> ${collapseWhitespace(page.description)}`, '');
 		}
-		lines.push(`Source: [${page.path}](${url})`, '', page.content.trimEnd(), '');
+		const renderedMarkdown = renderPublicMarkdownDocument(
+			page.content,
+			slug,
+			snippets,
+			siteOrigin
+		).markdown;
+		lines.push(`Source: [${page.path}](${url})`, '', renderedMarkdown.trimEnd(), '');
 	}
 	return lines.join('\n');
 	});
 }
 
 /** Dynamic sitemap containing only public, published, non-excluded pages across workspaces. */
-export async function buildSitemapXml(origin?: string): Promise<string> {
+export async function buildSitemapXml(
+	origin?: string,
+	options: { bypassCache?: boolean } = {}
+): Promise<string> {
+	void options;
 	return runPublicInTenant(async () => {
 	const base = getPublicSiteOrigin(origin);
 	const rows = await listAllPublicPagesWithWorkspace();

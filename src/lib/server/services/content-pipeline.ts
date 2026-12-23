@@ -10,13 +10,15 @@ import { chunkMarkdownDocument, type DocChunkPlan } from '../../domain/reader/do
 import { rewriteWikiLinksToMarkdownWithRanges } from '../../domain/page/page-links.js';
 import { slugifyTitle } from '../../domain/page/page-path.js';
 import type { PageTocItem } from '../../domain/page/page.types.js';
-import { sanitizeRenderedHtml } from '../security/sanitizer.js';
+import { sanitizeRenderedHtml, buildPublicAssetPath, parsePublicAssetReference } from '../security/sanitizer.js';
 import { isValidUuid } from '../db/record-id.js';
 import { encodeKrokiPayload, normalizeKrokiType, renderKatexHtml } from './diagram.service.js';
 import {
 	analyzeMarkdownProtected,
 	createHtmlWrapperTracker,
 	normalizeMarkdownPlainText,
+	parseMarkdownAst,
+	type MarkdownAstNode,
 	type MarkdownProtectedRange
 } from './markdown-ast.js';
 import { createMdxBudget, processMdxComponents, type MdxBudget } from './markdown-components.js';
@@ -607,6 +609,202 @@ function renderMdastToHtml(root: MdNode): string {
 	return String(processor.stringify(hast as never));
 }
 
+const PLAIN_ALLOWED_COMPONENT_TAGS = new Set([
+	'Callout',
+	'Steps',
+	'Step',
+	'Tabs',
+	'Tab',
+	'CodeGroup',
+	'CardGroup',
+	'Card',
+	'Accordion',
+	'AccordionItem'
+]);
+const PLAIN_SNIPPET_REF_RE =
+	/\{\{\s*snippet\s*:\s*([A-Za-z0-9_\-/]+)\s*\}\}|<Snippet\b([^>]*?)(?:\/>|>\s*<\/Snippet>)/g;
+const DANGEROUS_RAW_HTML_BLOCK_RE =
+	/<(script|style|iframe|object|embed|svg|math|template|noscript|form|textarea|title)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
+const DANGEROUS_RAW_HTML_TAG_RE =
+	/<\/?\s*(?:script|style|iframe|object|embed|svg|math|template|noscript|form|textarea|title)\b[^>]*>/gi;
+
+function isEscapedAtText(text: string, index: number): boolean {
+	let backslashes = 0;
+	for (let cursor = index - 1; cursor >= 0 && text[cursor] === '\\'; cursor -= 1) {
+		backslashes += 1;
+	}
+	return backslashes % 2 === 1;
+}
+
+function collectPlainProtectedRanges(markdown: string): MarkdownProtectedRange[] {
+	const parsed = parseMarkdownAst(markdown, { enforceNodeLimit: false, enforceSizeLimit: false });
+	if (!parsed.ok) return [];
+	const ranges: MarkdownProtectedRange[] = [];
+	const visit = (node: MarkdownAstNode): void => {
+		const type = node.type;
+		if (type === 'code' || type === 'inlineCode' || type === 'math' || type === 'inlineMath') {
+			const start = node.position?.start?.offset;
+			const end = node.position?.end?.offset;
+			if (typeof start === 'number' && typeof end === 'number' && end > start) {
+				ranges.push({ start, end });
+			}
+		}
+		for (const child of node.children ?? []) visit(child);
+	};
+	visit(parsed.root);
+	return ranges;
+}
+
+function applyOutsideProtectedRanges(
+	markdown: string,
+	ranges: readonly MarkdownProtectedRange[],
+	transform: (segment: string, startOffset: number) => string
+): string {
+	if (ranges.length === 0) return transform(markdown, 0);
+	let output = '';
+	let cursor = 0;
+	for (const range of ranges) {
+		const start = Math.max(cursor, Math.min(markdown.length, range.start));
+		const end = Math.max(start, Math.min(markdown.length, range.end));
+		if (start > cursor) output += transform(markdown.slice(cursor, start), cursor);
+		output += markdown.slice(start, end);
+		cursor = end;
+	}
+	if (cursor < markdown.length) output += transform(markdown.slice(cursor), cursor);
+	return output;
+}
+
+interface PlainSnippetBudgetState {
+	refs: number;
+	bytes: number;
+}
+
+function parsePlainSnippetName(attrsRaw: string): string {
+	const match = /\b(?:name|snippet|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))/i.exec(attrsRaw);
+	return (match?.[1] ?? match?.[2] ?? match?.[3] ?? '').trim();
+}
+
+function resolvePlainSnippet(
+	nameRaw: string,
+	snippets: Record<string, string>,
+	depth: number,
+	stack: readonly string[],
+	budget: PlainSnippetBudgetState
+): string {
+	const name = nameRaw.trim();
+	if (!name || !/^[A-Za-z0-9_\-/]+$/.test(name)) return '';
+	if (name === 'constructor' || name === 'prototype' || name === '__proto__') return '';
+	if (depth >= 16 || stack.includes(name)) return '';
+	if (!Object.hasOwn(snippets, name)) return '';
+	const content = snippets[name];
+	if (typeof content !== 'string') return '';
+	const bytes = Buffer.byteLength(content, 'utf8');
+	if (budget.refs >= 100 || budget.bytes + bytes > 1_000_000) return '';
+	budget.refs += 1;
+	budget.bytes += bytes;
+	return expandPlainSnippets(content, snippets, depth + 1, [...stack, name], budget);
+}
+
+function expandPlainSnippets(
+	markdown: string,
+	snippets: Record<string, string>,
+	depth = 0,
+	stack: readonly string[] = [],
+	budget: PlainSnippetBudgetState = { refs: 0, bytes: 0 }
+): string {
+	const ranges = collectPlainProtectedRanges(markdown);
+	return applyOutsideProtectedRanges(markdown, ranges, (segment) =>
+		segment.replace(
+			PLAIN_SNIPPET_REF_RE,
+			(match, braceName: string | undefined, attrs: string | undefined, offset: number) => {
+				if (isEscapedAtText(segment, offset)) return match;
+				const name = braceName ?? parsePlainSnippetName(attrs ?? '');
+				return resolvePlainSnippet(name, snippets, depth, stack, budget);
+			}
+		)
+	);
+}
+
+function rewritePlainAssetUrl(rawUrl: string, options: RenderMarkdownOptions): string {
+	const trimmed = rawUrl.trim();
+	if (!trimmed) return rawUrl;
+	if (/^(?:javascript|vbscript|data:text\/html)/i.test(trimmed)) return '#';
+	if (options.publicDocs && options.workspaceSlug) {
+		const reference = parsePublicAssetReference(trimmed, { siteOrigin: options.siteOrigin });
+		if (reference) return buildPublicAssetPath(options.workspaceSlug, reference.assetId, reference.suffix);
+	}
+	return rawUrl;
+}
+
+function sanitizePlainComponentAttributes(attrsRaw: string): string {
+	let attrs = attrsRaw;
+	attrs = attrs.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+	attrs = attrs.replace(/\s+style\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+	attrs = attrs.replace(
+		/\b(href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+		(full, attr: string, doubleQuoted?: string, singleQuoted?: string, unquoted?: string) => {
+			const value = doubleQuoted ?? singleQuoted ?? unquoted ?? '';
+			if (/^\s*(?:javascript|vbscript|data:text\/html)/i.test(value)) {
+				return `${attr}="#"`;
+			}
+			return full;
+		}
+	);
+	return attrs.replace(/\s+$/, '');
+}
+
+function sanitizePlainMarkdownSegment(segment: string, options: RenderMarkdownOptions): string {
+	let cleaned = segment;
+	cleaned = cleaned.replace(DANGEROUS_RAW_HTML_BLOCK_RE, '');
+	cleaned = cleaned.replace(DANGEROUS_RAW_HTML_TAG_RE, '');
+	cleaned = cleaned.replace(/<!--[\s\S]*?-->/g, '');
+	cleaned = cleaned.replace(
+		/<(\/?)([A-Za-z][A-Za-z0-9-]*)(\s[^<>]*?)?(\/?)>/g,
+		(_match, slash: string, name: string, attrs: string | undefined, selfClose: string) => {
+			if (PLAIN_ALLOWED_COMPONENT_TAGS.has(name)) {
+				if (slash) return `</${name}>`;
+				return `<${name}${sanitizePlainComponentAttributes(attrs ?? '')}${selfClose ? ' />' : '>'}`;
+			}
+			return '';
+		}
+	);
+	cleaned = cleaned.replace(
+		/(!?\[[^\]]*\]\()([^)\s]+)([^)]*\))/g,
+		(full, prefix: string, url: string, suffix: string) => {
+			const rewritten = rewritePlainAssetUrl(url, options);
+			return rewritten === url ? full : `${prefix}${rewritten}${suffix}`;
+		}
+	);
+	return cleaned;
+}
+
+function buildCleanPlainMarkdown(rawMarkdown: string, options: RenderMarkdownOptions): string {
+	let markdown = expandPlainSnippets(rawMarkdown, options.snippets ?? {});
+	const protectedAnalysis = analyzeMarkdownProtected(markdown);
+	if (!protectedAnalysis.error && protectedAnalysis.ranges.length > 0) {
+		markdown = rewriteWikiLinksToMarkdownWithRanges(
+			markdown,
+			options.publicDocs && options.workspaceSlug
+				? `/w/${encodeURIComponent(options.workspaceSlug)}`
+				: '',
+			protectedAnalysis.ranges
+		).markdown;
+	} else if (!protectedAnalysis.error) {
+		markdown = rewriteWikiLinksToMarkdownWithRanges(
+			markdown,
+			options.publicDocs && options.workspaceSlug
+				? `/w/${encodeURIComponent(options.workspaceSlug)}`
+				: '',
+			[]
+		).markdown;
+	}
+	const sanitizeRanges = collectPlainProtectedRanges(markdown);
+	markdown = applyOutsideProtectedRanges(markdown, sanitizeRanges, (segment) =>
+		sanitizePlainMarkdownSegment(segment, options)
+	);
+	return markdown.replace(/\r\n/g, '\n');
+}
+
 function renderHtmlInternal(
 	rawMarkdown: string,
 	options: RenderMarkdownOptions,
@@ -626,7 +824,10 @@ function renderHtmlInternal(
 		protectedAnalysis.ranges
 	);
 	if (state.renderNesting === 0 && state.plainMarkdown === undefined) {
-		state.plainMarkdown = rewritten.markdown.replace(/\r\n/g, '\n');
+		state.plainMarkdown =
+			options.snippets || options.publicDocs
+				? buildCleanPlainMarkdown(rawMarkdown, options)
+				: rewritten.markdown.replace(/\r\n/g, '\n');
 	}
 	const processed = processMdxComponents(rewritten.markdown, {
 		snippets: options.snippets ?? {},

@@ -40,12 +40,13 @@ export function clearPublicAssetReferenceCaches(): void {
 
 async function collectExposedPublicAssetIds(
 	workspaceSlug: string,
-	requestOrigin?: string
+	requestOrigin?: string,
+	bypassCache = false
 ): Promise<Set<string>> {
 	const context = await getPublicWorkspaceCacheContext(workspaceSlug);
 	if (!context) return new Set();
 	const siteOrigin = getPublicSiteOrigin(requestOrigin);
-	const cacheKey = buildCacheKey([
+	const key = buildCacheKey([
 		'public',
 		'asset-refs',
 		context.orgId,
@@ -54,8 +55,7 @@ async function collectExposedPublicAssetIds(
 		context.slug,
 		siteOrigin
 	]);
-	trackedPublicAssetCacheKeys.add(cacheKey);
-	const refs = await cacheGetOrSet<string[]>(cacheKey, PUBLIC_ASSET_CACHE_TTL_MS, async () => {
+	const compute = async (): Promise<string[]> => {
 		const pages = (await getPublicPages(workspaceSlug)).filter((page) =>
 			canRead(anonymousReader(), {
 				path: page.path,
@@ -91,7 +91,7 @@ async function collectExposedPublicAssetIds(
 				snippetRevision,
 				siteOrigin
 			].join('|');
-			let pageRefs = pageRefCache.get(pageKey);
+			let pageRefs = bypassCache ? undefined : pageRefCache.get(pageKey);
 			if (!pageRefs) {
 				const rendered = markdownService.renderPublicMarkdownDocument(
 					page.content,
@@ -102,12 +102,19 @@ async function collectExposedPublicAssetIds(
 				pageRefs = [
 					...extractPublicAssetIdsFromRenderedHtml(rendered.html, workspaceSlug, siteOrigin)
 				];
-				pageRefCache.set(pageKey, pageRefs);
+				if (!bypassCache) pageRefCache.set(pageKey, pageRefs);
 			}
 			for (const assetId of pageRefs) result.add(assetId);
 		}
 		return [...result];
-	});
+	};
+	let refs: string[];
+	if (bypassCache) {
+		refs = await compute();
+	} else {
+		trackedPublicAssetCacheKeys.add(key);
+		refs = await cacheGetOrSet<string[]>(key, PUBLIC_ASSET_CACHE_TTL_MS, compute);
+	}
 	return new Set(Array.isArray(refs) ? refs : []);
 }
 
@@ -121,13 +128,17 @@ async function collectExposedPublicAssetIds(
 export async function readPublicAssetBinary(
 	workspaceSlug: string,
 	assetId: string,
-	options: { requestOrigin?: string } = {}
+	options: { requestOrigin?: string; bypassCache?: boolean } = {}
 ): Promise<AssetBinaryResult | null> {
 	const slug = normalizeSegment(workspaceSlug);
 	if (!slug || slug !== workspaceSlug || !isValidSegment(slug)) return null;
 	if (!isValidUuid(assetId)) return null;
 	try {
-		const references = await collectExposedPublicAssetIds(slug, options.requestOrigin);
+		const references = await collectExposedPublicAssetIds(
+			slug,
+			options.requestOrigin,
+			Boolean(options.bypassCache)
+		);
 		if (!references.has(assetId.toLowerCase())) return null;
 		return await readAssetBinary(assetId, slug);
 	} catch {

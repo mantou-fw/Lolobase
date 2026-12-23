@@ -10,7 +10,9 @@ import type { PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async ({ params, url, setHeaders, locals }) => {
 	const slug = normalizeSegment(params.workspace ?? '');
-	const homePath = slug ? await getPublicDocsHomePath(slug) : null;
+	const homePath = slug
+		? await getPublicDocsHomePath(slug, { bypassCache: Boolean(locals.user) })
+		: null;
 	if (!homePath) error(404, 'Not found');
 	const result = await loadPublicDocsPage(slug, homePath, {
 		origin: url.origin,

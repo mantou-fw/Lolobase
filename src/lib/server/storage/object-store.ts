@@ -116,21 +116,35 @@ export function isS3StorageEnabled(): boolean {
 	return config.driver === 's3' && Boolean(config.bucket);
 }
 
-/** Origin(s) to add to CSP when assets are served via presigned S3 URLs. */
+/** Origin(s) to add to CSP when S3/CDN asset delivery is enabled. */
 export function getAssetStorageCspOrigins(): string[] {
 	const config = getStorageConfig();
 	if (config.driver !== 's3' || !config.bucket) return [];
+	const origins = new Set<string>();
 	if (config.endpoint) {
 		try {
-			return [new URL(config.endpoint).origin];
+			origins.add(new URL(config.endpoint).origin);
 		} catch {
-			return [];
+			// Ignore invalid endpoint config.
+		}
+	} else {
+		const host = config.forcePathStyle
+			? `https://s3.${config.region}.amazonaws.com`
+			: `https://${config.bucket}.s3.${config.region}.amazonaws.com`;
+		origins.add(host);
+	}
+	const cdnRaw = process.env.ASSET_CDN_ORIGIN?.trim();
+	if (cdnRaw) {
+		try {
+			const parsed = new URL(cdnRaw);
+			if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+				origins.add(parsed.origin);
+			}
+		} catch {
+			// Ignore invalid CDN origin config.
 		}
 	}
-	const host = config.forcePathStyle
-		? `https://s3.${config.region}.amazonaws.com`
-		: `https://${config.bucket}.s3.${config.region}.amazonaws.com`;
-	return [host];
+	return [...origins];
 }
 
 function assertSafeKey(key: string): string[] {

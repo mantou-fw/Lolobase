@@ -175,6 +175,45 @@ describe('F1 unified remark/rehype content pipeline', () => {
 		expect(english.html).toMatchSnapshot('en-html');
 	});
 
+	it('produces clean plain Markdown with snippets resolved, unsafe HTML stripped and links rewritten', () => {
+		const raw = [
+			'# Clean Output',
+			'',
+			'{{snippet:install}}',
+			'',
+			'<Snippet name="install" />',
+			'',
+			'<script>alert(1)</script>',
+			'',
+			'<img src="x" onerror="alert(2)">',
+			'',
+			'[[guide/install|Install Guide]]',
+			'',
+			'![asset](/_api/assets/11111111-1111-4111-8111-111111111111)'
+		].join('\n');
+		const result = processMarkdownContent(raw, {
+			publicDocs: true,
+			workspaceSlug: 'docs',
+			siteOrigin: 'https://docs.example',
+			snippets: {
+				install: 'INSTALL_SNIPPET **markdown** [[guide/start|Start]]'
+			}
+		});
+		expect(result.complexityError).toBeUndefined();
+		expect(result.markdown).toContain(
+			'INSTALL_SNIPPET **markdown** [Start](/w/docs/guide/start)'
+		);
+		expect(result.markdown).toContain('[Install Guide](/w/docs/guide/install)');
+		expect(result.markdown).toContain(
+			'![asset](/w/docs/_assets/11111111-1111-4111-8111-111111111111)'
+		);
+		expect(result.markdown).not.toContain('<script');
+		expect(result.markdown).not.toContain('onerror');
+		expect(result.markdown).not.toContain('<Snippet');
+		expect(result.markdown).not.toContain('<img');
+		expect(result.markdown).not.toContain('alert(1)');
+	});
+
 	it('sanitizes malicious MDX props, unknown tags, scripts and dangerous protocols', () => {
 		const malicious = [
 			'# XSS Guard',

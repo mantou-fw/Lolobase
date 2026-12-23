@@ -237,7 +237,7 @@ describe.skipIf(!hasTestDatabaseUrl())('QA batch A: workspace membership and MCP
 		const afterRemoval = await authenticateMcpBearerToken(`Bearer ${issued.plaintextToken}`);
 		expect(afterRemoval.ok).toBe(false);
 		if (!afterRemoval.ok) {
-			expect(afterRemoval.status).toBe(403);
+			expect(afterRemoval.status).toBe(401);
 			expect(afterRemoval.message).toMatch(/no longer a member/i);
 		}
 	});

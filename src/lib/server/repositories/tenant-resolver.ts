@@ -15,7 +15,8 @@ export function organizationSlugFromHostname(hostname: string): string | null {
 		return null;
 	}
 	const labels = host.split('.').filter(Boolean);
-	if (labels.length < 3) return null;
+	const isLocalhostSubdomain = labels.length === 2 && labels[1] === 'localhost';
+	if (labels.length < 3 && !isLocalhostSubdomain) return null;
 	const candidate = labels[0]!;
 	if (RESERVED_HOST_PREFIXES.has(candidate)) return null;
 	if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(candidate)) return null;
@@ -27,22 +28,38 @@ export async function resolveOrganizationIdFromHostOrSlug(input: {
 	orgSlug?: string | null;
 }): Promise<{ orgId: string; slug: string; source: 'url' | 'host' | 'default' }> {
 	const db = await getDb();
-	if (input.orgSlug?.trim()) {
-		const slug = input.orgSlug.trim().toLowerCase();
+	const findExactSlug = async (
+		slug: string
+	): Promise<{ id: string; slug: string } | undefined> => {
 		const [row] = await db
 			.select({ id: organizations.id, slug: organizations.slug })
 			.from(organizations)
 			.where(eq(organizations.slug, slug))
 			.limit(1);
+		return row;
+	};
+	const findLooseHostSlug = async (
+		slug: string
+	): Promise<{ id: string; slug: string } | undefined> => {
+		const normalized = slug.toLowerCase().replace(/[^a-z0-9]/g, '');
+		if (!normalized) return undefined;
+		const rows = await db
+			.select({ id: organizations.id, slug: organizations.slug })
+			.from(organizations);
+		const matches = rows.filter(
+			(row) => row.slug.toLowerCase().replace(/[^a-z0-9]/g, '') === normalized
+		);
+		return matches.length === 1 ? matches[0] : undefined;
+	};
+	if (input.orgSlug?.trim()) {
+		const slug = input.orgSlug.trim().toLowerCase();
+		const row = (await findExactSlug(slug)) ?? (await findLooseHostSlug(slug));
 		if (row) return { orgId: row.id, slug: row.slug, source: 'url' };
 	}
 	const hostSlug = input.hostname ? organizationSlugFromHostname(input.hostname) : null;
 	if (hostSlug) {
-		const [row] = await db
-			.select({ id: organizations.id, slug: organizations.slug })
-			.from(organizations)
-			.where(eq(organizations.slug, hostSlug))
-			.limit(1);
+		// Prefer exact slug; also allow hosts like `orga.*` to address org slug `org-a`.
+		const row = (await findExactSlug(hostSlug)) ?? (await findLooseHostSlug(hostSlug));
 		if (row) return { orgId: row.id, slug: row.slug, source: 'host' };
 	}
 	const [fallback] = await db

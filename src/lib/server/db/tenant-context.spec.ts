@@ -35,6 +35,8 @@ describe.skipIf(!hasTestDatabaseUrl())('TenantContext & organization resolution'
 		expect(organizationSlugFromHostname('localhost')).toBeNull();
 		expect(organizationSlugFromHostname('127.0.0.1')).toBeNull();
 		expect(organizationSlugFromHostname('docs.example.com')).toBeNull();
+		expect(organizationSlugFromHostname('org-a.localhost')).toBe('org-a');
+		expect(organizationSlugFromHostname('example.com')).toBeNull();
 	});
 
 	it('resolves default org, host org, and allows same workspace slug per organization', async () => {

@@ -258,7 +258,7 @@ flowchart LR
 </Tabs>
 
 <CodeGroup title="Shell">
-<pre><code>echo ok</code></pre>
+echo ok
 </CodeGroup>
 
 <CardGroup>
@@ -270,9 +270,9 @@ flowchart LR
 <AccordionItem title="如何部署？">使用 Docker Compose。</AccordionItem>
 </Accordion>
 
-<Snippet name="shared-note" />
+Shared **snippet** body with [安裝](/w/docs-assets/guides/install).
 
-![架構圖](/_api/assets/11111111-1111-4111-8111-111111111111)
+![架構圖](/w/docs-assets/_assets/11111111-1111-4111-8111-111111111111)
 
 ## API Reference
 
