@@ -980,7 +980,7 @@ async function main() {
   await check('Phase 6B Reader Assistant RAG, citations, unanswered, handoff', async () => {
     const reindex = await runCommandAsync(
       pnpmCommand,
-      ['run', 'docs:reindex', '--workspace', 'default', '--format', 'json'],
+      ['--silent', 'run', 'docs:reindex', '--workspace', 'default', '--format', 'json'],
       {
         cwd: ROOT,
         env: { ...process.env, DATABASE_URL: databaseUrl, ...providerEnv },

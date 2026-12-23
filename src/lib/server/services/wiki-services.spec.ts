@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { renderExcalidrawSceneToSvg } from '../../domain/drawing/excalidraw-svg.js';
-import { closeTestDatabase, resetTestDatabase } from '../db/test-helpers.js';
+import { closeTestDatabase, hasTestDatabaseUrl, resetTestDatabase } from '../db/test-helpers.js';
 import {
 	getPendingProposalCount,
 	listWorkspaceProposals,
@@ -84,7 +84,7 @@ import {
 	updateWorkspace
 } from './workspace.service.js';
 
-describe('PostgreSQL wiki services integration', () => {
+describe.skipIf(!hasTestDatabaseUrl())('PostgreSQL wiki services integration', () => {
 	beforeAll(async () => {
 		await resetTestDatabase();
 	});

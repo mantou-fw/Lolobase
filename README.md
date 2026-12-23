@@ -196,11 +196,13 @@ docker compose up -d --build
 # 3. Wait until services show "(healthy)" (first start initializes pgdata and runs extensions):
 docker compose ps
 
-# 4. Check the public health endpoint (200 {"status":"ok"} when DB is reachable):
+# 4. Check the public readiness/health endpoint (200 {"status":"ok"} once DB is bootstrapped):
 curl -fsS http://localhost:3000/_health
 ```
 
-Open **http://localhost:3000** — the **first account you create becomes the Administrator**. On first database access `bootstrapDb()` ensures `pgcrypto`/`pg_trgm`/`vector`, applies migrations from `drizzle/`, and seeds the default workspace/roles (idempotent; give the very first page load a few seconds).
+`/_health` is a real readiness check: it runs/awaits `bootstrapDb()` (ensures `pgcrypto`/`pg_trgm`/`vector`, applies `drizzle/` migrations, seeds default workspace/roles idempotently) and checks `SELECT 1`, returning `503 {"status":"degraded"}` (`Cache-Control: no-store`) until the database is ready and `200 {"status":"ok"}` once ready. The first probe on a brand-new database can take a few seconds while migrations run; because Docker/Compose healthchecks poll `/_health`, a `(healthy)` status means migrations and seed have already completed. Later probes are fast (bootstrap is memoized and only re-runs after a failure). If `bootstrapDb()` cannot finish within the probe's bounded timeout (~3.5s), that probe returns `503` and a later probe retries.
+
+Open **http://localhost:3000** — the **first account you create becomes the Administrator**.
 
 ### Optional profiles (E17 / E18 — opt-in, not used by the app yet)
 By default **only** `postgres` and `lolobase` start. Optional S3 storage and Redis profiles are ready for E17 (`T-20261223-09`) and E18 (`T-20261223-10`) — **the application does not connect to them yet**:
@@ -209,7 +211,7 @@ By default **only** `postgres` and `lolobase` start. Optional S3 storage and Red
 docker compose --profile s3 --profile redis up -d
 ```
 
-- **MinIO-compatible S3** (`s3` profile): S3 API on `http://127.0.0.1:${MINIO_API_PORT:-9000}`, web console on `http://127.0.0.1:${MINIO_CONSOLE_PORT:-9001}` (`MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` from `.env`). Note: upstream retired official `minio/minio` community Docker Hub images; this profile uses a pinned multi-arch build of the community-maintained MinIO fork (`pgsty/minio`), which is CLI/env/S3-compatible.
+- **MinIO-compatible S3** (`s3` profile): S3 API on `http://127.0.0.1:${MINIO_API_PORT:-9000}`, web console on `http://127.0.0.1:${MINIO_CONSOLE_PORT:-9001}` (`MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` from `.env`). Note: upstream retired official `minio/minio` community Docker Hub images; this profile uses a pinned multi-arch build of the community-maintained MinIO fork (`pgsty/minio`), which is CLI/env/S3-compatible. `pgsty/minio` (Silo) is licensed under **AGPL-3.0** (like upstream MinIO) — it is optional and off by default, and does not affect the MIT Lolobase application image.
 - **Redis** (`redis` profile): bound to `127.0.0.1:${REDIS_PORT:-6379}` for local debugging only.
 - When running `logs`, `stop`, `down`, or `ps` on a stack started with profiles, pass the same `--profile s3 --profile redis` flags so Compose manages those services too.
 
@@ -260,6 +262,7 @@ docker compose down -v
 - **Never commit `.env`** (already gitignored) and **never expose default passwords** publicly. Change `POSTGRES_PASSWORD`, `MINIO_ROOT_PASSWORD` (min 8 chars), and `WIKI_SESSION_SECRET`; prefer hex passwords (`openssl rand -hex 32`) so `DATABASE_URL` needs no URL-encoding.
 - **Port exposure**: PostgreSQL (`5432`), MinIO (`9000`/`9001`), and Redis (`6379`) are published on **`127.0.0.1` only** — keep it that way. The app port `${LOLOBASE_PORT:-3000}:3000` listens on all interfaces; restrict it to `"127.0.0.1:${LOLOBASE_PORT:-3000}:3000"` in `docker-compose.yml` if you terminate TLS in a local reverse proxy, and set `ORIGIN` and `PUBLIC_SITE_URL` in `.env` to your `https://` public URL (otherwise SvelteKit's origin/CSRF checks reject cross-origin form posts).
 - **Compose env vs local dev `.env`**: Compose overrides `DATABASE_URL` (always `postgres:5432`) and `WIKI_ASSETS_DIR` (`/data/assets`, backed by the `lolobase_data` named volume) for the app container, so your host-local `DATABASE_URL` in `.env` cannot accidentally point the container at `localhost`. Other app variables (`PG_*`, `WIKI_KROKI_URL`, `GITHUB_*`, `EMBEDDING_*`, `READER_*`, `OPENAPI_ALLOWED_BASE_URLS`, `PUBLIC_SITE_URL`) pass through from `.env`. If a value contains a literal `$`, write it as `$$` in `.env` so Compose interpolation does not expand it.
+- **Direct `docker run` (without Compose)**: the image defaults `ORIGIN` to `http://localhost:3000` (Compose also defaults `ORIGIN` to `${ORIGIN:-http://localhost:3000}`). For any real hostname or reverse proxy — whether via Compose `.env` or `docker run -e` — override `ORIGIN` and `PUBLIC_SITE_URL` with your public `https://` URL.
 
 ---
 
