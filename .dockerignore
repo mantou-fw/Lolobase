@@ -1,0 +1,45 @@
+# Git metadata and CI config are not needed to build the app
+.git
+.gitignore
+.github
+
+# Installed dependencies and build artifacts (rebuilt inside the image)
+node_modules
+**/node_modules
+build
+.svelte-kit
+.output
+dist
+
+# Local environment files and secrets (never ship into image layers)
+.env
+.env.*
+!.env.example
+.deploy.local.json
+*.key
+*.pem
+
+# Local runtime data and uploads
+data
+/data
+*.db
+*.sqlite
+*.sqlite3
+
+# Infrastructure local state
+**/.terraform
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+
+# Local OS / editor noise
+.DS_Store
+Thumbs.db
+*.log
+
+# Docker self-references
+Dockerfile
+.dockerignore
+docker-compose.yml
+docker-compose.override.yml

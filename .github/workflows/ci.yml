@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify (check, test, docs:check, build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: lolobase
+          POSTGRES_PASSWORD: lolobase
+          POSTGRES_DB: lolobase_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U lolobase -d lolobase_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgres://lolobase:lolobase@127.0.0.1:5432/lolobase_test
+      PGVECTOR_ENABLED: 'true'
+      PG_SSL_MODE: disable
+      WIKI_SESSION_SECRET: ci-only-not-a-real-secret-0123456789abcdef0123456789abcdef
+      ORIGIN: http://localhost:3000
+      PUBLIC_SITE_URL: http://localhost:3000
+      # NODE_ENV is intentionally not forced globally so pnpm installs devDependencies
+      # and Vitest controls its own test environment.
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Service containers start before checkout, so workspace init SQL cannot be
+      # mounted into them. Create and verify required extensions explicitly via pg.
+      - name: Enable and verify PostgreSQL extensions
+        run: |
+          node --input-type=module <<'EOF'
+          import pg from 'pg';
+
+          const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+          try {
+            await client.connect();
+            await client.query('CREATE EXTENSION IF NOT EXISTS pgcrypto;');
+            await client.query('CREATE EXTENSION IF NOT EXISTS pg_trgm;');
+            await client.query('CREATE EXTENSION IF NOT EXISTS vector;');
+            const { rows } = await client.query('SELECT extname FROM pg_extension');
+            const found = new Set(rows.map((row) => row.extname));
+            for (const ext of ['pgcrypto', 'pg_trgm', 'vector']) {
+              if (!found.has(ext)) {
+                throw new Error(`Required PostgreSQL extension missing after CREATE EXTENSION: ${ext}`);
+              }
+            }
+            console.log('PostgreSQL extensions verified:', [...found].sort().join(', '));
+          } catch (error) {
+            console.error('Failed to enable or verify PostgreSQL extensions:', error);
+            process.exitCode = 1;
+          } finally {
+            await client.end().catch(() => {});
+          }
+          EOF
+
+      - name: Typecheck (pnpm check)
+        run: pnpm check
+
+      # package.json "test" is "vitest run" (single non-watch pass over the whole suite).
+      # Do not use "pnpm test:unit -- --run": pnpm turns it into "vitest -- --run", where
+      # everything after "--" is dropped from option parsing and Vitest can enter watch mode.
+      - name: Run tests (pnpm test)
+        run: pnpm test
+
+      - name: Validate docs (pnpm docs:check)
+        run: pnpm docs:check
+
+      - name: Build (pnpm build)
+        run: pnpm build

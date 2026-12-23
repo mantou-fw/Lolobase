@@ -169,6 +169,100 @@ The suite covers domain logic, security, repository CRUD/workspace isolation, tr
 
 ---
 
+## Self-Hosting with Docker Compose (Clean VM)
+
+One-command self-hosting with PostgreSQL 16 + pgvector, automatic database extension creation (`pgcrypto`, `pg_trgm`, `vector`), Drizzle migrations, and non-root container health checks.
+
+### Prerequisites
+- **Docker Engine 24+** with **Docker Compose v2.20+** (`docker compose version`) — Linux VM recommended (2 GB RAM minimum for build + runtime).
+- **git**
+- Free host port **3000** (or set `LOLOBASE_PORT`), plus free **5432** on `127.0.0.1` for PostgreSQL if you enable its host port (set `POSTGRES_PORT=5433` in `.env` if host port 5432 is already taken — containers always talk to `postgres:5432` internally regardless).
+
+### Clean VM quickstart
+
+```bash
+git clone https://github.com/mantou-fw/Lolobase.git
+cd Lolobase
+cp .env.example .env
+
+# 1. Set a fresh URL-safe DB password and session secret (hex avoids URL-encoding issues):
+sed -i "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=$(openssl rand -hex 32)|" .env
+sed -i "s|^WIKI_SESSION_SECRET=.*|WIKI_SESSION_SECRET=$(openssl rand -hex 32)|" .env
+# (Or edit .env by hand. Without a POSTGRES_PASSWORD entry Compose falls back to dev default "lolobase".)
+
+# 2. Build and start PostgreSQL + Lolobase (detached):
+docker compose up -d --build
+
+# 3. Wait until services show "(healthy)" (first start initializes pgdata and runs extensions):
+docker compose ps
+
+# 4. Check the public health endpoint (200 {"status":"ok"} when DB is reachable):
+curl -fsS http://localhost:3000/_health
+```
+
+Open **http://localhost:3000** — the **first account you create becomes the Administrator**. On first database access `bootstrapDb()` ensures `pgcrypto`/`pg_trgm`/`vector`, applies migrations from `drizzle/`, and seeds the default workspace/roles (idempotent; give the very first page load a few seconds).
+
+### Optional profiles (E17 / E18 — opt-in, not used by the app yet)
+By default **only** `postgres` and `lolobase` start. Optional S3 storage and Redis profiles are ready for E17 (`T-20261223-09`) and E18 (`T-20261223-10`) — **the application does not connect to them yet**:
+
+```bash
+docker compose --profile s3 --profile redis up -d
+```
+
+- **MinIO-compatible S3** (`s3` profile): S3 API on `http://127.0.0.1:${MINIO_API_PORT:-9000}`, web console on `http://127.0.0.1:${MINIO_CONSOLE_PORT:-9001}` (`MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` from `.env`). Note: upstream retired official `minio/minio` community Docker Hub images; this profile uses a pinned multi-arch build of the community-maintained MinIO fork (`pgsty/minio`), which is CLI/env/S3-compatible.
+- **Redis** (`redis` profile): bound to `127.0.0.1:${REDIS_PORT:-6379}` for local debugging only.
+- When running `logs`, `stop`, `down`, or `ps` on a stack started with profiles, pass the same `--profile s3 --profile redis` flags so Compose manages those services too.
+
+### Logs, stop, and upgrade
+
+```bash
+docker compose logs -f --tail=200 lolobase postgres   # follow logs
+docker compose stop                                   # stop containers, keep data volumes
+docker compose start                                  # start stopped containers again
+docker compose down                                   # stop and remove containers/network (keeps volumes)
+
+# Upgrade to the latest code (back up the database first — see below):
+git pull && docker compose up -d --build
+```
+
+Rollback to a previous commit (`git checkout <previous-sha>`) and rerun `docker compose up -d --build`; pair with a pre-upgrade database backup if a migration is not backward-compatible. Downtime during rebuild/restart is expected (rolling zero-downtime deploy is not provided by single-instance Compose).
+
+### Backup and restore
+
+Back up PostgreSQL in custom format (`pg_dump -Fc`) and, if you upload files, the assets volume:
+
+```bash
+docker compose exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -Fc "$POSTGRES_DB"' > lolobase-$(date +%Y%m%d-%H%M%S).dump
+docker compose exec -T lolobase tar -C /data/assets -czf - . > lolobase-assets-$(date +%Y%m%d-%H%M%S).tgz
+```
+
+Restore into a running PostgreSQL container (restores into `POSTGRES_DB`, replacing matching objects; for full disaster recovery restore onto a fresh `pgdata` volume):
+
+```bash
+docker compose stop lolobase
+cat lolobase-YYYYMMDD-HHMMSS.dump | docker compose exec -T postgres sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists --no-owner --exit-on-error'
+docker compose up -d lolobase
+curl -fsS http://localhost:3000/_health
+```
+
+Copy `.dump` / `.tgz` backups **off the VM** on a regular schedule — named volumes on the same VM are not an off-host backup.
+
+### Data reset (destructive warning)
+
+`init.sql` (`docker/postgres/init.sql`) runs **only** when the `pgdata` volume is empty (and on SELinux-enforcing hosts where SELinux blocks reading that bind mount, `bootstrapDb()` still creates the required extensions on first database access). To wipe **all** database data, uploaded assets, and cached seed state permanently:
+
+```bash
+# WARNING: deletes pgdata (entire database) and lolobase_data (all uploaded files) irreversibly!
+docker compose down -v
+```
+
+### Security notes for Compose deployments
+- **Never commit `.env`** (already gitignored) and **never expose default passwords** publicly. Change `POSTGRES_PASSWORD`, `MINIO_ROOT_PASSWORD` (min 8 chars), and `WIKI_SESSION_SECRET`; prefer hex passwords (`openssl rand -hex 32`) so `DATABASE_URL` needs no URL-encoding.
+- **Port exposure**: PostgreSQL (`5432`), MinIO (`9000`/`9001`), and Redis (`6379`) are published on **`127.0.0.1` only** — keep it that way. The app port `${LOLOBASE_PORT:-3000}:3000` listens on all interfaces; restrict it to `"127.0.0.1:${LOLOBASE_PORT:-3000}:3000"` in `docker-compose.yml` if you terminate TLS in a local reverse proxy, and set `ORIGIN` and `PUBLIC_SITE_URL` in `.env` to your `https://` public URL (otherwise SvelteKit's origin/CSRF checks reject cross-origin form posts).
+- **Compose env vs local dev `.env`**: Compose overrides `DATABASE_URL` (always `postgres:5432`) and `WIKI_ASSETS_DIR` (`/data/assets`, backed by the `lolobase_data` named volume) for the app container, so your host-local `DATABASE_URL` in `.env` cannot accidentally point the container at `localhost`. Other app variables (`PG_*`, `WIKI_KROKI_URL`, `GITHUB_*`, `EMBEDDING_*`, `READER_*`, `OPENAPI_ALLOWED_BASE_URLS`, `PUBLIC_SITE_URL`) pass through from `.env`. If a value contains a literal `$`, write it as `$$` in `.env` so Compose interpolation does not expand it.
+
+---
+
 ## Environment Variables
 
 All secrets are strictly **server-only** (`src/env.ts` → `$app/env/private`) and never bundled into `build/client`. See [`.env.example`](.env.example):
