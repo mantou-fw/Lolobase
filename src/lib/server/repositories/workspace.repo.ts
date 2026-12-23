@@ -137,6 +137,47 @@ export async function findWorkspaceBySlug(slug: string): Promise<WorkspaceSummar
 	return getTenantContext()?.orgId ? withTx(run) : run();
 }
 
+export interface WorkspaceTenantScope {
+	workspaceId: string;
+	organizationId: string;
+	slug: string;
+}
+
+/** Minimal tenant identity for background-job payloads (UUID + owning org). */
+export async function findWorkspaceTenantScopeBySlug(
+	slug: string
+): Promise<WorkspaceTenantScope | null> {
+	const db = await getDb();
+	const [row] = await db
+		.select({
+			workspaceId: workspaces.id,
+			organizationId: workspaces.organizationId,
+			slug: workspaces.slug
+		})
+		.from(workspaces)
+		.where(eq(workspaces.slug, slug))
+		.limit(1);
+	return row ?? null;
+}
+
+/** Minimal tenant identity resolved from an internal workspace UUID. */
+export async function findWorkspaceTenantScopeById(
+	id: string
+): Promise<WorkspaceTenantScope | null> {
+	if (!isValidUuid(id)) return null;
+	const db = await getDb();
+	const [row] = await db
+		.select({
+			workspaceId: workspaces.id,
+			organizationId: workspaces.organizationId,
+			slug: workspaces.slug
+		})
+		.from(workspaces)
+		.where(eq(workspaces.id, id))
+		.limit(1);
+	return row ?? null;
+}
+
 export async function insertWorkspace(input: InsertWorkspaceInput): Promise<WorkspaceSummary> {
 	const db = await getDb();
 	const now = toDate(input.now);

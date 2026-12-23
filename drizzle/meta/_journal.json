@@ -127,6 +127,13 @@
 			"when": 1798000000007,
 			"tag": "0017_phase0_carryforward_hardening",
 			"breakpoints": true
+		},
+		{
+			"idx": 18,
+			"version": "7",
+			"when": 1798000000008,
+			"tag": "0018_phase1_search_index",
+			"breakpoints": true
 		}
 	]
 }

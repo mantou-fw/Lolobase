@@ -315,6 +315,28 @@ const openApiBaseUrlSchema = z
 		}
 	}, 'OpenAPI base URL must be an http(s) URL without credentials');
 
+/**
+ * Optional contextual page-menu configuration (E4.3.2). Every field is
+ * optional and defaults to enabled so existing `docs.json` manifests keep
+ * their behavior. Unknown keys are rejected by the enclosing strict schema.
+ */
+const manifestContextualActionsSchema = z
+	.object({
+		copyPage: z.boolean().optional(),
+		viewMarkdown: z.boolean().optional(),
+		openIn: z.boolean().optional(),
+		copyMcpUrl: z.boolean().optional(),
+		ide: z.boolean().optional()
+	})
+	.strict();
+
+const manifestContextualSchema = z
+	.object({
+		enabled: z.boolean().optional(),
+		actions: manifestContextualActionsSchema.optional()
+	})
+	.strict();
+
 const openApiConfigSchema = z
 	.object({
 		sources: z
@@ -340,6 +362,7 @@ export const docsManifestSchema = z
 		versions: manifestVersionsSchema.optional(),
 		redirects: manifestRedirectsSchema.optional(),
 		exclude: manifestExcludeSchema.optional(),
+		contextual: manifestContextualSchema.optional(),
 		openapi: openApiConfigSchema.optional()
 	})
 	.strict()
@@ -478,6 +501,36 @@ export type DocsManifestExcludeRule = {
 	path: string;
 	match: 'exact' | 'prefix' | 'subtree';
 };
+
+/** Fully resolved contextual menu config with PRD defaults applied. */
+export interface DocsManifestContextualConfig {
+	enabled: boolean;
+	actions: {
+		copyPage: boolean;
+		viewMarkdown: boolean;
+		openIn: boolean;
+		copyMcpUrl: boolean;
+		ide: boolean;
+	};
+}
+
+/** Resolve the optional `contextual` manifest block to explicit defaults (enabled). */
+export function resolveManifestContextual(
+	manifest: Pick<DocsManifest, 'contextual'> | null | undefined
+): DocsManifestContextualConfig {
+	const configured = manifest?.contextual;
+	const actions = configured?.actions;
+	return {
+		enabled: configured?.enabled ?? true,
+		actions: {
+			copyPage: actions?.copyPage ?? true,
+			viewMarkdown: actions?.viewMarkdown ?? true,
+			openIn: actions?.openIn ?? true,
+			copyMcpUrl: actions?.copyMcpUrl ?? true,
+			ide: actions?.ide ?? true
+		}
+	};
+}
 
 function normalizeManifestPageRef(
 	ref: string | { path?: string; page?: string; title?: string; label?: string }

@@ -64,6 +64,19 @@ export function tokenizeSearchQuery(query: string): SearchToken[] {
 	return tokens;
 }
 
+/**
+ * CJK bigrams for `doc_chunks.content_bigrams` matching, derived from the same
+ * tokenizer used for queries. Mirrors `lolobase_cjk_bigrams()` in
+ * drizzle/0018_phase1_search_index.sql (both follow CJK_RUN_RE above).
+ */
+export function extractCjkBigrams(text: string): string[] {
+	const bigrams = new Set<string>();
+	for (const token of tokenizeSearchQuery(text)) {
+		if (token.kind === 'cjk' && token.value.length === 2) bigrams.add(token.value);
+	}
+	return [...bigrams].sort();
+}
+
 export function maxEditDistanceForToken(token: string): number {
 	if (token.length <= 3) return 0;
 	if (token.length <= 6) return 1;

@@ -85,6 +85,9 @@ describe('docs validation service and CLI', () => {
 		expect(result.manifestPath).toBe('docs/docs.json');
 		expect(result.openApiFiles).toEqual(['docs/openapi.yaml']);
 		expect(mapDocsFilePathToPagePath('docs/guides/start.mdx', 'docs')).toBe('guides/start');
+		// `mcp` is a reserved top-level public route segment (/w/{ws}/mcp).
+		expect(mapDocsFilePathToPagePath('docs/mcp/server.md', 'docs')).toBeNull();
+		expect(mapDocsFilePathToPagePath('docs/mcp-guide/server.md', 'docs')).toBe('mcp-guide/server');
 		const parsed = parseDocFile(
 			'docs/guide.md',
 			'---\ntitle: "Hello"\ndescription: Desc\n---\nBody'

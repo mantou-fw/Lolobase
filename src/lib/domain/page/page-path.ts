@@ -5,7 +5,13 @@ export interface BreadcrumbItem {
 }
 
 export const RESERVED_PREFIX = '_';
-export const RESERVED_ROOT_SEGMENTS = new Set(['w']);
+/**
+ * Root-level segments owned by public product routes: `w` mounts public
+ * documentation (`/w/{workspace}/...`) and `mcp` is the reserved per-workspace
+ * anonymous MCP endpoint (`/w/{workspace}/mcp`, PHASE1-SPEC E4.1). Wiki pages
+ * can never use these as their first path segment.
+ */
+export const RESERVED_ROOT_SEGMENTS = new Set(['w', 'mcp']);
 export const MAX_PATH_SEGMENT_BYTES = 240;
 
 const VALID_SEGMENT_RE = /^[\p{L}\p{N}\p{M}]+(?:-[\p{L}\p{N}\p{M}]+)*$/u;

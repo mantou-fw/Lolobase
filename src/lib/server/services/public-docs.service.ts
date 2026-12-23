@@ -1,6 +1,15 @@
 ﻿import { createHash } from 'node:crypto';
-import { formatSegmentLabel, isValidPagePath, isValidSegment, normalizePagePath, normalizeSegment } from '../../domain/page/page-path.js';
+import {
+	decodeSafePath,
+	formatSegmentLabel,
+	isReservedPath,
+	isValidPagePath,
+	isValidSegment,
+	normalizePagePath,
+	normalizeSegment
+} from '../../domain/page/page-path.js';
 import { buildRawMarkdownUrl, encodePagePathForUrl } from '../../domain/page/page-markdown.js';
+import { buildPublicMcpPath } from '../../domain/docs/public-page-actions.js';
 import { AGENT_API_ENDPOINTS, MCP_PROMPTS, buildWikiKbSkillMarkdown } from '../../domain/mcp/mcp-guide.js';
 import {
 	findManifestRedirect,
@@ -11,6 +20,7 @@ import {
 	isManifestPathExcluded,
 	normalizeStoredDocsManifest,
 	resolveManifestBranding,
+	resolveManifestContextual,
 	type DocsManifest,
 	type DocsManifestBranding,
 	type DocsManifestNavGroup,
@@ -141,6 +151,115 @@ export function getPublicDocsTextResponseHeaders(
 
 export function getPublicDocsRedirectHeaders(): Record<string, string> {
 	return { 'Cache-Control': 'no-store', Vary: 'Cookie' };
+}
+
+/**
+ * E4.6 HTTP `Link` discovery header for public docs HTML: `llms.txt` index,
+ * the page's raw Markdown alternate, and the anonymous workspace MCP endpoint.
+ * Targets are root-relative and percent-encoded so a page path can never
+ * inject header syntax.
+ */
+export function buildPublicDocsLinkHeader(workspaceSlug: string, pagePath: string): string {
+	const markdown = buildRawMarkdownUrl(workspaceSlug, pagePath);
+	const mcp = buildPublicMcpPath(workspaceSlug);
+	return [
+		'</llms.txt>; rel="llms"',
+		`<${markdown}>; rel="alternate"; type="text/markdown"`,
+		`<${mcp}>; rel="mcp"`
+	].join(', ');
+}
+
+/**
+ * Headers for a Markdown negotiated response (E4.4 / AMB-P1-4): always
+ * `Vary: Accept, Cookie`; authenticated callers stay private/no-store while
+ * anonymous callers keep the public docs revalidation policy + ETag.
+ */
+export function getPublicDocsMarkdownNegotiationHeaders(
+	isAuthenticated: boolean,
+	etag?: string
+): Record<string, string> {
+	if (isAuthenticated) {
+		return {
+			'Cache-Control': 'private, no-store',
+			Vary: 'Accept, Cookie',
+			'X-Content-Type-Options': 'nosniff'
+		};
+	}
+	return {
+		'Cache-Control': resolvePublicDocsCacheControl(),
+		Vary: 'Accept, Cookie',
+		'X-Content-Type-Options': 'nosniff',
+		...(etag ? { ETag: etag } : {})
+	};
+}
+
+function publicDocsMarkdownNotFoundResponse(): Response {
+	return new Response('Not found', {
+		status: 404,
+		headers: {
+			'Content-Type': 'text/plain; charset=utf-8',
+			'Cache-Control': 'no-store',
+			Vary: 'Accept, Cookie',
+			'X-Content-Type-Options': 'nosniff'
+		}
+	});
+}
+
+/**
+ * Resolve `Accept: text/markdown` for a public docs HTML URL (E4.4). Returns
+ * null only when the URL is not a docs page (e.g. the `/search` app route) so
+ * the caller can fall through to normal HTML rendering. Private, draft,
+ * excluded, cross-org and missing pages all share one uniform 404 body.
+ */
+export async function resolvePublicDocsMarkdownNegotiation(input: {
+	pathname: string;
+	origin?: string;
+	bypassCache?: boolean;
+	isAuthenticated?: boolean;
+}): Promise<Response | null> {
+	const match = /^\/w\/([^/]+)(\/.*)?$/.exec(input.pathname);
+	if (!match) return null;
+	const workspaceSlug = normalizeSegment(decodeSafePath(match[1] ?? ''));
+	if (!workspaceSlug || !isValidSegment(workspaceSlug)) return null;
+	const rest = (match[2] ?? '').replace(/\/+$/, '');
+	if (rest === '/search') return null;
+	let pagePath = normalizePagePath(rest);
+	if (!pagePath) {
+		const homePath = await getPublicDocsHomePath(workspaceSlug, {
+			bypassCache: input.bypassCache
+		});
+		if (!homePath) return publicDocsMarkdownNotFoundResponse();
+		pagePath = homePath;
+	}
+	if (!isValidPagePath(pagePath) || isReservedPath(pagePath)) {
+		return publicDocsMarkdownNotFoundResponse();
+	}
+	const redirectDecision = await resolvePublicDocsRedirectDecision(pagePath, workspaceSlug, {
+		bypassCache: input.bypassCache
+	});
+	if (redirectDecision.kind === 'invalid') return publicDocsMarkdownNotFoundResponse();
+	if (redirectDecision.kind === 'redirect') {
+		return new Response(null, {
+			status: 308,
+			headers: {
+				Location: buildPublicDocsPagePath(workspaceSlug, redirectDecision.to),
+				'Cache-Control': 'no-store',
+				Vary: 'Accept, Cookie'
+			}
+		});
+	}
+	const result = await getPublicPageMarkdownResult(pagePath, workspaceSlug, {
+		bypassCache: input.bypassCache,
+		origin: input.origin
+	});
+	if (!result) return publicDocsMarkdownNotFoundResponse();
+	return new Response(result.content, {
+		status: 200,
+		headers: {
+			'Content-Type': PUBLIC_DOCS_MARKDOWN_CONTENT_TYPE,
+			...getPublicDocsMarkdownNegotiationHeaders(Boolean(input.isAuthenticated), result.etag)
+		}
+	});
 }
 
 /**
@@ -351,6 +470,21 @@ export async function getPublicPages(
 	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG
 ): Promise<PublicPageRecord[]> {
 	return runPublicInTenant(() => listExposedPublicPages(workspaceSlug));
+}
+
+/**
+ * Exposed public page summaries (public + published + manifest exclude +
+ * canRead). Shared-cache backed unless `bypassCache` (authenticated callers).
+ */
+export async function getPublicExposedPageSummaries(
+	workspaceSlug: string,
+	options: { bypassCache?: boolean } = {}
+): Promise<PublicPageSummaryRecord[]> {
+	return runPublicInTenant(async () => {
+		const context = await loadPublicManifestContext(workspaceSlug);
+		if (!context) return [];
+		return getCachedPublicSummaries(context, !options.bypassCache);
+	});
 }
 
 export async function getPublicPageRecord(
@@ -782,6 +916,7 @@ async function computePublicDocsPage(
 			...(openapi ? { openapi } : {}),
 			versions,
 			currentVersionId: currentVersion?.id ?? '',
+			contextual: resolveManifestContextual(manifest),
 			etag
 		}
 	};

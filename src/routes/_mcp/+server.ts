@@ -1,9 +1,12 @@
 import { createHash } from 'node:crypto';
 import { json, type RequestHandler } from '@sveltejs/kit';
 import { handleMcpRpcMessage, MCP_PROTOCOL_VERSION } from '#lib/server/mcp/protocol.js';
+import {
+	dispatchMcpJsonRpcPayload,
+	readMcpJsonRpcPayload
+} from '#lib/server/mcp/streamable-http.js';
 import { authenticateMcpBearerToken } from '#lib/server/services/mcp-token.service.js';
 import type { AuthenticatedMcpContext } from '#lib/server/services/mcp-token.service.js';
-import { readLimitedJsonBody } from '#lib/server/security/request-body.js';
 import {
 	getMcpIpRateLimiter,
 	getMcpTokenRateLimiter,
@@ -126,104 +129,15 @@ export const POST: RequestHandler = async ({ request, getClientAddress }) => {
 	const ctx = auth.context;
 	const limits = resolveMcpRouteLimits();
 
-	const bodyResult = await readLimitedJsonBody(request, limits.maxBodyBytes);
-	if (!bodyResult.ok) {
-		const isTooLarge = bodyResult.status === 413;
-		return json(
-			{
-				jsonrpc: '2.0',
-				id: null,
-				error: {
-					code: isTooLarge ? -32600 : -32700,
-					message: isTooLarge
-						? 'Invalid Request: request payload too large'
-						: 'Parse error: invalid JSON payload'
-				}
-			},
-			{ status: bodyResult.status, headers: MCP_HEADERS }
-		);
-	}
-	const payload = bodyResult.value;
+	const payloadResult = await readMcpJsonRpcPayload(request, limits, MCP_HEADERS);
+	if (!payloadResult.ok) return payloadResult.response;
 
-	if (Array.isArray(payload)) {
-		if (payload.length === 0) {
-			return json(
-				{
-					jsonrpc: '2.0',
-					id: null,
-					error: { code: -32600, message: 'Invalid Request: empty JSON-RPC batch' }
-				},
-				{ status: 400, headers: MCP_HEADERS }
-			);
-		}
-		if (payload.length > limits.maxBatchItems) {
-			return json(
-				{
-					jsonrpc: '2.0',
-					id: null,
-					error: {
-						code: -32600,
-						message: `Invalid Request: JSON-RPC batch exceeds maximum of ${limits.maxBatchItems} items`
-					}
-				},
-				{ status: 400, headers: MCP_HEADERS }
-			);
-		}
-		// Bounded concurrency worker pool (never Promise.all over unbounded items).
-		const responses: Array<Awaited<ReturnType<typeof handleMcpRpcMessage>>> = new Array(
-			payload.length
-		).fill(null);
-		const workerCount = Math.min(limits.maxBatchConcurrency, payload.length);
-		let nextIndex = 0;
-		const workers = Array.from({ length: workerCount }, async () => {
-			for (;;) {
-				const index = nextIndex;
-				nextIndex += 1;
-				if (index >= payload.length) break;
-				const entry = payload[index];
-				try {
-					responses[index] = await handleMcpRpcMessage(ctx, entry);
-				} catch {
-					const id =
-						entry && typeof entry === 'object' && 'id' in entry
-							? ((entry as { id?: string | number | null }).id ?? null)
-							: null;
-					responses[index] = {
-						jsonrpc: '2.0',
-						id,
-						error: { code: -32603, message: 'Internal error' }
-					};
-				}
-			}
-		});
-		await Promise.all(workers);
-		const filtered = responses.filter((entry) => entry !== null);
-		if (filtered.length === 0) {
-			return new Response(null, { status: 202, headers: MCP_HEADERS });
-		}
-		return json(filtered, { headers: MCP_HEADERS });
-	}
-
-	let response;
-	try {
-		response = await handleMcpRpcMessage(ctx, payload);
-	} catch {
-		return json(
-			{
-				jsonrpc: '2.0',
-				id:
-					payload && typeof payload === 'object' && 'id' in payload
-						? ((payload as { id?: string | number | null }).id ?? null)
-						: null,
-				error: { code: -32603, message: 'Internal error' }
-			},
-			{ status: 200, headers: MCP_HEADERS }
-		);
-	}
-	if (response === null) {
-		return new Response(null, { status: 202, headers: MCP_HEADERS });
-	}
-	return json(response, { headers: MCP_HEADERS });
+	return dispatchMcpJsonRpcPayload(
+		payloadResult.payload,
+		limits,
+		(entry) => handleMcpRpcMessage(ctx, entry),
+		MCP_HEADERS
+	);
 };
 
 export const DELETE: RequestHandler = async ({ request, getClientAddress }) => {

@@ -102,6 +102,43 @@ export async function recordPageCopyEvent(
 	return { recorded: true, eventId: event.id };
 }
 
+export interface PublicCopyMarkdownEventInput {
+	workspaceSlug: string;
+	pageId?: string | null;
+	pagePath: string;
+}
+
+/**
+ * Records a public anonymous `copy_markdown` in `docs_events` and the unified
+ * `events` table (`actor_kind: 'human'`). Callers have already validated public
+ * visibility and consumed a hashed-IP rate-limit bucket; no raw client address
+ * is accepted or stored here.
+ */
+export async function recordPublicCopyMarkdownEvent(
+	input: PublicCopyMarkdownEventInput
+): Promise<{ eventId: string }> {
+	const pagePath = normalizePagePath(input.pagePath);
+	if (!pagePath || !isValidPagePath(pagePath)) {
+		throw new AnalyticsInputError('Invalid page path');
+	}
+	const event = await insertDocsEvent({
+		workspaceId: input.workspaceSlug,
+		eventType: 'copy_markdown',
+		pageId: input.pageId ?? null,
+		pagePath,
+		metadata: {}
+	});
+	await recordEvent({
+		workspaceSlug: input.workspaceSlug,
+		type: 'copy_markdown',
+		actorKind: 'human',
+		actorId: null,
+		path: pagePath,
+		meta: { docsEventId: event.id }
+	});
+	return { eventId: event.id };
+}
+
 export async function recordMcpToolCall(input: {
 	workspaceSlug: string;
 	toolName: unknown;

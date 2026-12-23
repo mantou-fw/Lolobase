@@ -2,6 +2,7 @@
 	import { Clock } from '@lucide/svelte';
 	import PageToc from '#lib/components/wiki/PageToc.svelte';
 	import PublicMarkdownEnhancer from './PublicMarkdownEnhancer.svelte';
+	import PublicPageActions from '#lib/components/docs/PublicPageActions.svelte';
 	import { formatRelativeDate } from '#lib/domain/format.js';
 	import { buildBreadcrumbs } from '#lib/domain/page/page-path.js';
 	import type { PublicDocsPageData } from '#lib/domain/docs/public-docs.types.js';
@@ -71,6 +72,9 @@
 				<h1 class="text-2xl font-bold leading-tight tracking-tight text-foreground sm:text-3xl">
 					{pageData.title}
 				</h1>
+				<div class="ml-auto">
+					<PublicPageActions {pageData} />
+				</div>
 			</div>
 			{#if pageData.description}
 				<p class="mt-2 text-sm text-muted-foreground sm:text-base">{pageData.description}</p>
