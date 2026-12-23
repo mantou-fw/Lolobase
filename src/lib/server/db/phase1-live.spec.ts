@@ -8,6 +8,12 @@ import { pages } from './schema.js';
 loadTestEnv();
 
 const REQUIRED_TABLES = [
+	'account',
+	'invitation',
+	'member',
+	'organizations',
+	'session',
+	'verification',
 	'workspaces',
 	'users',
 	'roles',
@@ -47,14 +53,14 @@ describe.skipIf(!hasTestDatabaseUrl())('Phase 1 live PostgreSQL verification', (
 		await closeTestDatabase();
 	});
 
-	it('creates all 28 tables, required indexes, extensions, and generated search vectors', async () => {
+	it('creates all 34 tables, required indexes, extensions, and generated search vectors', async () => {
 		const tableRows = await getPool().query<{ table_name: string }>(
 			`SELECT table_name FROM information_schema.tables
 			 WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
 			 ORDER BY table_name`
 		);
 		const tableNames = tableRows.rows.map((row) => row.table_name);
-		expect(tableNames.length).toBe(28);
+		expect(tableNames.length).toBe(34);
 		expect(tableNames.slice().sort()).toEqual([...REQUIRED_TABLES].sort());
 
 		const indexRows = await getPool().query<{ indexname: string; indexdef: string }>(

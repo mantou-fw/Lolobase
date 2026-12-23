@@ -1,10 +1,4 @@
-import {
-	createHash,
-	randomBytes,
-	scrypt as scryptCallback,
-	timingSafeEqual
-} from 'node:crypto';
-import { promisify } from 'node:util';
+import { createHash, randomBytes } from 'node:crypto';
 import { and, asc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
 import type { PublicUser, UserRole } from '../../domain/auth/auth.types.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
@@ -12,6 +6,7 @@ import { getDb } from '../db/bootstrap.js';
 import { withTx, type Database, type DbTransaction } from '../db/client.js';
 import { isValidUuid } from '../db/record-id.js';
 import {
+	accounts,
 	roles,
 	sessions,
 	users,
@@ -19,6 +14,12 @@ import {
 	workspaces,
 	type UserRow
 } from '../db/schema.js';
+import { ensureOrganizationMember } from './organization.repo.js';
+import {
+	DUMMY_PASSWORD_HASH,
+	hashNativePassword,
+	verifyNativePassword
+} from '../security/password.js';
 
 export interface NativeAuthResult {
 	accessToken: string;
@@ -28,17 +29,9 @@ export interface NativeAuthResult {
 type UserExecutor = Database | DbTransaction;
 
 const ACCESS_TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 7;
-const PASSWORD_KEY_LENGTH = 64;
 const REGISTRATION_LOCK_KEY = 20261223;
-// Valid scrypt-shaped dummy hash used to equalize sign-in timing for unknown emails.
-const DUMMY_PASSWORD_HASH = `scrypt$${'0'.repeat(32)}$${'0'.repeat(PASSWORD_KEY_LENGTH * 2)}`;
 
-const scryptAsync = promisify(scryptCallback) as (
-	password: string | Buffer,
-	salt: string | Buffer,
-	keylen: number
-) => Promise<Buffer>;
-
+export { hashNativePassword, verifyNativePassword } from '../security/password.js';
 function normalizeEmail(email: string): string {
 	return email.trim().toLowerCase();
 }
@@ -64,33 +57,6 @@ export function toPublicUser(
 		avatarColor: row.avatarColor || '#6366f1',
 		createdAt: row.createdAt.toISOString()
 	};
-}
-
-/** Hash a password with scrypt + per-user random salt (never stored in plaintext). */
-export async function hashNativePassword(password: string): Promise<string> {
-	const salt = randomBytes(16).toString('hex');
-	const derived = await scryptAsync(password, salt, PASSWORD_KEY_LENGTH);
-	return `scrypt$${salt}$${derived.toString('hex')}`;
-}
-
-export async function verifyNativePassword(
-	password: string,
-	storedHash: string | null | undefined
-): Promise<boolean> {
-	if (!storedHash) return false;
-	const [scheme, salt, hexHash] = storedHash.split('$');
-	if (scheme !== 'scrypt' || !salt || !hexHash) return false;
-
-	let expected: Buffer;
-	try {
-		expected = Buffer.from(hexHash, 'hex');
-	} catch {
-		return false;
-	}
-	if (expected.length === 0) return false;
-
-	const actual = await scryptAsync(password, salt, expected.length);
-	return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
 function hashAccessToken(token: string): string {
@@ -182,6 +148,25 @@ async function insertSessionToken(
 		createdAt: now
 	});
 	return accessToken;
+}
+
+async function insertCredentialAccount(
+	executor: UserExecutor,
+	userId: string,
+	passwordHash: string,
+	now: Date
+): Promise<void> {
+	await executor
+		.insert(accounts)
+		.values({
+			accountId: userId,
+			providerId: 'credential',
+			userId,
+			password: passwordHash,
+			createdAt: now,
+			updatedAt: now
+		})
+		.onConflictDoNothing({ target: [accounts.providerId, accounts.accountId] });
 }
 
 export async function countUsers(): Promise<number> {
@@ -276,6 +261,11 @@ export async function signupNativeUser(input: {
 					set: { roleId, updatedAt: now }
 				});
 
+			await insertCredentialAccount(tx, created.id, passwordHash, now);
+			await ensureOrganizationMember(tx, {
+				userId: created.id,
+				role: input.role === 'admin' ? 'owner' : 'member'
+			});
 			const accessToken = await insertSessionToken(tx, created.id, workspaceId, now);
 			return { accessToken, user: toPublicUser(created) };
 		});
@@ -340,6 +330,11 @@ export async function registerNativeUser(input: {
 					set: { roleId, updatedAt: now }
 				});
 
+			await insertCredentialAccount(tx, created.id, passwordHash, now);
+			await ensureOrganizationMember(tx, {
+				userId: created.id,
+				role: role === 'admin' ? 'owner' : 'member'
+			});
 			const accessToken = await insertSessionToken(tx, created.id, workspaceId, now);
 			return { accessToken, user: toPublicUser(created) };
 		});
@@ -368,11 +363,22 @@ export async function signinNativeUser(
 		await verifyNativePassword(password, DUMMY_PASSWORD_HASH);
 		throw new Error('Invalid email or password');
 	}
-	if (!row.passwordHash) {
+	let effectiveHash = row.passwordHash;
+	if (!effectiveHash) {
+		const [credential] = await db
+			.select({ password: accounts.password })
+			.from(accounts)
+			.where(
+				and(eq(accounts.userId, row.id), eq(accounts.providerId, 'credential'))
+			)
+			.limit(1);
+		effectiveHash = credential?.password ?? '';
+	}
+	if (!effectiveHash) {
 		await verifyNativePassword(password, DUMMY_PASSWORD_HASH);
 		throw new Error('Invalid email or password');
 	}
-	const passwordValid = await verifyNativePassword(password, row.passwordHash);
+	const passwordValid = await verifyNativePassword(password, effectiveHash);
 	if (!passwordValid) {
 		throw new Error('Invalid email or password');
 	}

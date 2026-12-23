@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+	bigint,
 	boolean,
 	customType,
 	date,
@@ -78,10 +79,30 @@ const tsvector = customType<{ data: string; driverData: string }>({
 const timestampWithTimezone = (name: string) =>
 	timestamp(name, { withTimezone: true, mode: 'date' });
 
+/** Better Auth organization (tenant root). */
+export const organizations = pgTable(
+	'organizations',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		name: text('name').notNull(),
+		slug: text('slug').notNull(),
+		logo: text('logo'),
+		metadata: text('metadata'),
+		/** Monotonic permission-revision counter (E18 cache invalidation). */
+		permissionRevision: bigint('permission_revision', { mode: 'number' }).notNull().default(1),
+		createdAt: timestampWithTimezone('created_at').notNull().defaultNow(),
+		updatedAt: timestampWithTimezone('updated_at').notNull().defaultNow()
+	},
+	(t) => [uniqueIndex('organizations_slug_unique').on(t.slug)]
+);
+
 export const workspaces = pgTable(
 	'workspaces',
 	{
 		id: uuid('id').primaryKey().defaultRandom(),
+		organizationId: uuid('organization_id')
+			.notNull()
+			.references(() => organizations.id, { onDelete: 'cascade' }),
 		slug: text('slug').notNull(),
 		name: text('name').notNull(),
 		description: text('description').notNull().default(''),
@@ -96,7 +117,8 @@ export const workspaces = pgTable(
 		updatedAt: timestampWithTimezone('updated_at').notNull().defaultNow()
 	},
 	(t) => [
-		uniqueIndex('workspaces_slug_unique').on(t.slug),
+		uniqueIndex('workspaces_organization_slug_unique').on(t.organizationId, t.slug),
+		index('workspaces_organization_idx').on(t.organizationId),
 		index('workspaces_is_default_idx').on(t.isDefault)
 	]
 );
@@ -112,12 +134,120 @@ export const users = pgTable(
 		role: text('role').notNull().default('editor'),
 		passwordHash: text('password_hash').notNull().default(''),
 		avatarColor: text('avatar_color').notNull().default('#6366f1'),
+		/** Better Auth user fields. */
+		emailVerified: boolean('email_verified').notNull().default(false),
+		image: text('image'),
 		createdAt: timestampWithTimezone('created_at').notNull().defaultNow(),
 		updatedAt: timestampWithTimezone('updated_at').notNull().defaultNow()
 	},
 	(t) => [
 		uniqueIndex('users_email_unique').on(t.email),
 		index('users_role_idx').on(t.role)
+	]
+);
+
+/** Better Auth credential / OAuth account rows. */
+export const accounts = pgTable(
+	'account',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		accountId: text('account_id').notNull(),
+		providerId: text('provider_id').notNull(),
+		userId: uuid('user_id')
+			.notNull()
+			.references(() => users.id, { onDelete: 'cascade' }),
+		accessToken: text('access_token'),
+		refreshToken: text('refresh_token'),
+		idToken: text('id_token'),
+		accessTokenExpiresAt: timestampWithTimezone('access_token_expires_at'),
+		refreshTokenExpiresAt: timestampWithTimezone('refresh_token_expires_at'),
+		scope: text('scope'),
+		password: text('password'),
+		createdAt: timestampWithTimezone('created_at').notNull().defaultNow(),
+		updatedAt: timestampWithTimezone('updated_at').notNull().defaultNow()
+	},
+	(t) => [
+		uniqueIndex('account_provider_account_unique').on(t.providerId, t.accountId),
+		index('account_user_idx').on(t.userId)
+	]
+);
+
+/** Better Auth browser sessions (separate from legacy native API token table `sessions`). */
+export const authSessions = pgTable(
+	'session',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		expiresAt: timestampWithTimezone('expires_at').notNull(),
+		token: text('token').notNull(),
+		createdAt: timestampWithTimezone('created_at').notNull().defaultNow(),
+		updatedAt: timestampWithTimezone('updated_at').notNull().defaultNow(),
+		ipAddress: text('ip_address'),
+		userAgent: text('user_agent'),
+		userId: uuid('user_id')
+			.notNull()
+			.references(() => users.id, { onDelete: 'cascade' }),
+		activeOrganizationId: uuid('active_organization_id')
+	},
+	(t) => [
+		uniqueIndex('session_token_unique').on(t.token),
+		index('session_user_idx').on(t.userId),
+		index('session_expires_idx').on(t.expiresAt)
+	]
+);
+
+export const verifications = pgTable(
+	'verification',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		identifier: text('identifier').notNull(),
+		value: text('value').notNull(),
+		expiresAt: timestampWithTimezone('expires_at').notNull(),
+		createdAt: timestampWithTimezone('created_at').notNull().defaultNow(),
+		updatedAt: timestampWithTimezone('updated_at').notNull().defaultNow()
+	},
+	(t) => [index('verification_identifier_idx').on(t.identifier)]
+);
+
+/** Better Auth organization plugin member rows (organization-level; workspace_members remains workspace RBAC). */
+export const organizationMembers = pgTable(
+	'member',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		organizationId: uuid('organization_id')
+			.notNull()
+			.references(() => organizations.id, { onDelete: 'cascade' }),
+		userId: uuid('user_id')
+			.notNull()
+			.references(() => users.id, { onDelete: 'cascade' }),
+		role: text('role').notNull().default('member'),
+		createdAt: timestampWithTimezone('created_at').notNull().defaultNow()
+	},
+	(t) => [
+		uniqueIndex('member_organization_user_unique').on(t.organizationId, t.userId),
+		index('member_organization_idx').on(t.organizationId),
+		index('member_user_idx').on(t.userId)
+	]
+);
+
+export const invitations = pgTable(
+	'invitation',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		organizationId: uuid('organization_id')
+			.notNull()
+			.references(() => organizations.id, { onDelete: 'cascade' }),
+		email: text('email').notNull(),
+		role: text('role').notNull().default('member'),
+		status: text('status').notNull().default('pending'),
+		expiresAt: timestampWithTimezone('expires_at'),
+		createdAt: timestampWithTimezone('created_at').notNull().defaultNow(),
+		inviterId: uuid('inviter_id')
+			.notNull()
+			.references(() => users.id, { onDelete: 'cascade' })
+	},
+	(t) => [
+		index('invitation_organization_idx').on(t.organizationId),
+		index('invitation_email_idx').on(t.email)
 	]
 );
 
@@ -823,6 +953,7 @@ export const searchAnalytics = pgTable(
 	]
 );
 
+export type OrganizationRow = typeof organizations.$inferSelect;
 export type WorkspaceRow = typeof workspaces.$inferSelect;
 export type NewWorkspaceRow = typeof workspaces.$inferInsert;
 export type UserRow = typeof users.$inferSelect;

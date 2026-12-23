@@ -3,8 +3,10 @@ import type { WorkspaceSummary } from '../../domain/workspace/workspace.types.js
 import { getDb } from '../db/bootstrap.js';
 import { isValidUuid } from '../db/record-id.js';
 import { workspaceMembers, workspaces, type WorkspaceRow } from '../db/schema.js';
+import { ensureDefaultOrganization } from './organization.repo.js';
 
 export interface InsertWorkspaceInput {
+	organizationId?: string;
 	slug: string;
 	name: string;
 	description: string;
@@ -85,9 +87,12 @@ export async function findWorkspaceBySlug(slug: string): Promise<WorkspaceSummar
 export async function insertWorkspace(input: InsertWorkspaceInput): Promise<WorkspaceSummary> {
 	const db = await getDb();
 	const now = toDate(input.now);
+	const organizationId =
+		input.organizationId ?? (await ensureDefaultOrganization(db));
 	const [created] = await db
 		.insert(workspaces)
 		.values({
+			organizationId,
 			slug: input.slug,
 			name: input.name,
 			description: input.description,

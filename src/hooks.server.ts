@@ -5,6 +5,13 @@ import { WORKSPACE_COOKIE_NAME } from '#lib/server/security/workspace-context.js
 import { verifyNativeAccessToken } from '#lib/server/services/auth.service.js';
 import { PUBLIC_DOCS_HTML_CACHE_CONTROL } from '#lib/server/services/public-docs.service.js';
 import { resolveActiveWorkspaceMembership } from '#lib/server/repositories/membership.repo.js';
+import { findPublicUserById } from '#lib/server/repositories/user.repo.js';
+import { getBetterAuth } from '#lib/server/auth.js';
+
+function hasBetterAuthCookie(cookieHeader: string | null): boolean {
+	if (!cookieHeader) return false;
+	return /(?:^|;\s*)(?:__Secure-)?better-auth\.session_token=/.test(cookieHeader);
+}
 
 const PUBLIC_EXACT_PATHS = new Set([
 	'/_auth',
@@ -41,7 +48,20 @@ function buildSafeRedirectTarget(pathname: string, search: string): string {
 
 export const handle: Handle = async ({ event, resolve }) => {
 	const token = event.cookies.get(AUTH_COOKIE_NAME);
-	const user = await verifyNativeAccessToken(token);
+	let user = await verifyNativeAccessToken(token);
+	const cookieHeader = event.request?.headers?.get('cookie') ?? null;
+	if (!user && hasBetterAuthCookie(cookieHeader)) {
+		try {
+			const session = await getBetterAuth().api.getSession({
+				headers: event.request.headers
+			});
+			if (session?.user?.id) {
+				user = await findPublicUserById(session.user.id);
+			}
+		} catch {
+			// Invalid/expired Better Auth cookie: stay anonymous.
+		}
+	}
 	const rawWorkspaceCookie = event.cookies.get(WORKSPACE_COOKIE_NAME);
 	const membership = user
 		? await resolveActiveWorkspaceMembership(user.id, rawWorkspaceCookie)

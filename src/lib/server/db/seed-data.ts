@@ -4,6 +4,7 @@ import { normalizeSegment } from '../../domain/page/page-path.js';
 import { SYSTEM_ROLE_SEEDS } from '../../domain/rbac/rbac.policy.js';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { db as defaultDb, type Database, type DbTransaction } from './client.js';
+import { ensureDefaultOrganization } from '../repositories/organization.repo.js';
 import { INITIAL_SEED_PAGES } from './seed-pages.js';
 import {
 	pageLinks,
@@ -34,11 +35,17 @@ async function seedInTransaction(
 	tx: DbTransaction,
 	now: Date
 ): Promise<SeedSummary> {
-	// 1. Default workspace (idempotent by unique slug).
+	// 1. Default organization + workspace (idempotent by unique slug).
+	const organizationId = await ensureDefaultOrganization(tx, now);
 	let [workspace] = await tx
 		.select({ id: workspaces.id })
 		.from(workspaces)
-		.where(eq(workspaces.slug, DEFAULT_WORKSPACE_SLUG))
+		.where(
+			and(
+				eq(workspaces.organizationId, organizationId),
+				eq(workspaces.slug, DEFAULT_WORKSPACE_SLUG)
+			)
+		)
 		.limit(1);
 
 	let workspaceCreated = false;
@@ -46,6 +53,7 @@ async function seedInTransaction(
 		const inserted = await tx
 			.insert(workspaces)
 			.values({
+				organizationId,
 				slug: DEFAULT_WORKSPACE_SLUG,
 				name: 'Wiki KB',
 				description: 'Local-first SvelteKit + PostgreSQL Knowledge Base',
@@ -57,7 +65,7 @@ async function seedInTransaction(
 				createdAt: now,
 				updatedAt: now
 			})
-			.onConflictDoNothing({ target: workspaces.slug })
+			.onConflictDoNothing({ target: [workspaces.organizationId, workspaces.slug] })
 			.returning({ id: workspaces.id });
 
 		workspace = inserted[0];
@@ -67,7 +75,12 @@ async function seedInTransaction(
 			[workspace] = await tx
 				.select({ id: workspaces.id })
 				.from(workspaces)
-				.where(eq(workspaces.slug, DEFAULT_WORKSPACE_SLUG))
+				.where(
+					and(
+						eq(workspaces.organizationId, organizationId),
+						eq(workspaces.slug, DEFAULT_WORKSPACE_SLUG)
+					)
+				)
 				.limit(1);
 		}
 	}

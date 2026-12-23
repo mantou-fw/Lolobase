@@ -9,6 +9,8 @@ import {
 	loadTestEnv,
 	resetTestDatabase
 } from './test-helpers.js';
+import { DEFAULT_ORGANIZATION_ID } from '../repositories/organization.repo.js';
+import { runWithTenantContext } from './tenant-context.js';
 import { findWorkspaceScope, openWorkspaceScope } from '../repositories/workspace-scope.js';
 
 loadTestEnv();
@@ -89,6 +91,7 @@ describe.skipIf(!hasTestDatabaseUrl())('withTx AsyncLocalStorage connection affi
 			withTx(async (tx) => {
 				expect(await readAffinity(tx)).toBeTruthy();
 				await db.insert(workspaces).values({
+					organizationId: DEFAULT_ORGANIZATION_ID,
 					slug,
 					name: 'Rollback Workspace',
 					description: '',
@@ -129,6 +132,7 @@ describe.skipIf(!hasTestDatabaseUrl())('withTx AsyncLocalStorage connection affi
 			await tx.execute(sql`SELECT set_config('app.org_id', ${'org-affinity-outer'}, true)`);
 			const outerPid = (await readAffinity(tx)).pid;
 			await db.insert(workspaces).values({
+				organizationId: DEFAULT_ORGANIZATION_ID,
 				slug: outerSlug,
 				name: 'Outer',
 				description: '',
@@ -142,6 +146,7 @@ describe.skipIf(!hasTestDatabaseUrl())('withTx AsyncLocalStorage connection affi
 				withTx(async () => {
 					expect((await readAffinity(db)).pid).toBe(outerPid);
 					await db.insert(workspaces).values({
+						organizationId: DEFAULT_ORGANIZATION_ID,
 						slug: innerSlug,
 						name: 'Inner',
 						description: '',
@@ -173,6 +178,24 @@ describe.skipIf(!hasTestDatabaseUrl())('withTx AsyncLocalStorage connection affi
 			.from(workspaces)
 			.where(eq(workspaces.slug, outerSlug));
 		expect(after).toHaveLength(1);
+	});
+
+	it('binds TenantContext to transaction-local app.org_id', async () => {
+		const orgRow = await readAffinity(db);
+		expect(orgRow.org ?? '').toBe('');
+		const applied = await runWithTenantContext(
+			{ orgId: DEFAULT_ORGANIZATION_ID, source: 'host' },
+			() =>
+				withTx(async (tx) => {
+					const result = await tx.execute(
+						sql`SELECT current_setting('app.org_id', true) AS org`
+					);
+					return (result.rows as unknown as Array<{ org: string }>)[0]?.org ?? '';
+				})
+		);
+		expect(applied).toBe(DEFAULT_ORGANIZATION_ID);
+		const after = await readAffinity(db);
+		expect(after.org ?? '').toBe('');
 	});
 
 	it('outside withTx every executor resolves to the pooled database', async () => {

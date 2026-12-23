@@ -7,6 +7,7 @@ import type { NodePgQueryResultHKT } from 'drizzle-orm/node-postgres';
 import { Pool, type PoolConfig } from 'pg';
 import { getServerConfig, type PgSslMode } from '../config/env.js';
 import * as schema from './schema.js';
+import { getTenantContext } from './tenant-context.js';
 
 export type Database = NodePgDatabase<typeof schema>;
 export type DbTransaction = PgTransaction<
@@ -197,6 +198,11 @@ export async function withTx<T>(fn: (tx: DbTransaction) => Promise<T>): Promise<
 			tx: txTyped,
 			savepointCounter: { value: 0 }
 		};
+		const tenant = getTenantContext();
+		if (tenant?.orgId) {
+			// Transaction-local tenant setting consumed by PostgreSQL RLS policies.
+			await txTyped.execute(sql`SELECT set_config('app.org_id', ${tenant.orgId}, true)`);
+		}
 		return transactionStorage.run(context, () => fn(txTyped));
 	});
 }

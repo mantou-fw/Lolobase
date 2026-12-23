@@ -646,11 +646,18 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 		const now = new Date().toISOString();
 		const row = await client.query<{ id: string }>(
 			`INSERT INTO workspaces (
-				id, slug, name, description, icon, home_path,
+				id, organization_id, slug, name, description, icon, home_path,
 				show_drafts_in_sidebar, require_approval_for_edits, is_default,
 				created_at, updated_at
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-			ON CONFLICT (slug) DO UPDATE SET
+			) VALUES (
+				$1,
+				coalesce(
+					(SELECT id FROM organizations WHERE slug = $12 ORDER BY created_at LIMIT 1),
+					'00000000-0000-4000-8000-000000000001'
+				),
+				$2,$3,$4,$5,$6,$7,$8,$9,$10,$11
+			)
+			ON CONFLICT (organization_id, slug) DO UPDATE SET
 				name = EXCLUDED.name,
 				description = EXCLUDED.description,
 				icon = EXCLUDED.icon,
@@ -671,7 +678,8 @@ export async function migrateSurrealToPg(options: MigrateOptions): Promise<Migra
 				asBoolean(field(record, 'requireApprovalForEdits', 'require_approval_for_edits'), false),
 				asBoolean(field(record, 'isDefault', 'is_default'), false),
 				asIso(field(record, 'createdAt', 'created_at'), now),
-				asIso(field(record, 'updatedAt', 'updated_at'), now)
+				asIso(field(record, 'updatedAt', 'updated_at'), now),
+				'default'
 			]
 		);
 		const actualId = row.rows[0].id;
