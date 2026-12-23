@@ -374,6 +374,19 @@ export async function withTx<T>(fn: (tx: DbTransaction) => Promise<T>): Promise<
 	});
 }
 
+/**
+ * Runs `fn` in a fresh async context with no active `withTx()` transaction.
+ * Long-lived background loops (e.g. the pg-boss worker) must be started
+ * through this so they never inherit the caller's transaction context via
+ * AsyncLocalStorage and later attempt savepoints on a committed connection.
+ */
+export function runWithoutTransactionContext<T>(fn: () => T): T {
+	return transactionStorage.run(
+		undefined as unknown as TransactionContext,
+		() => savepointOwnerStorage.run(undefined as unknown as symbol, fn)
+	);
+}
+
 /** Opens a trivial query and returns the PostgreSQL server version string. */
 export async function checkConnection(): Promise<string> {
 	const result = await getPool().query<{ version: string }>('SELECT version() AS version');

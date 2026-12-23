@@ -1,10 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { withTx } from '../db/client.js';
 import {
 	closeTestDatabase,
 	hasTestDatabaseUrl,
 	loadTestEnv,
 	resetTestDatabase
 } from '../db/test-helpers.js';
+import { runWithTenantContext } from '../db/tenant-context.js';
 import { DEFAULT_ORGANIZATION_ID } from '../repositories/organization.repo.js';
 import {
 	enqueueJob,
@@ -114,6 +116,37 @@ describe.skipIf(!hasTestDatabaseUrl())('F2 pg-boss job queue', () => {
 		);
 		await startJobQueue({ worker: true });
 		await waitFor(() => processed);
+	});
+
+	it('starts the worker outside the caller transaction so jobs never inherit it', async () => {
+		await stopJobQueue({ graceful: true });
+		resetJobQueueStateForTests();
+		let releaseJob!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			releaseJob = resolve;
+		});
+		let processed = false;
+		registerJobHandler('test.clean-context', async () => {
+			// Hold the job until the enqueuing transaction has committed, then
+			// open a nested transaction: with a leaked ALS context this savepoint
+			// runs on the committed connection and fails.
+			await gate;
+			await withTx(async () => {
+				processed = true;
+			});
+		});
+		await runWithTenantContext({ orgId: DEFAULT_ORGANIZATION_ID }, () =>
+			withTx(async () => {
+				// First queue start happens inside the transaction, as when the
+				// first enqueue comes from an HTTP request handler.
+				await startJobQueue({ worker: true });
+				await enqueueJob('test.clean-context', { orgId: DEFAULT_ORGANIZATION_ID });
+			})
+		);
+		releaseJob();
+		await waitFor(() => processed);
+		expect(processed).toBe(true);
+		await stopJobQueue({ graceful: true });
 	});
 
 	it('gives asset.delete an exponential retry window that outlasts an object-store outage', async () => {

@@ -1,7 +1,7 @@
 import { PgBoss } from 'pg-boss';
 import { getServerConfig } from '../config/env.js';
 import { isValidUuid } from '../db/record-id.js';
-import { withTx } from '../db/client.js';
+import { runWithoutTransactionContext, withTx } from '../db/client.js';
 import { runWithTenantContext } from '../db/tenant-context.js';
 
 export interface BaseJobPayload {
@@ -301,7 +301,11 @@ export async function startJobQueue(options: StartJobQueueOptions = {}): Promise
 	const connectionString = resolveBossConnectionString(options);
 	const schema = options.schema?.trim() || process.env.PG_BOSS_SCHEMA?.trim() || PGBOSS_SCHEMA;
 
-	state.starting = (async () => {
+	// The worker's polling loop is long-lived: start it in a clean async
+	// context so it cannot inherit a caller's withTx() transaction (the first
+	// enqueue often happens inside a request transaction) and later run job
+	// handlers as savepoints on that already-committed connection.
+	state.starting = runWithoutTransactionContext(() => (async () => {
 		const boss = new PgBoss({
 			connectionString,
 			schema,
@@ -351,7 +355,7 @@ export async function startJobQueue(options: StartJobQueueOptions = {}): Promise
 		state.started = true;
 		structuredLog('queue.started', { schema, workerEnabled: state.workerEnabled });
 		return boss;
-	})();
+	})());
 
 	try {
 		return await state.starting;
