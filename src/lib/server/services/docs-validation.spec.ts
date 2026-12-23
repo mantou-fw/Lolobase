@@ -1818,7 +1818,8 @@ describe('docs validation service and CLI', () => {
 					/node count exceeds 50000/i.test(item.message)
 			)
 		).toBe(true);
-		expect(performance.now() - nodeStarted).toBeLessThan(1500);
+		// Timing sanity only: slow shared/2-CPU CI runners measure >1.5s here.
+		expect(performance.now() - nodeStarted).toBeLessThan(10_000);
 
 		expect(
 			validate(`# T\n\n${'> '.repeat(65)}x`).issues.some(

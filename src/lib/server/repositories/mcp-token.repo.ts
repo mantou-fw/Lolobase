@@ -136,11 +136,60 @@ export async function findMcpTokenByHash(
 	workspaceId?: string
 ): Promise<McpTokenRow | null> {
 	if (workspaceId === undefined) {
-		// Token org is unknown before authentication. Resolve only the exact token
-		// hash with transaction-local SELECT policy, then enter the token's org
-		// context for workspace slug and all subsequent tenant-scoped reads.
+		// Token org is unknown before authentication. Prefer the exact-hash
+		// SECURITY DEFINER resolver (separated-role deployments; no GUC policy),
+		// then fall back to the single-role transaction-local lookup policy.
 		try {
 			await getDb();
+			const result = await withTx((tx) =>
+				tx.execute(sql`SELECT * FROM "lolobase_resolve_mcp_token"(${tokenHash})`)
+			);
+			const raw = (result.rows as Array<Record<string, unknown>>)[0];
+			if (!raw) return null;
+			const row = raw as unknown as {
+				id: string;
+				workspace_id: string;
+				organization_id: string;
+				user_id: string;
+				owner_name: string;
+				name: string;
+				token_hash: string;
+				key_prefix: string;
+				key_tail: string;
+				scopes: unknown;
+				expires_at: Date | string;
+				last_used_at: Date | string | null;
+				is_revoked: boolean;
+				created_at: Date | string;
+				workspace_slug: string;
+			};
+			const tableRow = {
+				id: row.id,
+				workspaceId: row.workspace_id,
+				userId: row.user_id,
+				ownerName: row.owner_name,
+				name: row.name,
+				tokenHash: row.token_hash,
+				keyPrefix: row.key_prefix,
+				keyTail: row.key_tail,
+				scopes: row.scopes,
+				expiresAt: row.expires_at instanceof Date ? row.expires_at : new Date(row.expires_at),
+				lastUsedAt: row.last_used_at
+					? row.last_used_at instanceof Date
+						? row.last_used_at
+						: new Date(row.last_used_at)
+					: null,
+				isRevoked: Boolean(row.is_revoked),
+				createdAt: row.created_at instanceof Date ? row.created_at : new Date(row.created_at)
+			} as McpTokenTableRow;
+			return {
+				...mapRowToToken(tableRow, row.workspace_slug ?? ''),
+				organizationId: row.organization_id
+			};
+		} catch {
+			// Older/single-role schema: try the transaction-local RLS policy.
+		}
+		try {
 			const raw = await withTx(async (tx) => {
 				await tx.execute(sql`SELECT set_config('app.mcp_auth', 'on', true)`);
 				const result = await tx.execute(

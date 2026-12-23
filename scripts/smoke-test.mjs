@@ -131,8 +131,19 @@ function assert(condition, message) {
   if (!condition) throw new Error(message);
 }
 
+function maintenanceDatabaseUrl() {
+  // Runtime app role is non-superuser with RLS and TRUNCATE revoked in
+  // separated-role deployments; smoke fixtures/reset run on the migration/admin
+  // connection (single-role local setup falls back to DATABASE_URL).
+  return (
+    process.env.MIGRATION_DATABASE_URL?.trim() ||
+    process.env.ADMIN_DATABASE_URL?.trim() ||
+    databaseUrl
+  );
+}
+
 async function truncatePublicTables() {
-  const pool = new Pool({ connectionString: databaseUrl });
+  const pool = new Pool({ connectionString: maintenanceDatabaseUrl() });
   try {
     const tables = await pool.query(
       `SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`
@@ -576,7 +587,7 @@ async function main() {
     });
     assert(privatePage?.path === 'smoke/private-page', 'private smoke fixture not created');
 
-    const pool = new Pool({ connectionString: databaseUrl });
+    const pool = new Pool({ connectionString: maintenanceDatabaseUrl() });
     try {
       await pool.query(
         `UPDATE pages SET visibility = 'public'
@@ -722,7 +733,7 @@ async function main() {
       reason: 'Phase 5 smoke redirect fixture'
     });
 
-    const smokePool = new Pool({ connectionString: databaseUrl });
+    const smokePool = new Pool({ connectionString: maintenanceDatabaseUrl() });
     try {
       await smokePool.query(
         `UPDATE pages SET visibility = 'public'

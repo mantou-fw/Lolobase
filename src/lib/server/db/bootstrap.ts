@@ -333,6 +333,20 @@ async function applyRuntimeRoleGrants(migrationPool: Pool): Promise<void> {
 			`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${at}`
 		);
 		await migrationPool.query(`GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO ${at}`);
+		// Role-targeted policies for auth tables. The app role loses the
+		// GUC-based auth_context bypass entirely so `SET app.auth_context='on'`
+		// cannot expose credentials/sessions or cross-org memberships.
+		for (const table of ['account', 'session', 'verification']) {
+			await migrationPool.query(
+				`DROP POLICY IF EXISTS "auth_context_only" ON ${quoteIdent(table)}`
+			);
+			await migrationPool.query(
+				`DROP POLICY IF EXISTS "auth_role_full" ON ${quoteIdent(table)}`
+			);
+			await migrationPool.query(
+				`CREATE POLICY "auth_role_full" ON ${quoteIdent(table)} FOR ALL TO ${at} USING (true) WITH CHECK (true)`
+			);
+		}
 		for (const table of ['member', 'invitation', 'sessions']) {
 			await migrationPool.query(
 				`DROP POLICY IF EXISTS "auth_role_full" ON ${quoteIdent(table)}`
@@ -341,6 +355,97 @@ async function applyRuntimeRoleGrants(migrationPool: Pool): Promise<void> {
 				`CREATE POLICY "auth_role_full" ON ${quoteIdent(table)} FOR ALL TO ${at} USING (true) WITH CHECK (true)`
 			);
 		}
+		for (const table of ['member', 'invitation']) {
+			await migrationPool.query(
+				`DROP POLICY IF EXISTS "tenant_isolation" ON ${quoteIdent(table)}`
+			);
+			await migrationPool.query(
+				`CREATE POLICY "tenant_isolation" ON ${quoteIdent(table)} FOR ALL USING ("organization_id" = current_setting('app.org_id', true)::uuid) WITH CHECK ("organization_id" = current_setting('app.org_id', true)::uuid)`
+			);
+		}
+		// roles: app role may only write own-organization rows; the migration
+		// role (separated admin/owner) retains global system-role maintenance
+		// without relying on a user-settable GUC.
+		for (const [policy, clause] of [
+			[
+				'roles_insert_own_org',
+				`CREATE POLICY "roles_insert_own_org" ON "roles" FOR INSERT WITH CHECK ("organization_id" IS NOT NULL AND "organization_id" = current_setting('app.org_id', true)::uuid)`
+			],
+			[
+				'roles_update_own_org',
+				`CREATE POLICY "roles_update_own_org" ON "roles" FOR UPDATE USING ("organization_id" IS NOT NULL AND "organization_id" = current_setting('app.org_id', true)::uuid) WITH CHECK ("organization_id" IS NOT NULL AND "organization_id" = current_setting('app.org_id', true)::uuid)`
+			],
+			[
+				'roles_delete_own_org',
+				`CREATE POLICY "roles_delete_own_org" ON "roles" FOR DELETE USING ("organization_id" IS NOT NULL AND "organization_id" = current_setting('app.org_id', true)::uuid)`
+			]
+		] as const) {
+			await migrationPool.query(`DROP POLICY IF EXISTS "${policy}" ON "roles"`);
+			await migrationPool.query(clause);
+		}
+		await migrationPool.query(`
+			CREATE OR REPLACE FUNCTION "lolobase_guard_roles_write"()
+			RETURNS trigger
+			LANGUAGE plpgsql
+			AS $$
+			BEGIN
+				IF current_user = ${quoteLiteral(migrationRole)} OR (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) THEN
+					RETURN COALESCE(NEW, OLD);
+				END IF;
+				IF OLD."organization_id" IS NULL THEN
+					RAISE EXCEPTION 'global system roles are read-only' USING ERRCODE = '42501';
+				END IF;
+				IF current_setting('app.org_id', true) IS NULL OR current_setting('app.org_id', true) = '' THEN
+					RAISE EXCEPTION 'tenant context required for role writes' USING ERRCODE = '42501';
+				END IF;
+				IF OLD."organization_id" <> current_setting('app.org_id', true)::uuid THEN
+					RAISE EXCEPTION 'cross-tenant role writes are not allowed' USING ERRCODE = '42501';
+				END IF;
+				IF TG_OP = 'UPDATE' AND NEW."organization_id" IS DISTINCT FROM OLD."organization_id" THEN
+					RAISE EXCEPTION 'role organization_id cannot change' USING ERRCODE = '42501';
+				END IF;
+				RETURN COALESCE(NEW, OLD);
+			END;
+			$$;
+		`);
+		// MCP bearer lookup before the token's org is known: exact-hash
+		// SECURITY DEFINER function instead of a GUC-gated SELECT policy.
+		await migrationPool.query(
+			`DROP POLICY IF EXISTS "mcp_token_auth_lookup" ON "mcp_tokens"`
+		);
+		await migrationPool.query(`
+			CREATE OR REPLACE FUNCTION "lolobase_resolve_mcp_token"(p_token_hash text)
+			RETURNS TABLE (
+				id uuid,
+				workspace_id uuid,
+				organization_id uuid,
+				user_id uuid,
+				owner_name text,
+				name text,
+				token_hash text,
+				key_prefix text,
+				key_tail text,
+				scopes jsonb,
+				expires_at timestamptz,
+				last_used_at timestamptz,
+				is_revoked boolean,
+				created_at timestamptz,
+				workspace_slug text
+			)
+			LANGUAGE sql
+			SECURITY DEFINER
+			SET search_path = public
+			AS $$
+				SELECT t.id, t.workspace_id, t.organization_id, t.user_id,
+				       t.owner_name, t.name, t.token_hash, t.key_prefix, t.key_tail,
+				       t.scopes, t.expires_at, t.last_used_at, t.is_revoked, t.created_at,
+				       w.slug
+				FROM "mcp_tokens" t
+				INNER JOIN "workspaces" w ON w.id = t.workspace_id
+				WHERE t.token_hash = p_token_hash
+				LIMIT 1;
+			$$;
+		`);
 	} else if (migrationRole === runtimeRole) {
 		// Single-role local fallback keeps existing behavior usable.
 		await migrationPool.query(
