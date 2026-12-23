@@ -1,6 +1,7 @@
-import { and, asc, desc, eq, inArray, notInArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, notInArray, or, sql } from 'drizzle-orm';
 import { DEFAULT_WORKSPACE_SLUG } from '../../domain/workspace/workspace.types.js';
 import { anonymousReader, canRead } from '../../domain/page/page-access.js';
+import { extractCjkBigrams } from '../../domain/search/fuzzy-search.js';
 import { withTx } from '../db/client.js';
 import {
 	docChunks,
@@ -372,6 +373,360 @@ export async function listDocChunksByWorkspace(
 		...row,
 		hasEmbedding: Number(row.hasEmbedding) > 0
 	}));
+}
+
+/** One recall hit before RRF fusion: a heading-level chunk or a whole page. */
+export interface ReaderSearchCandidate {
+	source: 'chunk' | 'page';
+	/** Stable fusion key (chunk UUID or page UUID). */
+	id: string;
+	pageId: string;
+	pagePath: string;
+	title: string;
+	heading: string;
+	headingPath: string[];
+	anchor: string;
+	content: string;
+	chunkIndex: number;
+	/** Frontmatter `boost` weight (parsed, clamped, default 1). */
+	boost: number;
+}
+
+export interface ReaderSearchRecallInput {
+	workspaceSlug: string;
+	query: string;
+	/** When provided, only these page paths may participate (already exposure-filtered). */
+	allowedPagePaths?: string[];
+	/** Per-recall candidate cap (default 50, max 200). */
+	limit?: number;
+}
+
+export interface ReaderVectorRecallInput extends ReaderSearchRecallInput {
+	queryEmbedding: number[];
+}
+
+const SEARCH_RECALL_DEFAULT_LIMIT = 50;
+const SEARCH_RECALL_MAX_LIMIT = 200;
+const FRONTMATTER_BOOST_MAX = 10;
+
+/** Parse frontmatter `boost` defensively (never throws on non-numeric JSON values). */
+export function parseFrontmatterBoost(raw: unknown): number {
+	const parsed = typeof raw === 'number' ? raw : Number.parseFloat(String(raw ?? '').trim());
+	if (!Number.isFinite(parsed) || parsed <= 0) return 1;
+	return Math.min(Math.max(parsed, 0.1), FRONTMATTER_BOOST_MAX);
+}
+
+function recallLimit(input: { limit?: number }): number {
+	const raw = Number.isFinite(input.limit) ? Math.floor(input.limit!) : SEARCH_RECALL_DEFAULT_LIMIT;
+	return Math.min(Math.max(raw, 1), SEARCH_RECALL_MAX_LIMIT);
+}
+
+function normalizeAllowedPaths(allowedPagePaths?: string[]): string[] | null {
+	if (allowedPagePaths === undefined) return null;
+	return [...new Set(allowedPagePaths.filter((path) => typeof path === 'string' && path))];
+}
+
+function escapeLikePattern(value: string): string {
+	return value.replace(/[\\%_]/g, '\\$&');
+}
+
+/**
+ * Explicit `ARRAY[$1, $2, ...]::text[]` constructor. Drizzle expands a bare JS
+ * array into a parenthesized row expression, which PostgreSQL cannot cast to
+ * text[] ("cannot cast type record to text[]").
+ */
+function textArrayParameter(values: readonly string[]) {
+	if (values.length === 0) return sql`ARRAY[]::text[]`;
+	return sql`ARRAY[${sql.join(
+		values.map((value) => sql`${value}`),
+		sql`, `
+	)}]::text[]`;
+}
+
+function headingPathFromMetadata(metadata: unknown, heading: string): string[] {
+	const raw =
+		metadata && typeof metadata === 'object' && !Array.isArray(metadata)
+			? (metadata as Record<string, unknown>).headingPath
+			: undefined;
+	if (Array.isArray(raw)) {
+		return raw.filter((item): item is string => typeof item === 'string' && item.length > 0);
+	}
+	return heading
+		.split(' > ')
+		.map((item) => item.trim())
+		.filter(Boolean);
+}
+
+function chunkVisibilityConditions(wsUuid: string, allowed: string[] | null) {
+	return [
+		eq(docChunks.workspaceId, wsUuid),
+		eq(docChunks.visibility, 'public'),
+		eq(pages.workspaceId, wsUuid),
+		eq(pages.visibility, 'public'),
+		eq(pages.status, 'published'),
+		...(allowed ? [inArray(pages.slug, allowed)] : [])
+	];
+}
+
+function pageVisibilityConditions(wsUuid: string, allowed: string[] | null) {
+	return [
+		eq(pages.workspaceId, wsUuid),
+		eq(pages.visibility, 'public'),
+		eq(pages.status, 'published'),
+		...(allowed ? [inArray(pages.slug, allowed)] : [])
+	];
+}
+
+function chunkCandidateColumns() {
+	return {
+		id: docChunks.id,
+		pageId: docChunks.pageId,
+		pagePath: pages.slug,
+		title: pages.title,
+		heading: docChunks.heading,
+		anchor: docChunks.anchor,
+		content: docChunks.content,
+		chunkIndex: docChunks.chunkIndex,
+		metadata: docChunks.metadata,
+		boost: sql<string | null>`${pages.frontmatter} ->> 'boost'`
+	};
+}
+
+function pageCandidateColumns() {
+	return {
+		id: pages.id,
+		pageId: pages.id,
+		pagePath: pages.slug,
+		title: pages.title,
+		heading: pages.title,
+		anchor: sql<string>`''`,
+		content: pages.content,
+		chunkIndex: sql<number>`0`,
+		metadata: sql<Record<string, unknown>>`'{}'::jsonb`,
+		boost: sql<string | null>`${pages.frontmatter} ->> 'boost'`
+	};
+}
+
+function mapChunkCandidate(row: {
+	id: string;
+	pageId: string;
+	pagePath: string;
+	title: string;
+	heading: string;
+	anchor: string;
+	content: string;
+	chunkIndex: number;
+	metadata: Record<string, unknown> | null;
+	boost: string | null;
+}): ReaderSearchCandidate {
+	return {
+		source: 'chunk',
+		id: row.id,
+		pageId: row.pageId,
+		pagePath: row.pagePath,
+		title: row.title,
+		heading: row.heading,
+		headingPath: headingPathFromMetadata(row.metadata, row.heading),
+		anchor: row.anchor,
+		content: row.content,
+		chunkIndex: row.chunkIndex,
+		boost: parseFrontmatterBoost(row.boost)
+	};
+}
+
+function mapPageCandidate(row: {
+	id: string;
+	pageId: string;
+	pagePath: string;
+	title: string;
+	heading: string;
+	anchor: string;
+	content: string;
+	chunkIndex: number;
+	metadata: Record<string, unknown>;
+	boost: string | null;
+}): ReaderSearchCandidate {
+	return {
+		source: 'page',
+		id: row.id,
+		pageId: row.pageId,
+		pagePath: row.pagePath,
+		title: row.title,
+		heading: row.heading,
+		headingPath: [],
+		anchor: '',
+		content: row.content,
+		chunkIndex: row.chunkIndex,
+		boost: parseFrontmatterBoost(row.boost)
+	};
+}
+
+/** True when at least one public/published page has indexed chunks (hybrid mode). */
+export async function hasPublicDocChunks(
+	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG
+): Promise<boolean> {
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(workspaceSlug);
+	if (!wsUuid) return false;
+	const rows = await db
+		.select({ id: docChunks.id })
+		.from(docChunks)
+		.innerJoin(
+			pages,
+			and(eq(pages.id, docChunks.pageId), eq(pages.workspaceId, docChunks.workspaceId))
+		)
+		.where(and(...chunkVisibilityConditions(wsUuid, null)))
+		.limit(1);
+	return rows.length > 0;
+}
+
+/** FTS recall over trigger-maintained doc_chunks.search_vector. */
+export async function searchDocChunkCandidatesFts(
+	input: ReaderSearchRecallInput
+): Promise<ReaderSearchCandidate[]> {
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(input.workspaceSlug);
+	if (!wsUuid) return [];
+	const allowed = normalizeAllowedPaths(input.allowedPagePaths);
+	if (allowed && allowed.length === 0) return [];
+	const tsQuery = sql`websearch_to_tsquery('simple', ${input.query})`;
+	const rank = sql<number>`ts_rank(${docChunks.searchVector}, ${tsQuery})::float8`;
+	const rows = await db
+		.select(chunkCandidateColumns())
+		.from(docChunks)
+		.innerJoin(
+			pages,
+			and(eq(pages.id, docChunks.pageId), eq(pages.workspaceId, docChunks.workspaceId))
+		)
+		.where(
+			and(
+				...chunkVisibilityConditions(wsUuid, allowed),
+				sql`${docChunks.searchVector} @@ ${tsQuery}`
+			)
+		)
+		.orderBy(desc(rank), asc(pages.slug), asc(docChunks.chunkIndex))
+		.limit(recallLimit(input));
+	return rows.map(mapChunkCandidate);
+}
+
+/** Trigram + CJK bigram recall over doc_chunks heading/content. */
+export async function searchDocChunkCandidatesLexical(
+	input: ReaderSearchRecallInput
+): Promise<ReaderSearchCandidate[]> {
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(input.workspaceSlug);
+	if (!wsUuid) return [];
+	const allowed = normalizeAllowedPaths(input.allowedPagePaths);
+	if (allowed && allowed.length === 0) return [];
+	const query = input.query;
+	const bigrams = extractCjkBigrams(query);
+	const expression = sql`(coalesce(${docChunks.heading}, '') || ' ' || ${docChunks.content})`;
+	const likePattern = `%${escapeLikePattern(query)}%`;
+	const likeHit = sql<boolean>`${expression} ILIKE ${likePattern}`;
+	const bigramOverlap =
+		bigrams.length > 0
+			? sql<number>`(SELECT count(*)::int FROM unnest(${docChunks.contentBigrams}) AS b WHERE b = ANY(${textArrayParameter(bigrams)}))`
+			: sql<number>`0::int`;
+	const trigram = sql<number>`word_similarity(${query}, ${expression})::float8`;
+	const score = sql<number>`(${trigram} + ${bigramOverlap} * 0.5 + CASE WHEN ${likeHit} THEN 0.25 ELSE 0 END)::float8`;
+	const matchConditions = [
+		sql`word_similarity(${query}, ${expression}) >= 0.35`,
+		sql`${expression} <% ${query}`,
+		likeHit,
+		...(bigrams.length > 0 ? [sql`${bigramOverlap} > 0`] : [])
+	];
+	const rows = await db
+		.select(chunkCandidateColumns())
+		.from(docChunks)
+		.innerJoin(
+			pages,
+			and(eq(pages.id, docChunks.pageId), eq(pages.workspaceId, docChunks.workspaceId))
+		)
+		.where(and(...chunkVisibilityConditions(wsUuid, allowed), or(...matchConditions)))
+		.orderBy(desc(score), asc(pages.slug), asc(docChunks.chunkIndex))
+		.limit(recallLimit(input));
+	return rows.map(mapChunkCandidate);
+}
+
+/** pgvector cosine recall (only callable when an embedding provider produced a query vector). */
+export async function searchDocChunkCandidatesVector(
+	input: ReaderVectorRecallInput
+): Promise<ReaderSearchCandidate[]> {
+	if (!Array.isArray(input.queryEmbedding) || input.queryEmbedding.length === 0) return [];
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(input.workspaceSlug);
+	if (!wsUuid) return [];
+	const allowed = normalizeAllowedPaths(input.allowedPagePaths);
+	if (allowed && allowed.length === 0) return [];
+	const vectorLiteral = `[${input.queryEmbedding.join(',')}]`;
+	const distance = sql<number>`(${docChunks.embedding} <=> ${vectorLiteral}::vector)`;
+	const rows = await db
+		.select(chunkCandidateColumns())
+		.from(docChunks)
+		.innerJoin(
+			pages,
+			and(eq(pages.id, docChunks.pageId), eq(pages.workspaceId, docChunks.workspaceId))
+		)
+		.where(
+			and(
+				...chunkVisibilityConditions(wsUuid, allowed),
+				sql`${docChunks.embedding} IS NOT NULL`
+			)
+		)
+		.orderBy(asc(distance), asc(pages.slug), asc(docChunks.chunkIndex))
+		.limit(recallLimit(input));
+	return rows.map(mapChunkCandidate);
+}
+
+/** Page-level FTS recall used as the 2-way lexical fallback before any chunks exist. */
+export async function searchPublicPageCandidatesFts(
+	input: ReaderSearchRecallInput
+): Promise<ReaderSearchCandidate[]> {
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(input.workspaceSlug);
+	if (!wsUuid) return [];
+	const allowed = normalizeAllowedPaths(input.allowedPagePaths);
+	if (allowed && allowed.length === 0) return [];
+	const tsQuery = sql`websearch_to_tsquery('simple', ${input.query})`;
+	const rank = sql<number>`ts_rank(${pages.searchVector}, ${tsQuery})::float8`;
+	const rows = await db
+		.select(pageCandidateColumns())
+		.from(pages)
+		.where(
+			and(...pageVisibilityConditions(wsUuid, allowed), sql`${pages.searchVector} @@ ${tsQuery}`)
+		)
+		.orderBy(desc(rank), asc(pages.slug))
+		.limit(recallLimit(input));
+	return rows.map(mapPageCandidate);
+}
+
+/** Page-level trigram + CJK bigram recall for the pre-index lexical fallback. */
+export async function searchPublicPageCandidatesLexical(
+	input: ReaderSearchRecallInput
+): Promise<ReaderSearchCandidate[]> {
+	const { db, workspaceId: wsUuid } = await findWorkspaceScope(input.workspaceSlug);
+	if (!wsUuid) return [];
+	const allowed = normalizeAllowedPaths(input.allowedPagePaths);
+	if (allowed && allowed.length === 0) return [];
+	const query = input.query;
+	const bigrams = extractCjkBigrams(query);
+	const expression = sql`(coalesce(${pages.title}, '') || ' ' || coalesce(${pages.description}, '') || ' ' || ${pages.content})`;
+	const likePattern = `%${escapeLikePattern(query)}%`;
+	const likeHit = sql<boolean>`${expression} ILIKE ${likePattern}`;
+	const bigramOverlap =
+		bigrams.length > 0
+			? sql<number>`(SELECT count(*)::int FROM unnest(lolobase_cjk_bigrams(${expression})) AS b WHERE b = ANY(${textArrayParameter(bigrams)}))`
+			: sql<number>`0::int`;
+	const trigram = sql<number>`word_similarity(${query}, ${expression})::float8`;
+	const score = sql<number>`(${trigram} + ${bigramOverlap} * 0.5 + CASE WHEN ${likeHit} THEN 0.25 ELSE 0 END)::float8`;
+	const matchConditions = [
+		sql`word_similarity(${query}, ${expression}) >= 0.35`,
+		sql`${expression} <% ${query}`,
+		likeHit,
+		...(bigrams.length > 0 ? [sql`${bigramOverlap} > 0`] : [])
+	];
+	const rows = await db
+		.select(pageCandidateColumns())
+		.from(pages)
+		.where(and(...pageVisibilityConditions(wsUuid, allowed), or(...matchConditions)))
+		.orderBy(desc(score), asc(pages.slug))
+		.limit(recallLimit(input));
+	return rows.map(mapPageCandidate);
 }
 
 export async function insertReaderEscalation(input: {

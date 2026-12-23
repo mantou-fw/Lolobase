@@ -353,6 +353,21 @@ export async function getPublicPages(
 	return runPublicInTenant(() => listExposedPublicPages(workspaceSlug));
 }
 
+/**
+ * Exposed public page summaries (public + published + manifest exclude +
+ * canRead). Shared-cache backed unless `bypassCache` (authenticated callers).
+ */
+export async function getPublicExposedPageSummaries(
+	workspaceSlug: string,
+	options: { bypassCache?: boolean } = {}
+): Promise<PublicPageSummaryRecord[]> {
+	return runPublicInTenant(async () => {
+		const context = await loadPublicManifestContext(workspaceSlug);
+		if (!context) return [];
+		return getCachedPublicSummaries(context, !options.bypassCache);
+	});
+}
+
 export async function getPublicPageRecord(
 	pagePath: string,
 	workspaceSlug: string = DEFAULT_WORKSPACE_SLUG,

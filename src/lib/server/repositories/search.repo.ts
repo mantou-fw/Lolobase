@@ -7,6 +7,7 @@ import { getTenantContext, runWithTenantContext } from '../db/tenant-context.js'
 import { isValidUuid } from '../db/record-id.js';
 import { DEFAULT_ORGANIZATION_ID } from './organization.repo.js';
 import {
+	events,
 	pages,
 	searchAnalytics,
 	type PageVisibility,
@@ -232,4 +233,155 @@ export async function listSearchAnalytics(
 		.orderBy(desc(searchAnalytics.createdAt))
 		.limit(Math.min(Math.max(options.limit ?? 20, 1), 200));
 	return rows.map((row) => mapAnalyticsRow(row, workspaceId));
+}
+
+export type PublicSearchActorKind = 'human' | 'bot';
+
+export interface PublicSearchTelemetryInput {
+	orgId: string;
+	workspaceId: string;
+	workspaceSlug: string;
+	userId?: string | null;
+	query: string;
+	resultCount: number;
+	zeroResult: boolean;
+	durationMs: number;
+	actorKind: PublicSearchActorKind;
+}
+
+const TELEMETRY_QUERY_MAX = 256;
+const TELEMETRY_ANCHOR_MAX = 200;
+const TELEMETRY_POSITION_MAX = 100;
+
+function telemetryQuery(value: string | undefined): string {
+	return (value ?? '').replace(/\s+/g, ' ').trim().slice(0, TELEMETRY_QUERY_MAX);
+}
+
+function telemetryDuration(value: number): number {
+	return Number.isFinite(value) ? Math.min(Math.max(Math.round(value), 0), 600_000) : 0;
+}
+
+/**
+ * Records an anonymous/authenticated public search in `search_analytics` and
+ * the unified `events` table (`public_search`). Never receives or stores a raw
+ * client IP: callers rate-limit on hashed buckets and pass no address here.
+ */
+export async function recordPublicSearchTelemetry(
+	input: PublicSearchTelemetryInput
+): Promise<void> {
+	const userId = input.userId && isValidUuid(input.userId) ? input.userId : null;
+	const query = telemetryQuery(input.query);
+	const durationMs = telemetryDuration(input.durationMs);
+	const createdAt = new Date();
+	await runWithTenantContext(
+		{ orgId: input.orgId, workspaceId: input.workspaceId, source: 'default' },
+		() =>
+			withTx(async (tx) => {
+				const db = tx as unknown as Awaited<ReturnType<typeof getBootstrappedDb>>;
+				await db.insert(searchAnalytics).values({
+					workspaceId: input.workspaceId,
+					userId,
+					query,
+					scope: 'public',
+					resultCount: input.resultCount,
+					zeroResult: input.zeroResult,
+					durationMs,
+					clickedPageId: null,
+					createdAt
+				});
+				await db.insert(events).values({
+					organizationId: input.orgId,
+					workspaceId: input.workspaceId,
+					type: 'public_search',
+					actorKind: input.actorKind,
+					actorId: userId,
+					path: '',
+					meta: {
+						query,
+						resultCount: input.resultCount,
+						zeroResult: input.zeroResult,
+						durationMs
+					},
+					createdAt
+				});
+			})
+	);
+}
+
+export interface PublicSearchClickTelemetryInput {
+	orgId: string;
+	workspaceId: string;
+	workspaceSlug: string;
+	userId?: string | null;
+	pageId: string;
+	path: string;
+	anchor: string;
+	/** 1-based result position. */
+	position: number;
+	query?: string;
+	/** Optional search_analytics row id returned by a future UI; updates clicked_page_id. */
+	searchId?: string | null;
+	actorKind: PublicSearchActorKind;
+}
+
+/** Records `search_click` and, when identifiable, attaches the clicked page to its search row. */
+export async function recordPublicSearchClickTelemetry(
+	input: PublicSearchClickTelemetryInput
+): Promise<void> {
+	const userId = input.userId && isValidUuid(input.userId) ? input.userId : null;
+	const query = telemetryQuery(input.query);
+	const anchor = input.anchor.slice(0, TELEMETRY_ANCHOR_MAX);
+	const position = Math.min(Math.max(Math.floor(input.position), 1), TELEMETRY_POSITION_MAX);
+	const createdAt = new Date();
+	await runWithTenantContext(
+		{ orgId: input.orgId, workspaceId: input.workspaceId, source: 'default' },
+		() =>
+			withTx(async (tx) => {
+				const db = tx as unknown as Awaited<ReturnType<typeof getBootstrappedDb>>;
+				await db.insert(events).values({
+					organizationId: input.orgId,
+					workspaceId: input.workspaceId,
+					type: 'search_click',
+					actorKind: input.actorKind,
+					actorId: userId,
+					path: input.path.slice(0, 500),
+					meta: {
+						position,
+						path: input.path,
+						anchor,
+						...(query ? { query } : {})
+					},
+					createdAt
+				});
+				if (input.searchId && isValidUuid(input.searchId)) {
+					await db
+						.update(searchAnalytics)
+						.set({ clickedPageId: input.pageId })
+						.where(
+							and(
+								eq(searchAnalytics.id, input.searchId),
+								eq(searchAnalytics.workspaceId, input.workspaceId)
+							)
+						);
+				} else if (query) {
+					await db
+						.update(searchAnalytics)
+						.set({ clickedPageId: input.pageId })
+						.where(
+							and(
+								eq(searchAnalytics.workspaceId, input.workspaceId),
+								eq(searchAnalytics.query, query),
+								sql`${searchAnalytics.id} = (
+									SELECT id FROM search_analytics
+									WHERE workspace_id = ${input.workspaceId}
+									  AND query = ${query}
+									  AND clicked_page_id IS NULL
+									ORDER BY created_at DESC
+									LIMIT 1
+								)`
+							)
+						);
+				}
+			})
+	);
 }

@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { resolvePublicSearchLimits } from '../config/public-search-config.js';
 import { SlidingWindowRateLimiter } from './rate-limit.js';
 
 const ROUTE_RATE_WINDOW_MS = 60_000;
@@ -107,6 +109,57 @@ export function getMcpIpRateLimiter(): SlidingWindowRateLimiter {
 	return mcpIpLimiter;
 }
 
+/**
+ * Anonymous rate-limit buckets are keyed on a SHA-256 hash of the client
+ * address: raw IPs are never stored in limiter state, logs, or events.
+ */
+export function hashClientAddress(rawAddress: string): string {
+	const trimmed = rawAddress.trim();
+	if (!trimmed) return 'shared';
+	return createHash('sha256').update(trimmed).digest('hex').slice(0, 32);
+}
+
+let searchAnonLimiterKey = '';
+let searchAnonLimiter = new SlidingWindowRateLimiter({
+	windowMs: ROUTE_RATE_WINDOW_MS,
+	maxRequests: 60,
+	maxBuckets: 4000
+});
+let searchUserLimiterKey = '';
+let searchUserLimiter = new SlidingWindowRateLimiter({
+	windowMs: ROUTE_RATE_WINDOW_MS,
+	maxRequests: 120,
+	maxBuckets: 4000
+});
+
+export function getPublicSearchAnonRateLimiter(): SlidingWindowRateLimiter {
+	const maxRequests = resolvePublicSearchLimits().anonymousRequestsPerMinute;
+	const key = `anon:${maxRequests}`;
+	if (key !== searchAnonLimiterKey) {
+		searchAnonLimiter = new SlidingWindowRateLimiter({
+			windowMs: ROUTE_RATE_WINDOW_MS,
+			maxRequests,
+			maxBuckets: 4000
+		});
+		searchAnonLimiterKey = key;
+	}
+	return searchAnonLimiter;
+}
+
+export function getPublicSearchUserRateLimiter(): SlidingWindowRateLimiter {
+	const maxRequests = resolvePublicSearchLimits().authenticatedRequestsPerMinute;
+	const key = `user:${maxRequests}`;
+	if (key !== searchUserLimiterKey) {
+		searchUserLimiter = new SlidingWindowRateLimiter({
+			windowMs: ROUTE_RATE_WINDOW_MS,
+			maxRequests,
+			maxBuckets: 4000
+		});
+		searchUserLimiterKey = key;
+	}
+	return searchUserLimiter;
+}
+
 export function resetRouteRateLimitsForTests(): void {
 	krokiRateLimiter.clear();
 	publicAssetRateLimiter.clear();
@@ -118,4 +171,8 @@ export function resetRouteRateLimitsForTests(): void {
 	mcpIpLimiter.clear();
 	mcpTokenLimiterKey = '';
 	mcpIpLimiterKey = '';
+	searchAnonLimiter.clear();
+	searchUserLimiter.clear();
+	searchAnonLimiterKey = '';
+	searchUserLimiterKey = '';
 }
